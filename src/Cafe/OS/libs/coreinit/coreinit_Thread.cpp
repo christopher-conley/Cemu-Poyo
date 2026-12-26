@@ -1381,6 +1381,8 @@ namespace coreinit
 			}
 			if (isMainCore)
 			{
+				if (!sSchedulerActive.load(std::memory_order::relaxed))
+					Fiber::Switch(*GetSchedulerFiber()); // exit cleanly in singlecore mode when OSSchedulerEnd() runs
 				if (Rollback::HasPendingBoundary())
 				{
 					Rollback::HandleBoundary(coreIndex);

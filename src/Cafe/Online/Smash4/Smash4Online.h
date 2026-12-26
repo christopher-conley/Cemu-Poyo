@@ -969,6 +969,20 @@ namespace Smash4Online
 		}
 	};
 
+	// Ranked modes (1v1, 2v2, or any future Ranked mode) NEVER allow manual LRAS
+	// (in-match or pre-match handshake) and NEVER display the Start-to-LRAS quit hint.
+	// Automatic system aborts (peer disconnect 90f timeout / fatal desync abort / clean teardown)
+	// remain active so Ranked sets recover cleanly if a peer disconnects or crashes.
+	inline constexpr bool IsManualLrasAllowedForMatch(bool rankedMode) noexcept
+	{
+		return !rankedMode;
+	}
+
+	inline constexpr bool ShouldShowPauseQuitHintForMatch(bool rankedMode, bool pauseEnabled) noexcept
+	{
+		return !rankedMode && !pauseEnabled;
+	}
+
 	// Self-contained pure lifecycle state machine for deterministic unit testing and invariant checks.
 	struct MatchLifecycleModel
 	{
@@ -1201,6 +1215,8 @@ namespace Smash4Online
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
 		bool hasHandicapPolicyOverride = false;
+		bool hasRulesetHandicapPolicy = false;
+		std::array<uint32_t, 3> itemSwitchMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 		bool customMiiSize = false;
 		bool hasCustomMiiSizeOverride = false;
 		uint8_t bestOf = 1;        // 1=FreePlay, 3=Bo3, 5=Bo5, 7=Bo7
@@ -1418,6 +1434,7 @@ namespace Smash4Online
 			bool teamBattle = false;
 			bool rankedModal = false;
 			bool isLocalTurn = true;
+			int activeTurnSlot = -1; // 0..3 when a specific slot/captain holds the turn, -1 when anyone-picks/none
 			std::array<uint8_t, 4> slotTeamIds{ 0u, 1u, 2u, 3u };
 			uint64_t nowMs = 0u;
 			struct RemoteCursor
@@ -2309,8 +2326,45 @@ namespace Smash4Online
 	}
 
 	// Periodic Room CSS self-heal for localSlotIdx >= 0 (both Host slot 0 and Guests 1..3):
-	// re-bind coin into cursor0's hand when an active Human slot has cursor0 inactive (state==0)
-	// or coin unheld while no fighter is selected.
+	// Split cursor re-activation from empty-slot coin recovery so an active moving cursor
+	// (whose stateObj+0x14 can momentarily read 0) NEVER calls CommitSlotEntry(..., 0xFF)
+	// and deselects an already-picked fighter (#182).
+	inline constexpr bool ShouldRebindInactiveRoomLocalCursor(
+		bool inRoom,
+		int localSlotIdx,
+		bool localSittingOutOrWatching,
+		uint8_t kind0,
+		bool cursorActive,
+		bool mockActive,
+		uint32_t cssF) noexcept
+	{
+		if (!inRoom || localSlotIdx < 0 || localSlotIdx >= 4 || localSittingOutOrWatching || mockActive)
+			return false;
+		if (kind0 != 2u || cssF < kRoomCssCursorReadyFrame || (cssF % 15u) != 0u)
+			return false;
+		return !cursorActive;
+	}
+
+	inline constexpr bool ShouldRecoverUnheldEmptyRoomCoin(
+		bool inRoom,
+		int localSlotIdx,
+		bool localSittingOutOrWatching,
+		uint8_t kind0,
+		uint8_t liveFid,
+		bool coinHeld,
+		bool mockActive,
+		uint32_t cssF) noexcept
+	{
+		if (!inRoom || localSlotIdx < 0 || localSlotIdx >= 4 || localSittingOutOrWatching || mockActive)
+			return false;
+		if (kind0 != 2u || cssF < kRoomCssCursorReadyFrame || (cssF % 15u) != 0u)
+			return false;
+		return (liveFid == 0xFFu && !coinHeld);
+	}
+
+	// Backward-compatible combined predicate: returns true only when an active Human slot has
+	// no selected fighter and an unheld coin, OR when cursor is inactive while unselected.
+	// Never returns true to wipe an already-selected fighter (liveFid != 0xFF).
 	inline constexpr bool ShouldSelfHealRoomLocalCursor(
 		bool inRoom,
 		int localSlotIdx,
@@ -2326,7 +2380,37 @@ namespace Smash4Online
 			return false;
 		if (kind0 != 2u || cssF < kRoomCssCursorReadyFrame || (cssF % 15u) != 0u)
 			return false;
-		return (liveFid == 0xFFu && !coinHeld) || (cursor0State == 0u);
+		if (liveFid != 0xFFu)
+			return false;
+		return (!coinHeld) || (cursor0State == 0u);
+	}
+
+	// Canonical deterministic 96-bit item switch mask written to appState +0xE8/+0xEC/+0xF0.
+	// Prevents items desync (#174) when Host enables items after an items-off session or across
+	// peers with different local SaveData item switches.
+	inline constexpr std::array<uint32_t, 3> ResolveEffectiveOnlineItemSwitchMask(
+		uint8_t itemFrequency,
+		const std::array<uint32_t, 3>& roomMask) noexcept
+	{
+		if (itemFrequency == 0u)
+			return { 0u, 0u, 0u };
+		return roomMask;
+	}
+
+	// Retail PracticeScene exit CSS state (#189): restoring BaseSnapshot returns native CSS
+	// with P1's coin held in hand (liveFid=0xFF, coinPlaced=false, pendingLocalCommit=false),
+	// preventing hand/coin desynchronization on 4xM / Vanilla queue back-out.
+	struct PracticeExitCssState
+	{
+		bool localCoinPlaced = false;
+		uint8_t localLiveFighterId = 0xFFu;
+		uint8_t localLiveCostumeId = 0u;
+		bool pendingLocalCommit = false;
+	};
+
+	inline constexpr PracticeExitCssState ResolvePracticeExitCssState() noexcept
+	{
+		return PracticeExitCssState{};
 	}
 
 	// Retail Smash 4 CharacterSelectBase::setupUiInput (0x0204ED88) GlobalUiInput action masks:
@@ -2967,7 +3051,7 @@ namespace Smash4Online
 		bool hasHandicapOverride,
 		bool roomHandicap,
 		uint16_t roomMaxPct,
-		bool hasRulesetCode,
+		bool hasExplicitRulesetHandicap,
 		bool modAllows,
 		uint16_t modMaxPct) noexcept
 	{
@@ -2986,7 +3070,7 @@ namespace Smash4Online
 			return ResolveEffectiveHandicapPolicy(
 				BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
 		}
-		if (!hasRulesetCode && modAllows)
+		if (!hasExplicitRulesetHandicap && modAllows)
 		{
 			const uint16_t req = (modMaxPct > 0u) ? modMaxPct : kMaxDirectHandicapPct;
 			return ResolveEffectiveHandicapPolicy(
@@ -3097,7 +3181,8 @@ namespace Smash4Online
 		bool scoreDisplay,
 		bool damageGauge,
 		bool pauseEnabled,
-		EffectiveHandicapPolicy hcPol) noexcept
+		EffectiveHandicapPolicy hcPol,
+		const std::array<uint32_t, 3>& itemSwitchMask = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu }) noexcept
 	{
 		uint64_t h = 14695981039346656037ULL;
 		auto mixU8 = [&](uint8_t v) { h ^= v; h *= 1099511628211ULL; };
@@ -3115,6 +3200,12 @@ namespace Smash4Online
 		mixU8(style);
 		mixU8(damageRatio);
 		mixU8(itemFrequency);
+		if (itemFrequency > 0u)
+		{
+			mixU32(itemSwitchMask[0]);
+			mixU32(itemSwitchMask[1]);
+			mixU32(itemSwitchMask[2]);
+		}
 		mixU8(scoreDisplay ? 1u : 0u);
 		mixU8(damageGauge ? 1u : 0u);
 		mixU8(setup.customSpecialsEnabled ? 1u : 0u);
@@ -5105,6 +5196,134 @@ namespace Smash4Online
 		if (activeMenuViewId >= 0 && activeMenuViewId != 2)
 			return true;
 		return false;
+	}
+
+	// Pure SSOT local CSS slot resolver for Bo3 / StageSetup re-entry:
+	// 1v1 Ranked/Unranked/Direct CSS ALWAYS uses slot 0 (even when online match localSlot == 1
+	// for P2!). Passing match slot 1 into appState+0xB58 reads empty slot 1 (120="No Name") and
+	// wipes the P2 player's custom controls between Game 1 and Game 2.
+	inline constexpr int ResolveReenterStrikeLocalCssSlot(bool inRoom, int roomLocalSlot) noexcept
+	{
+		if (!inRoom)
+			return 0;
+		const int slot = ResolveLocalCssCursorIdx(true, roomLocalSlot);
+		return (slot >= 0) ? slot : 0;
+	}
+
+	// Pure, idempotent match-launch shoulder routing resolver for Game 1, Ranked Bo3 Game 2/3,
+	// Direct/Room Rematch, and Salty Runback. Because ReturningToCss resets active shoulder routing
+	// to factory defaults, every match launch must re-arm Rollback::SetActiveMappedShoulderRouting
+	// directly from setup.players[localMatchSlot].keyConfig (whose raw Pro [0x21..0x2D] and Classic
+	// [0x2E..0x3A] slices stay intact even after Game 1 projection).
+	inline Rollback::MappedShoulderRouting ResolveMatchLaunchMappedShoulderRouting(
+		const MatchSetup& setup,
+		int localMatchSlot,
+		bool isForGloryMode,
+		LocalPadSource activeSrc) noexcept
+	{
+		if (!isForGloryMode || activeSrc == LocalPadSource::GameCube ||
+		    localMatchSlot < 0 || localMatchSlot >= 8)
+		{
+			return Rollback::MappedShoulderRouting{};
+		}
+		const auto& lp = setup.players[static_cast<size_t>(localMatchSlot)];
+		if (!lp.hasKeyConfig)
+			return Rollback::MappedShoulderRouting{};
+		std::array<uint8_t, 60> kcCopy = lp.keyConfig;
+		const bool useClassic = (activeSrc == LocalPadSource::Kpad) &&
+		                        !IsProKeyConfigSliceEdited(kcCopy) &&
+		                        IsClassicKeyConfigSliceEdited(kcCopy);
+		if (!ProjectActiveControllerKeyConfigToGc(kcCopy, activeSrc))
+			return Rollback::MappedShoulderRouting{};
+		return ComputeMappedShoulderRouting(kcCopy, useClassic);
+	}
+
+	// Skip retail MeleeScene::onEnterResult (0x02FBC450) on LRAS/disconnect aborts and Salty Runback
+	// where HookUpdateResult immediately skips xscene_result. Running retail onEnterResult without
+	// updateResult arms BattleUiManager result overlays, leaks HomeButton lock bit 0x12 ([0x102F706C]),
+	// and registers a meleeScene+0x3C4 callback in [0x102F711C] that onExitResult skips unregistering
+	// when meleeScene+0x3C8 is NULL.
+	inline constexpr bool ShouldSkipRetailOnEnterResult(bool abortingToCss, bool saltyRunback) noexcept
+	{
+		return abortingToCss || saltyRunback;
+	}
+
+	// Detects ANY stuck FadeManager fade-out OR captured-framebuffer overlay texture
+	// (+0x2C capFade, +0x2D/+0x2E captureTexActive, +0x2F/+0x30 captureTexPending) so
+	// returning to CSS after an early disconnect / LRAS abort can never leave a frozen
+	// end-match frame or white curtain overlaid on top of CSS.
+	inline bool ShouldClearStuckFadeManager(uint8_t active,
+	                                        uint32_t state,
+	                                        float alpha,
+	                                        uint8_t capFade,
+	                                        uint8_t capTex0,
+	                                        uint8_t capTex1,
+	                                        uint8_t capFlag0,
+	                                        uint8_t capFlag1) noexcept
+	{
+		return active != 0u || state != 0u || !std::isfinite(alpha) || alpha > 0.0f ||
+		       capFade != 0u || capTex0 != 0u || capTex1 != 0u || capFlag0 != 0u || capFlag1 != 0u;
+	}
+
+	// Post-match CSS return coin holder slot: when resetFid == 0xFF (abort / cleared fighter),
+	// return the coin to cursors[retSlot]'s hand instead of leaving holderSlot=0xFF (placed with fid=0xFF).
+	inline constexpr uint8_t ResolvePostMatchCssHolderSlot(int retSlot, uint8_t resetFid) noexcept
+	{
+		if (resetFid == 0xFFu && retSlot >= 0 && retSlot < 8)
+			return static_cast<uint8_t>(retSlot);
+		return 0xFFu;
+	}
+
+	struct RoomCssHandicapStepResult
+	{
+		uint8_t effectiveIdx = 0u;
+		uint8_t nextRememberedIdx = 0u;
+		bool writeToGuestSlot = false;
+		bool writeGlobalCache = false;
+	};
+
+	// Preserves a player's chosen Room/Direct CSS handicap across fighter swaps (coin pickup/drop)
+	// while still honoring intentional dial edits back to 0% on the same fighter and strictly
+	// enforcing 0% outside handicap-enabled modes (Vanilla, Ranked/Unranked/Twos Queues, disabled Rooms).
+	inline constexpr RoomCssHandicapStepResult ResolveRoomCssHandicapStep(
+		bool /*inRoom*/,
+		EffectiveHandicapPolicy hcPol,
+		uint8_t liveSlotHcIdx,
+		uint8_t rememberedHcIdx,
+		uint8_t liveFid,
+		uint8_t prevFid,
+		bool coinHeld,
+		bool prevCoinHeld) noexcept
+	{
+		RoomCssHandicapStepResult res{};
+		const bool modHcActive = (hcPol.handicapMode == 2u && hcPol.maxHandicapPct > 0u);
+		if (!modHcActive)
+		{
+			res.effectiveIdx = 0u;
+			res.nextRememberedIdx = 0u;
+			res.writeToGuestSlot = (liveSlotHcIdx != 0u);
+			res.writeGlobalCache = true;
+			return res;
+		}
+		const uint8_t clampedLive = ClampHandicapIdxForPolicy(liveSlotHcIdx, hcPol);
+		const uint8_t clampedRem = ClampHandicapIdxForPolicy(rememberedHcIdx, hcPol);
+		const bool holdingOrNoFighter = coinHeld || (liveFid == 0xFFu);
+		const bool fighterOrCoinTransition = (liveFid != prevFid) || (coinHeld != prevCoinHeld);
+		if (clampedLive == 0u && clampedRem > 0u && (holdingOrNoFighter || fighterOrCoinTransition))
+		{
+			// Retail CSS coin pickup/drop or fighter swap zeroed entry92[0]; preserve the player's
+			// remembered handicap seamlessly (the dial can only be edited when coin is placed on a fighter).
+			res.effectiveIdx = clampedRem;
+			res.nextRememberedIdx = clampedRem;
+			res.writeToGuestSlot = true;
+			res.writeGlobalCache = true;
+			return res;
+		}
+		res.effectiveIdx = clampedLive;
+		res.nextRememberedIdx = clampedLive;
+		res.writeToGuestSlot = (clampedLive != liveSlotHcIdx);
+		res.writeGlobalCache = true;
+		return res;
 	}
 
 	// Shutdown / reset state on emulator exit.

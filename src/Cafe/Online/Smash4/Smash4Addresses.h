@@ -216,9 +216,15 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaPracticeSceneName = 0x10020F70u;
 	constexpr uint32_t kVaSystemIngameCallSceneName = 0x10020F80u;
 	constexpr uint32_t kVaStageInit1 = 0x03014638u;
+	constexpr uint32_t kVaStageInitCore = 0x03014700u;
 	constexpr uint32_t kVaStageInit2 = 0x03014E28u;
 	constexpr uint32_t kVaStageSetPractice = 0x03014D3Cu;
 	constexpr uint32_t kVaStageInit3 = 0x03020B80u;
+	constexpr uint32_t kInternalStageIdOnlineTraining = 0x62u;
+	constexpr uint32_t kVaFadeManagerFinishImmediate = 0x03023BD0u;
+	constexpr uint32_t kVaHomeButtonMgrPtr = 0x102F706Cu;
+	constexpr uint32_t kVaHomeButtonSetLock = 0x0287EBF8u;
+	constexpr uint32_t kVaCssGlobalHandicapIdx = 0x103393F0u;
 	constexpr uint32_t kVaMatchFrameCounter = 0x10470D14u;
 	constexpr uint32_t kVaFighterForceWaitFromEntry = 0x02E47F70u;
 	constexpr uint32_t kVaFighterEnableControls = 0x02E48080u;

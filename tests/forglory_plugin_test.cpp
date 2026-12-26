@@ -734,6 +734,44 @@ int main()
 			FG_CHECK(std::isfinite(e2.effectiveJitterMs) && e2.effectiveJitterMs >= 15.0f);
 		}
 
+		// #187 Stache regression: G2 disconnect/desync timeout spike (132.2ms at frame 94) MUST NOT
+		// poison PeerLinkQualityState and latch G3 (92.5ms RTT, 2.8ms jitter) into 5-6f delay.
+		{
+			ForGloryOnline::PeerLinkQualityState stacheHist{};
+			// G1 completed cleanly at ~82ms RTT, ~3.5ms steady jitter -> 2f.
+			const auto g1Est = stacheHist.ObserveProbe(82.0f, 3.0f);
+			FG_CHECK(ComputeEffectiveLocalDelay(
+				DelayMode::Auto, AutoDelayProfile::Normal, 2,
+				g1Est.effectiveRttMs, g1Est.effectiveJitterMs, 1) == 2);
+			FG_CHECK(stacheHist.ObserveCompletedMatch(82.0f, 3.5f, 3.5f, 5400, false, 0u));
+
+			// G2 disconnects at frame 94 with a 132.2ms timeout jitter burst -> MUST be ignored!
+			FG_CHECK(!stacheHist.ObserveCompletedMatch(88.0f, 132.2f, 132.2f, 94, true, 0u));
+			// Desynced or short-aborted (<300f) matches also MUST NOT poison peer history.
+			FG_CHECK(!stacheHist.ObserveCompletedMatch(88.0f, 95.0f, 95.0f, 1200, false, 1u));
+			FG_CHECK(!stacheHist.ObserveCompletedMatch(88.0f, 80.0f, 80.0f, 120, false, 0u));
+
+			// G3 starts cleanly at 92.5ms RTT, 2.8ms jitter -> stays 2f (NOT 6f)!
+			const auto g3Est = stacheHist.ObserveProbe(92.5f, 2.8f);
+			FG_CHECK(g3Est.retainedJitterMs < 10.0f);
+			FG_CHECK(ComputeEffectiveLocalDelay(
+				DelayMode::Auto, AutoDelayProfile::Normal, 2,
+				g3Est.effectiveRttMs, g3Est.effectiveJitterMs, 1) == 2);
+
+			// Steady EWMA jitter dampens an isolated transient stall spike on a clean match.
+			float steady = 0.0f;
+			uint32_t samples = 0u;
+			for (int i = 0; i < 30; ++i)
+				steady = ForGloryOnline::PeerLinkQualityState::UpdateSteadyJitterEwma(steady, 3.0f, samples);
+			steady = ForGloryOnline::PeerLinkQualityState::UpdateSteadyJitterEwma(steady, 132.2f, samples);
+			FG_CHECK(steady < 12.0f);
+
+			// Direct ObserveMatch bounds retainedJitterMs at kMaxRetainedJitterMs (40ms).
+			ForGloryOnline::PeerLinkQualityState capped{};
+			capped.ObserveMatch(90.0f, 132.2f, 132.2f);
+			FG_CHECK(capped.retainedJitterMs <= ForGloryOnline::PeerLinkQualityState::kMaxRetainedJitterMs + 0.01f);
+		}
+
 		// Smooth curve: <=35 -> 1f, <=75 -> 2f, <=115 -> 3f, <=155 -> 4f, <=200 -> 5f, >200 -> 6f.
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 12.0f, 1) == 1);
 		FG_CHECK(ComputeEffectiveLocalDelay(DelayMode::Auto, AutoDelayProfile::Smooth, 2, 35.0f, 1) == 1);

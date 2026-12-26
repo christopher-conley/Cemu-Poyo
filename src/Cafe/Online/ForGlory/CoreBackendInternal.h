@@ -68,6 +68,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	bool EncodePresenceHeartbeat(uint64_t clientId,
 	                             PresenceState state,
 	                             uint8_t flags,
+	                             uint16_t packedClientVersion,
 	                             const std::array<uint8_t, 32>& manifestSha256,
 	                             const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
 	                             std::string_view playKey,
@@ -365,6 +366,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		float m_lastMeasuredPeerRttMs = 0.0f;
 		float m_lastMeasuredPeerJitterMs = 0.0f;
 		float m_matchPeakJitterMs = 0.0f;
+		float m_matchSteadyJitterMs = 0.0f;
+		uint32_t m_healthyMatchSamples = 0u;
+		bool m_matchQualityRecordedForMatch = false;
 		float m_lastLiveRttForSummaryMs = 0.0f;
 		std::string m_lastLiveRouteForSummary;
 		mutable std::atomic<bool> m_everSwitchedToDirect{ false };
@@ -431,6 +435,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		std::vector<std::vector<uint8_t>> linkedStages;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
+		bool hasExplicitHandicap = false;
 	};
 
 	// ---- Stage setup state ----
@@ -587,6 +592,25 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::string g_lastIpcStatus;
 	extern std::string g_lastIpcMsg;
 	extern std::string g_lastDelayIpcReqId;
+	extern bool g_requestUpdateLatched;
+	extern std::string g_requestUpdateVersion;
+	extern bool g_seenLauncherIpcThisRun;
+	extern std::optional<bool> g_launcherModeTestOverride;
+	extern std::string g_serverMinOnlineVersion;
+	extern std::string g_serverLatestVersion;
+	extern std::string g_mmRequiredUpdateVersion;
+	extern bool g_serverMaintenanceActive;
+	extern std::string g_serverMaintenanceMessage;
+	extern std::string g_serverMaintenanceEta;
+	extern bool g_mmMaintenanceActive;
+	extern std::string g_mmMaintenanceEta;
+	struct ServerStatusPollClock
+	{
+		uint64_t fetchedMs = 0u;
+	};
+	extern bool g_serverStatusFetchInFlight;
+	extern ServerStatusPollClock g_serverStatusPollClock;
+	extern std::function<void()> g_cleanCloseCallback;
 	extern OfflineDelayPolicyConfig g_offlineDelayPolicy;
 	extern std::optional<int> g_lastOnlineDelayFrames;
 	extern OfflineDelayChangedFn g_offlineDelayChangedCb;
@@ -603,6 +627,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	extern std::string g_rankedMatchId;
 	extern int g_rankedLocalSlot;
 	extern bool g_rankedEnteredStageSelect;
+	extern bool g_rankedAbortReported;
 	extern BrawlOnlineCore::RankedRankInfo g_rankedRankInfo;
 
 	extern smash4_online::ReplayRecorder g_replayRecorder;
@@ -615,6 +640,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	// ---- Cross-TU internal helpers (all require g_mtx held) ----
 	std::string ToUpperAscii(std::string_view raw);
 	void ParseUserJsonFileLocked(bool force);
+	bool EnqueueRankedWindowCloseLeaveIfActiveLocked();
 
 	// Resolve game-status.json room.players count cleanly without upward-only max clamping:
 	// - When an authoritative RoomRoster snapshot is active, trust occupiedSlots directly
@@ -656,6 +682,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void BroadcastRoomRulesS4rrLocked();
 
 	void WriteGameStatusLocked(bool force);
+	bool IsLaunchedViaLauncherLocked() noexcept;
 	void PollJoinRoomIpcLocked(bool force);
 	void PollInputDelayIpcLocked(bool force);
 	OfflineDelayRuntimeState CurrentOfflineDelayRuntimeLocked() noexcept;

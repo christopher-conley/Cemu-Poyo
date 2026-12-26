@@ -460,14 +460,17 @@ namespace Smash4Online::Detail
 			WriteU8(r + 0x0Fu, dmgGauge ? 1u : 0u);
 			WriteU8(r + 0x10u, 0xFFu); // SD penalty -1
 		}
-		// Items (cleared when Off)
-		WriteU8(kVaAppState + 0xE4u, itemFreq);
-		if (itemFreq == 0u)
+		// Items (canonical 96-bit item switch mask: zeroed when Off, synced mask when On)
+		std::array<uint32_t, 3> roomItemMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 		{
-			WriteBE32(kVaAppState + 0xE8u, 0u);
-			WriteBE32(kVaAppState + 0xECu, 0u);
-			WriteBE32(kVaAppState + 0xF0u, 0u);
+			std::lock_guard lk(g_mtx);
+			roomItemMask = g_roomRules.itemSwitchMask;
 		}
+		const auto effItemMask = ResolveEffectiveOnlineItemSwitchMask(itemFreq, roomItemMask);
+		WriteU8(kVaAppState + 0xE4u, itemFreq);
+		WriteBE32(kVaAppState + 0xE8u, effItemMask[0]);
+		WriteBE32(kVaAppState + 0xECu, effItemMask[1]);
+		WriteBE32(kVaAppState + 0xF0u, effItemMask[2]);
 		const bool isTwosMode = !isRoom && (inTwosParty || searchMode == BrawlOnlineCore::SearchMode::Twos);
 		WriteBE32(kVaGlobalModeId, 0x01u);
 		WriteCssRuleBlock(!isRoom, isTwosMode, stocks, mins, teamAtk, pauseNorm, style, dmgRatio, scoreDisp, dmgGauge, handicapMode);
@@ -3222,6 +3225,7 @@ namespace Smash4Online::Detail
 			bool doCommit = false;
 			int cSlot = 0;
 			uint8_t cFid = 0xFFu, cCid = 0u, cTeam = 0u;
+			uint32_t cMiiSlot = 0xFFFFFFFFu;
 			{
 				std::lock_guard lk(g_mtx);
 				if (g_pendingLocalCommit)
@@ -3232,6 +3236,7 @@ namespace Smash4Online::Detail
 					cFid = g_pendingLocalCommitFid;
 					cCid = g_pendingLocalCommitCid;
 					cTeam = g_pendingLocalCommitTeam;
+					cMiiSlot = g_rememberedMiiSlot;
 				}
 			}
 			const uint32_t slotEntryVa = VaSlotEntry92Scratch();
@@ -3239,7 +3244,7 @@ namespace Smash4Online::Detail
 			    slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 			{
 				uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
-				PrepareSlotEntry92(dst, cSlot, false, 2u, cFid, cCid, cTeam);
+				PrepareSlotEntry92(dst, cSlot, false, 2u, cFid, cCid, cTeam, cMiiSlot);
 				const uint32_t savedR3 = ctx.gpr[3];
 				const uint32_t savedR4 = ctx.gpr[4];
 				g_inCommitSlotEntry = true;
@@ -3270,19 +3275,21 @@ namespace Smash4Online::Detail
 		uint8_t liveFid = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x02u) : 0xFFu;
 		uint8_t liveCid = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x04u) : 0u;
 		bool coinHeld = (localSlotIdx >= 0) ? IsLocalCoinHeldInHandForSlot(localSlotIdx) : false;
-		const uint32_t localCursorState = (localSlotIdx >= 0) ? ReadLocalCursorState(localSlotIdx) : 0u;
+		const bool localCursorActive = (localSlotIdx >= 0) ? IsLocalCursorActiveForSlot(localSlotIdx) : false;
 		const bool localSittingOut =
 			(inRoom && localSlotIdx >= 0 && localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()) &&
 			 (rmSlotProbe.slots[localSlotIdx].sittingOut || rmSlotProbe.slots[localSlotIdx].watching));
 
 		// INVARIANT-OWNERSHIP(room-guest-cursor): Room slots 1..3 have no native tryJoinAllPads
 		// binding on late RoomReply, Sit-Out return, or controller reconnect; re-bind if inactive.
-		if (localSlotIdx >= 0 &&
-		    // INVARIANT-OWNERSHIP(room-guest-cursor): keep local Room cursor bound to localSlotIdx.
-		    ShouldSelfHealRoomLocalCursor(
-		        inRoom, localSlotIdx, localSittingOut, kind0, liveFid, coinHeld,
-		        IsLocalCursorActiveForSlot(localSlotIdx) ? localCursorState : 0u, mockActiveTop, cssF) &&
-		    g_hasCommitSlotEntry && !g_inCommitSlotEntry)
+		// Never overwrite an already-selected fighter (liveFid != 0xFF) with CommitSlotEntry(0xFF)!
+		const bool needCursorRebind = (localSlotIdx >= 0) &&
+			ShouldRebindInactiveRoomLocalCursor(
+				inRoom, localSlotIdx, localSittingOut, kind0, localCursorActive, mockActiveTop, cssF);
+		const bool needEmptyCoinHeal = (localSlotIdx >= 0) &&
+			ShouldRecoverUnheldEmptyRoomCoin(
+				inRoom, localSlotIdx, localSittingOut, kind0, liveFid, coinHeld, mockActiveTop, cssF);
+		if ((needCursorRebind || needEmptyCoinHeal) && g_hasCommitSlotEntry && !g_inCommitSlotEntry)
 		{
 			int32_t healPadSlot = -1;
 			uint32_t healPadObj = 0u;
@@ -3290,7 +3297,8 @@ namespace Smash4Online::Detail
 			WriteCssPadSlotsToGuestWithPad(localSlotIdx, healPadSlot, true);
 			EnsureLocalRoomCursorActive(ctx, localSlotIdx, healPadSlot, healPadObj);
 			const uint32_t healEntryVa = VaSlotEntry92Scratch();
-			if (healEntryVa != 0u && memory_isAddressRangeAccessible(healEntryVa, 92u))
+			if (needEmptyCoinHeal && liveFid == 0xFFu &&
+			    healEntryVa != 0u && memory_isAddressRangeAccessible(healEntryVa, 92u))
 			{
 				const uint8_t healTeam = (localSlotIdx < static_cast<int>(rmSlotProbe.slots.size()))
 					? rmSlotProbe.slots[localSlotIdx].team : 0u;
@@ -3356,12 +3364,45 @@ namespace Smash4Online::Detail
 			WriteU8(sb0 + 0x18u + 0x08u, liveCid);
 		}
 
+		// Preserve the local player's Room handicap across CSS fighter swaps / coin drops
+		// (retail 0x02049C70 reads [0x103393F3] on coin drop and resets to 0 unless kept synced)
+		// while still honoring intentional dial edits back to 0% and enforcing 0% outside Rooms.
 		// Surface clear match-wide Input Buffer notice whenever 4xM 10%/20%/30% Handicap is selected on CSS.
 		{
 			static uint8_t s_lastWarnedHandicapIdx = 0u;
 			const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
 			const bool modHcActive = (hcPol.handicapMode == 2u && hcPol.maxHandicapPct > 0u);
-			const uint8_t curHcIdx = (modHcActive && sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x00u) : 0u;
+			const uint8_t rawLiveHcIdx = (sb0 != 0u) ? ReadU8(sb0 + 0x18u + 0x00u) : 0u;
+			uint8_t prevRemHc = 0u;
+			uint8_t prevFid = 0xFFu;
+			bool prevHeld = true;
+			{
+				std::lock_guard lk(g_mtx);
+				prevRemHc = g_rememberedRoomHandicapIdx;
+				prevFid = g_roomHandicapCssTracker.observedFid;
+				prevHeld = g_roomHandicapCssTracker.observedCoinHeld;
+			}
+			const RoomCssHandicapStepResult hcStep = ResolveRoomCssHandicapStep(
+				inRoom, hcPol, rawLiveHcIdx, prevRemHc, liveFid, prevFid, coinHeld, prevHeld);
+			{
+				std::lock_guard lk(g_mtx);
+				g_rememberedRoomHandicapIdx = hcStep.nextRememberedIdx;
+				g_roomHandicapCssTracker.observedFid = liveFid;
+				g_roomHandicapCssTracker.observedCoinHeld = coinHeld;
+			}
+			if (sb0 != 0u && localSlotIdx >= 0 && localSlotIdx < 8 && hcStep.writeToGuestSlot)
+			{
+				WriteU8(sb0 + 0x18u + 0x00u, hcStep.effectiveIdx);
+				const uint16_t hcDmg = (hcStep.effectiveIdx < kFourXmHandicapOptions.size())
+					? kFourXmHandicapOptions[hcStep.effectiveIdx] : 0u;
+				if (IsGuestWritable(kVaCssSelectionBlock + 0x448u + static_cast<uint32_t>(localSlotIdx) * 2u, 2u))
+					WriteBE16(kVaCssSelectionBlock + 0x448u + static_cast<uint32_t>(localSlotIdx) * 2u, hcDmg);
+			}
+			if (hcStep.writeGlobalCache && IsGuestWritable(kVaCssGlobalHandicapIdx, 4u))
+			{
+				WriteBE32(kVaCssGlobalHandicapIdx, static_cast<uint32_t>(hcStep.effectiveIdx));
+			}
+			const uint8_t curHcIdx = modHcActive ? hcStep.effectiveIdx : 0u;
 			if (curHcIdx != s_lastWarnedHandicapIdx)
 			{
 				s_lastWarnedHandicapIdx = curHcIdx;
@@ -3477,8 +3518,14 @@ namespace Smash4Online::Detail
 				const uint32_t slotEntryVa = VaSlotEntry92Scratch();
 				if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 				{
+					uint32_t panelMiiSlot = 0xFFFFFFFFu;
+					if (localRoomSlot >= 0 && slotIdx == localRoomSlot && fid >= 1u && fid <= 3u)
+					{
+						std::lock_guard lk(g_mtx);
+						panelMiiSlot = g_rememberedMiiSlot;
+					}
 					uint8_t* dst = memory_getPointerFromVirtualOffset(slotEntryVa);
-					PrepareSlotEntry92(dst, slotIdx, false, kind, fid, cid, team);
+					PrepareSlotEntry92(dst, slotIdx, false, kind, fid, cid, team, panelMiiSlot);
 					const uint32_t savedR3 = ctx.gpr[3];
 					const uint32_t savedR4 = ctx.gpr[4];
 					g_inCommitSlotEntry = true;

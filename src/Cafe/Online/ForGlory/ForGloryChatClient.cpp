@@ -1667,6 +1667,12 @@ namespace
 		{
 			if (const char* envVer = std::getenv("FORGLORY_CLIENT_VERSION"); envVer && envVer[0] != '\0')
 				raw = envVer;
+			else if (const char* launcherVer = std::getenv("FORGLORY_LAUNCHER_VERSION"); launcherVer && launcherVer[0] != '\0')
+			{
+				raw = launcherVer;
+				if (raw.find('-') == std::string::npos)
+					raw += "-cemu-poyo";
+			}
 		}
 		std::wstring ua = L"4Glory/";
 		size_t appended = 0u;
@@ -1682,7 +1688,7 @@ namespace
 			}
 		}
 		if (appended == 0u)
-			ua += L"0.3.15-cemu-poyo";
+			ua += L"0.3.17-cemu-poyo";
 		return ua;
 	}
 } // namespace

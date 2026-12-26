@@ -182,6 +182,8 @@ namespace BrawlOnlineCore
 		bool stockControl = false;
 		bool handicap = false;
 		uint16_t handicapMaxPercent = 0u;
+		bool hasExplicitHandicap = false;
+		std::array<uint32_t, 3> itemSwitchMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 	};
 
 	struct RoomRulesetSnapshot

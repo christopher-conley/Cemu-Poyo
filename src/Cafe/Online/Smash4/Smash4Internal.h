@@ -180,6 +180,8 @@ namespace Smash4Online::Detail
 		None = 0,
 		OnlineMenuNotice = 1,
 		RankedPingCheck = 2,
+		UpdateRequiredConfirm = 3,
+		UpdateRequiredNotice = 4,
 	};
 
 	struct PendingNativePopup
@@ -345,6 +347,9 @@ namespace Smash4Online::Detail
 	extern bool g_hasStateQueuePush;
 	extern bool g_hasPracticeUpdateMatchState;
 	extern bool g_hasPracticeActivateHelpers;
+	extern bool g_hasStageInitCore;
+	extern bool g_hasFadeMgrFinishImmediate;
+	extern bool g_hasHomeButtonSetLock;
 	extern std::atomic<bool> g_bootToOnlinePending;
 	extern std::atomic<bool> g_bootToOnlineWantWifiView;
 	extern std::atomic<bool> g_bootJoinCurtainActive;
@@ -372,6 +377,17 @@ namespace Smash4Online::Detail
 	extern uint8_t g_rememberedFighterId;
 	extern uint8_t g_rememberedCostumeId;
 	extern uint32_t g_rememberedMiiSlot;
+	struct RoomHandicapCssTracker
+	{
+		uint8_t observedFid = 0xFFu;
+		bool observedCoinHeld = true;
+	};
+	struct SceneReplaceFadeState
+	{
+		std::atomic<bool> roomRejectFadeClear{ false };
+	};
+	extern uint8_t g_rememberedRoomHandicapIdx;
+	extern RoomHandicapCssTracker g_roomHandicapCssTracker;
 	extern bool g_hasRememberedPick;
 	extern bool g_restoredPickThisVisit;
 	extern bool g_restoredPickActive;
@@ -456,6 +472,8 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_nativePopupOpen;
 	extern std::atomic<bool> g_nativePopupDrainRelease;
 	extern NativePopupPurpose g_activeNativePopupPurpose;
+	extern std::string g_pendingUpdateRequiredVersion;
+	extern SceneReplaceFadeState g_sceneReplaceFadeState;
 	extern std::atomic<bool> g_pendingCloseNativePopup;
 	extern std::atomic<uint32_t> g_btn08Widget;
 	extern std::atomic<uint32_t> g_btn08RefreshEpoch;
@@ -856,6 +874,10 @@ namespace Smash4Online::Detail
 	bool ShouldBlockOnlineMenuAction(std::string& bannerOut);
 	void HideDisabledWifiMenuTiles(PoyoBridge::GuestHookContext& ctx, uint32_t viewThis) noexcept;
 	void ClearStuckFadeOutIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
+	bool MaybePromptUpdateRequiredIfBlocked(bool allowRefresh = false) noexcept;
+	bool MaybePromptMaintenanceIfBlocked(bool allowRefresh = false) noexcept;
+	void ApplyWaitingRoomBattleModeToGuest() noexcept;
+	void RestoreMeleeBattleModeInGuest(bool onlyIfWaitingRoomMode) noexcept;
 	void EnsureMenuCommonFullModeIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept;
 	bool TryConsumePendingSceneReplace(PoyoBridge::GuestHookContext& ctx) noexcept;
 	PoyoBridge::GuestHookAction HookFriendListCtor(PoyoBridge::GuestHookContext&, void*) noexcept;

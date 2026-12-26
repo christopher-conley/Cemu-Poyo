@@ -179,6 +179,11 @@ if(ENABLE_SDL)
 	target_link_libraries(CemuWxGui PRIVATE SDL3::SDL3)
 endif()
 
+if(ENABLE_4GLORY_PLUGIN)
+	target_compile_definitions(CemuWxGui PRIVATE ENABLE_4GLORY_PLUGIN=1)
+	target_link_libraries(CemuWxGui PRIVATE smash4_online::core)
+endif()
+
 if(UNIX AND NOT APPLE)
 	if(ENABLE_FERAL_GAMEMODE)
 		target_link_libraries(CemuWxGui PRIVATE gamemode)

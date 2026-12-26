@@ -4990,7 +4990,7 @@ namespace
 				0x84, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
 			};
 			std::array<uint8_t, kMmPresenceHeartbeatWireBytes> hb{};
-			BFG_CHECK(EncodePresenceHeartbeat(0x123456789ABCDEF0ull, PresenceState::kInMatch, 0u, manifest, uid, "pk_live_012345", hb));
+			BFG_CHECK(EncodePresenceHeartbeat(0x123456789ABCDEF0ull, PresenceState::kInMatch, 0u, 0u, manifest, uid, "pk_live_012345", hb));
 			BFG_CHECK(hb.size() == 116u);
 			BFG_CHECK(wiiunet::wire::rd_u32_le(hb.data()) == smash4_online::kMmMagic);
 			BFG_CHECK(hb[4] == 1u && hb[5] == 0x24u);
@@ -5004,11 +5004,21 @@ namespace
 			const uint32_t hbCrc = wiiunet::crc32(hb.data() + 12u, 104u, wiiunet::crc32(hb.data(), 8u, 0u));
 			BFG_CHECK(wiiunet::wire::rd_u32_le(hb.data() + 8u) == hbCrc);
 
+			// Packed client release version (0.3.17 = 0x0311) sets MM_PRESENCE_FLAG_CLIENT_VERSION (bit 1) in b[9] and u16_le in b[10..12]
+			std::array<uint8_t, kMmPresenceHeartbeatWireBytes> hbVer{};
+			BFG_CHECK(EncodePresenceHeartbeat(
+				0x123456789ABCDEF0ull, PresenceState::kInMatch, smash4_online::kMmPresenceFlagRulesetRev,
+				0x0311u, manifest, uid, "pk_live_012345", hbVer));
+			BFG_CHECK(hbVer[21] == (smash4_online::kMmPresenceFlagRulesetRev | smash4_online::kMmPresenceFlagClientVersion));
+			BFG_CHECK(wiiunet::wire::rd_u16_le(hbVer.data() + 22u) == 0x0311u);
+			const uint32_t hbVerCrc = wiiunet::crc32(hbVer.data() + 12u, 104u, wiiunet::crc32(hbVer.data(), 8u, 0u));
+			BFG_CHECK(wiiunet::wire::rd_u32_le(hbVer.data() + 8u) == hbVerCrc);
+
 			// Invalid inputs fail closed
-			BFG_CHECK(!EncodePresenceHeartbeat(0ull, PresenceState::kMenuIdle, 0u, manifest, uid, "pk", hb));
-			BFG_CHECK(!EncodePresenceHeartbeat(1ull, static_cast<PresenceState>(3u), 0u, manifest, uid, "pk", hb));
-			BFG_CHECK(!EncodePresenceHeartbeat(1ull, PresenceState::kMenuIdle, 0u, manifest, uid, "", hb));
-			BFG_CHECK(!EncodePresenceHeartbeat(1ull, PresenceState::kMenuIdle, 0u, manifest, uid, std::string(45u, 'a'), hb));
+			BFG_CHECK(!EncodePresenceHeartbeat(0ull, PresenceState::kMenuIdle, 0u, 0u, manifest, uid, "pk", hb));
+			BFG_CHECK(!EncodePresenceHeartbeat(1ull, static_cast<PresenceState>(3u), 0u, 0u, manifest, uid, "pk", hb));
+			BFG_CHECK(!EncodePresenceHeartbeat(1ull, PresenceState::kMenuIdle, 0u, 0u, manifest, uid, "", hb));
+			BFG_CHECK(!EncodePresenceHeartbeat(1ull, PresenceState::kMenuIdle, 0u, 0u, manifest, uid, std::string(45u, 'a'), hb));
 
 			std::array<uint8_t, kMmPresenceLeaveWireBytes> lv{};
 			BFG_CHECK(EncodePresenceLeave(0xCAFEBABEull, uid, "pk_live_012345", lv));
@@ -6629,10 +6639,15 @@ namespace
 			BFG_CHECK(ShouldSyncLocalCursor0SelectedState(2u));
 			BFG_CHECK(ShouldSyncLocalCursor0SelectedState(9u));
 
-			// (d) Self-heal covers localSlotIdx >= 0 (Host slot 0 AND Guests 1..3) when cursor0 is inactive or unheld.
-			// Host slot 0 after game with kind0=2, liveFid=0 (Random), coinHeld=false, cursor0State=0 -> self-heals at cssF=30.
+			// (d) #182: Self-heal MUST NEVER wipe an already-selected fighter (liveFid != 0xFF) even when
+			// cursor stateObj+0x14 transiently reads 0; cursor rebind is strictly decoupled from empty-coin recovery!
 			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0u, false, 0u, false, 15u));
-			BFG_CHECK(ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0u, false, 0u, false, 30u));
+			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0u, false, 0u, false, 30u));
+			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 19u, false, 0u, false, 30u));
+			BFG_CHECK(!ShouldRecoverUnheldEmptyRoomCoin(true, 0, false, 2u, 19u, false, false, 30u));
+			// Truly inactive cursor rebinds cursor activation ONLY (without wiping liveFid):
+			BFG_CHECK(ShouldRebindInactiveRoomLocalCursor(true, 0, false, 2u, false, false, 30u));
+			BFG_CHECK(!ShouldRebindInactiveRoomLocalCursor(true, 0, false, 2u, true, false, 30u));
 			// Active cursor0 with placed fighter (state=9, liveFid=0, coinHeld=false) -> MUST NOT disturb!
 			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0u, false, 9u, false, 30u));
 			// Active cursor0 holding coin (state=2, liveFid=0xFF, coinHeld=true) -> MUST NOT disturb!
@@ -6640,8 +6655,11 @@ namespace
 			// Unheld empty slot (kind0=2, liveFid=0xFF, coinHeld=false) on Host (0) or Guest (1) -> self-heals!
 			BFG_CHECK(ShouldSelfHealRoomLocalCursor(true, 0, false, 2u, 0xFFu, false, 2u, false, 30u));
 			BFG_CHECK(ShouldSelfHealRoomLocalCursor(true, 1, false, 2u, 0xFFu, false, 2u, false, 30u));
+			BFG_CHECK(ShouldRecoverUnheldEmptyRoomCoin(true, 0, false, 2u, 0xFFu, false, false, 30u));
+			BFG_CHECK(ShouldRecoverUnheldEmptyRoomCoin(true, 1, false, 2u, 0xFFu, false, false, 30u));
 			// Sitting out -> MUST NOT self-heal!
 			BFG_CHECK(!ShouldSelfHealRoomLocalCursor(true, 0, true, 2u, 0xFFu, false, 0u, false, 30u));
+			BFG_CHECK(!ShouldRebindInactiveRoomLocalCursor(true, 0, true, 2u, false, false, 30u));
 		}
 
 		// 4. #41: Sitting out -> returning restores Human slot (kind=2) + held coin in cursor0's hand
@@ -11441,9 +11459,9 @@ namespace
 	{
 		// 1. Dynamic User-Agent & bumped default client version (zero hardcoded 0.2.1 / 0.3.11)
 		{
-			BFG_CHECK(std::string(ForGloryOnline::CoreBackend::kDefaultClientVersion) == "0.3.15-cemu-poyo");
-			BFG_CHECK(ForGloryOnline::CoreBackend::BuildHttpUserAgent("0.3.15-cemu-poyo") == "4Glory/0.3.15-cemu-poyo");
-			BFG_CHECK(ForGloryOnline::CoreBackend::BuildHttpUserAgentWide("0.3.15-cemu-poyo") == L"4Glory/0.3.15-cemu-poyo");
+			BFG_CHECK(std::string(ForGloryOnline::CoreBackend::kDefaultClientVersion) == "0.3.17-cemu-poyo");
+			BFG_CHECK(ForGloryOnline::CoreBackend::BuildHttpUserAgent("0.3.17-cemu-poyo") == "4Glory/0.3.17-cemu-poyo");
+			BFG_CHECK(ForGloryOnline::CoreBackend::BuildHttpUserAgentWide("0.3.17-cemu-poyo") == L"4Glory/0.3.17-cemu-poyo");
 			BFG_CHECK(ForGloryOnline::CoreBackend::BuildHttpUserAgent("0.3.16-beta.1") == "4Glory/0.3.16-beta.1");
 		}
 
@@ -12728,6 +12746,601 @@ namespace
 		fs::remove_all(tmpDir, ec);
 		std::printf("  [PASS] Suite 54: v0.3.15 room rematch (2P/3P/4P/Teams) & Direct/Ranked S4SK determinism\n");
 	}
+	void TestV0317StabilizationAndUpdateBeforeOnline()
+	{
+		// 1. #190/#179/#180: Mod-agnostic room handicap inheritance (G8.15) across Vanilla, 4xM 1.8.2, 4xM Dev, custom mods
+		{
+			using namespace Smash4Online;
+			// Direct-to-lobby room with built-in 4XM1V1/4XM2V2 or LOCAL-* omitting "handicap" (hasExplicit=false):
+			// inherits mod default {2, 30} on 4xM 1.8.2 / 4xM Dev, {0, 0} on Vanilla, and {2, 20} on arbitrary mod!
+			const auto fourXmDefault = ResolveEffectiveRoomHandicapPolicy(false, false, 0u, false, true, 30u);
+			BFG_CHECK(fourXmDefault.handicapMode == 2u && fourXmDefault.maxHandicapPct == 30u);
+			const auto vanillaDefault = ResolveEffectiveRoomHandicapPolicy(false, false, 0u, false, false, 0u);
+			BFG_CHECK(vanillaDefault.handicapMode == 0u && vanillaDefault.maxHandicapPct == 0u);
+			const auto customModDefault = ResolveEffectiveRoomHandicapPolicy(false, false, 0u, false, true, 20u);
+			BFG_CHECK(customModDefault.handicapMode == 2u && customModDefault.maxHandicapPct == 20u);
+
+			// Explicit ruleset "handicap": false (hasExplicit=true, roomHandicap=false) disables handicap cleanly:
+			const auto explicitOff = ResolveEffectiveRoomHandicapPolicy(false, false, 0u, true, true, 30u);
+			BFG_CHECK(explicitOff.handicapMode == 0u && explicitOff.maxHandicapPct == 0u);
+
+			// Explicit ruleset "handicap": true with handicapMaxPercent=0 resolves to mod default (30%) or room cap (80%):
+			const auto explicitOnDefaultCap = ResolveEffectiveRoomHandicapPolicy(false, true, 0u, true, true, 30u);
+			BFG_CHECK(explicitOnDefaultCap.handicapMode == 2u && explicitOnDefaultCap.maxHandicapPct == 30u);
+
+			// Host toggling Handicap ON/OFF in native Room Rules sets hasHandicapOverride=true (wins even over pre-0.3.17 LOCAL-* handicap=false):
+			const auto hostOverrideOn = ResolveEffectiveRoomHandicapPolicy(true, true, 80u, true, true, 30u);
+			BFG_CHECK(hostOverrideOn.handicapMode == 2u && hostOverrideOn.maxHandicapPct == 80u);
+			const auto hostOverrideOff = ResolveEffectiveRoomHandicapPolicy(true, false, 0u, false, true, 30u);
+			BFG_CHECK(hostOverrideOff.handicapMode == 0u && hostOverrideOff.maxHandicapPct == 0u);
+
+			// 4P Teams S4RM pack/unpack guarantees all 4 slots resolve identical handicap policy:
+			const uint8_t wire = PackS4rmBansAndHandicap(3u, true, true, 30u);
+			uint8_t ub = 0u;
+			bool uHas = false, uOn = false;
+			uint16_t uMax = 0u;
+			UnpackS4rmBansAndHandicap(wire, ub, uHas, uOn, uMax);
+			BFG_CHECK(ub == 3u && uHas && uOn && uMax == 30u);
+		}
+
+		// 2. #189: PracticeScene exit leaves native CSS coin-in-hand (no auto-prefill commit desync)
+		{
+			const auto ex = Smash4Online::ResolvePracticeExitCssState();
+			BFG_CHECK(!ex.localCoinPlaced);
+			BFG_CHECK(ex.localLiveFighterId == 0xFFu);
+			BFG_CHECK(ex.localLiveCostumeId == 0u);
+			BFG_CHECK(!ex.pendingLocalCommit);
+		}
+
+		// 3. #174: Room items 96-bit switch mask canonicalization + S4SK parity
+		{
+			using namespace Smash4Online;
+			const std::array<uint32_t, 3> customMask{ 0x12345678u, 0x9ABCDEF0u, 0x00FF00FFu };
+			const auto offMask = ResolveEffectiveOnlineItemSwitchMask(0u, customMask);
+			BFG_CHECK(offMask[0] == 0u && offMask[1] == 0u && offMask[2] == 0u);
+			const auto onMask = ResolveEffectiveOnlineItemSwitchMask(2u, customMask);
+			BFG_CHECK(onMask == customMask);
+
+			MatchSetup s{};
+			s.stageId = 1u;
+			s.stockCount = 2u;
+			s.timeMinutes = 6u;
+			s.matchSeed = 0x123456789ABCDEF0ULL;
+			s.players[0].active = true;
+			s.players[0].fighterId = 4u;
+			s.players[1].active = true;
+			s.players[1].fighterId = 19u;
+			const std::array<uint8_t, 32> man{};
+			const EffectiveHandicapPolicy noHc{ 0u, 0u };
+			// When itemFrequency == 0, S4SK is unaffected by itemSwitchMask (100% backward-compatible).
+			const uint64_t kOffA = ComputeMatchSetupKeyPure(s, 0x03u, man, 1u, 10u, 0u, false, true, false, noHc, { 0u, 0u, 0u });
+			const uint64_t kOffB = ComputeMatchSetupKeyPure(s, 0x03u, man, 1u, 10u, 0u, false, true, false, noHc, customMask);
+			BFG_CHECK(kOffA == kOffB);
+			// When itemFrequency > 0, differing itemSwitchMasks MUST diverge S4SK to prevent frame-570 desync!
+			const uint64_t kOnAll = ComputeMatchSetupKeyPure(s, 0x03u, man, 1u, 10u, 2u, false, true, false, noHc, { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu });
+			const uint64_t kOnCustom = ComputeMatchSetupKeyPure(s, 0x03u, man, 1u, 10u, 2u, false, true, false, noHc, customMask);
+			BFG_CHECK(kOnAll != kOnCustom);
+		}
+
+		// 4. mm active non-room match presence lifecycle (prevents players_left duration_s=0)
+		{
+			using namespace ForGloryOnline;
+			// kMatched (even before roomScreen=5 or transport connected) -> kInMatch (1)
+			BFG_CHECK(ResolvePresenceStatePure(4u, false, false, true, false, false, false, false) == 1u);
+			// Active match + transport connected during rematch -> kInMatch (1)
+			BFG_CHECK(ResolvePresenceStatePure(2u, false, true, false, true, false, false, false) == 1u);
+			// Real exit to Waiting Room / Menu -> drops immediately (no leak!)
+			BFG_CHECK(ResolvePresenceStatePure(4u, false, false, false, false, false, false, true) == 2u);
+			BFG_CHECK(ResolvePresenceStatePure(2u, false, false, false, false, false, false, false) == 0u);
+		}
+
+		// 5. #345 Update-Before-Online policy, mm parser, launcher requestUpdate latch, and standalone safety
+		{
+			using namespace ForGloryOnline;
+			std::string parsedVer;
+			BFG_CHECK(ParseUpdateRequiredFromMmDetail("Update required (v0.3.17) - reopen 4Glory", parsedVer));
+			BFG_CHECK(parsedVer == "0.3.17");
+			BFG_CHECK(!ParseUpdateRequiredFromMmDetail("Room not found", parsedVer));
+
+			// Policy: required ONLY when current < minOnlineVersion and NOT mid-match; dev 0.1.0 exempt; optional never nags!
+			BFG_CHECK(EvaluateUpdateRequiredPolicy("0.3.14-cemu-poyo", "0.3.15", false));
+			BFG_CHECK(!EvaluateUpdateRequiredPolicy("0.3.14-cemu-poyo", "0.3.15", true)); // NEVER mid-match!
+			BFG_CHECK(!EvaluateUpdateRequiredPolicy("0.3.15-cemu-poyo", "0.3.15", false)); // optional update -> zero nag
+			BFG_CHECK(!EvaluateUpdateRequiredPolicy("0.3.17-cemu-poyo", "0.3.15", false));
+			BFG_CHECK(!EvaluateUpdateRequiredPolicy("0.1.0-cemu-poyo", "0.3.17", false));  // dev exempt
+
+			const std::string launcherBody = FormatUpdateRequiredPopupBody("0.3.17", true);
+			BFG_CHECK(launcherBody.find("v0.3.17") != std::string::npos);
+			BFG_CHECK(launcherBody.find("Close the game and update now?") != std::string::npos);
+			const std::string standaloneBody = FormatUpdateRequiredPopupBody("0.3.17", false);
+			BFG_CHECK(standaloneBody.find("v0.3.17") != std::string::npos);
+			BFG_CHECK(standaloneBody.find("open the 4Glory launcher") != std::string::npos);
+
+			// CoreBackend end-to-end: /v1/status + standalone (no close, no requestUpdate) vs launcher (latch + close + survive Shutdown)
+			const std::filesystem::path tmpDir =
+				std::filesystem::temp_directory_path() / "forglory_v0317_update_test";
+			std::error_code ec;
+			std::filesystem::remove_all(tmpDir, ec);
+			std::filesystem::create_directories(tmpDir, ec);
+
+			CoreBackend::ResetUpdateRequiredStateForTest();
+			CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, "http://127.0.0.1:1");
+			int closeCalls = 0;
+			CoreBackend::RegisterCleanCloseCallback([&]() { ++closeCalls; });
+
+			// Optional update (current 0.3.17 >= minOnline 0.3.15, latest 0.3.18) -> required MUST be false!
+			BFG_CHECK(CoreBackend::ApplyServerStatusJsonForTest(
+				R"({"ok":true,"product":"4Glory","latestVersion":"0.3.18","minOnlineVersion":"0.3.15"})"));
+			BFG_CHECK(!CoreBackend::GetUpdateRequiredInfo(false).required);
+
+			// Required update (minOnlineVersion 0.3.18 > current 0.3.17)
+			BFG_CHECK(CoreBackend::ApplyServerStatusJsonForTest(
+				R"({"ok":true,"product":"4Glory","latestVersion":"0.3.18","minOnlineVersion":"0.3.18"})"));
+			// Mid-match check MUST stay false!
+			BFG_CHECK(!CoreBackend::GetUpdateRequiredInfo(true).required);
+
+			// Standalone mode: required=true, launchedViaLauncher=false, TriggerUpdateAndRequestClose MUST return false & never close!
+			CoreBackend::SetLauncherModeForTest(false);
+			const auto stInfo = CoreBackend::GetUpdateRequiredInfo(false);
+			BFG_CHECK(stInfo.required && !stInfo.launchedViaLauncher && stInfo.requiredVersion == "0.3.18");
+			BFG_CHECK(!CoreBackend::TriggerUpdateAndRequestClose(stInfo.requiredVersion));
+			BFG_CHECK(closeCalls == 0);
+
+			// Launcher mode: TriggerUpdateAndRequestClose returns true, invokes closeCb, latches requestUpdate in game-status.json!
+			CoreBackend::SetLauncherModeForTest(true);
+			const auto lnInfo = CoreBackend::GetUpdateRequiredInfo(false);
+			BFG_CHECK(lnInfo.required && lnInfo.launchedViaLauncher);
+			BFG_CHECK(CoreBackend::TriggerUpdateAndRequestClose(lnInfo.requiredVersion));
+			BFG_CHECK(closeCalls == 1);
+
+			// Shutdown() MUST preserve requestUpdate=true in game-status.json!
+			CoreBackend::Shutdown();
+			{
+				std::ifstream ifs(tmpDir / "game-status.json");
+				BFG_CHECK(ifs.is_open());
+				std::stringstream ss;
+				ss << ifs.rdbuf();
+				const std::string statusTxt = ss.str();
+				BFG_CHECK(statusTxt.find("\"requestUpdate\":true") != std::string::npos);
+				BFG_CHECK(statusTxt.find("\"updateRequestedVersion\":\"0.3.18\"") != std::string::npos);
+			}
+			CoreBackend::ResetUpdateRequiredStateForTest();
+			std::filesystem::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 55: v0.3.17 Stabilization (#190/#189/#182/#174/mm-presence/#345 Update-Before-Online)\n");
+	}
+
+	void TestV0317ControlsAbortMiiHandicapAndClientRelease()
+	{
+		using namespace Smash4Online;
+
+		// 1. #193: Ranked Bo3 Game 1 -> Game 2 custom controls & mapped shoulder routing (P1 & P2, all controllers)
+		{
+			// 1v1 CSS ALWAYS uses slot 0 even for P2 (match localSlot == 1); Rooms use localSlot 0..3.
+			BFG_CHECK(ResolveReenterStrikeLocalCssSlot(/*inRoom=*/false, 0) == 0);
+			BFG_CHECK(ResolveReenterStrikeLocalCssSlot(/*inRoom=*/false, 1) == 0);
+			BFG_CHECK(ResolveReenterStrikeLocalCssSlot(/*inRoom=*/true, 0) == 0);
+			BFG_CHECK(ResolveReenterStrikeLocalCssSlot(/*inRoom=*/true, 2) == 2);
+			BFG_CHECK(ResolveReenterStrikeLocalCssSlot(/*inRoom=*/true, -1) == 0);
+
+			// Build a real custom Pro Controller KeyConfig (L=Jump=0x03, R=Shield=0x04, ZL=Grab=0x05, ZR=Jump=0x03)
+			// matching Tope's bug_193.zip scenario for P2 (localMatchSlot=1) across Game 1 -> Game 2!
+			std::array<uint8_t, 60> rawKc{};
+			std::copy(std::begin(kDefaultSmash4KeyConfigProSlice), std::end(kDefaultSmash4KeyConfigProSlice), rawKc.begin() + 0x21);
+			rawKc[0x21u] = 0x03u; // Pro L  = Jump
+			rawKc[0x22u] = 0x04u; // Pro R  = Shield
+			rawKc[0x23u] = 0x05u; // Pro ZL = Grab
+			rawKc[0x24u] = 0x03u; // Pro ZR = Jump
+
+			std::array<uint8_t, 60> projectedKc = rawKc;
+			BFG_CHECK(ResolveLocalKeyConfigForNetplay(projectedKc, /*isForGloryMode=*/true, LocalPadSource::Kpad));
+			const auto game1Routing = Rollback::GetActiveMappedShoulderRouting();
+			BFG_CHECK(game1Routing.gcBitForL != Rollback::MappedShoulderRouting{}.gcBitForL ||
+			          game1Routing.gcBitForZL != Rollback::MappedShoulderRouting{}.gcBitForZL ||
+			          game1Routing.gcBitForZR != Rollback::MappedShoulderRouting{}.gcBitForZR);
+
+			// Simulate ReturningToCss clearing active shoulder routing between Game 1 and Game 2.
+			Rollback::ResetActiveMappedShoulderRouting();
+			BFG_CHECK(Rollback::GetActiveMappedShoulderRouting() == Rollback::MappedShoulderRouting{});
+
+			// Re-arming at Game 2 launch from already-projected setup.players[1].keyConfig MUST reproduce
+			// the EXACT Game 1 shoulder routing (100% idempotent, works for P1=0 and P2=1, Pro/VPAD/Classic)!
+			MatchSetup setup{};
+			setup.players[1].active = true;
+			setup.players[1].hasKeyConfig = true;
+			setup.players[1].keyConfig = projectedKc;
+
+			const auto game2ProRouting = ResolveMatchLaunchMappedShoulderRouting(
+				setup, /*localMatchSlot=*/1, /*isForGloryMode=*/true, LocalPadSource::Kpad);
+			BFG_CHECK(game2ProRouting == game1Routing);
+
+			const auto game2VpadRouting = ResolveMatchLaunchMappedShoulderRouting(
+				setup, /*localMatchSlot=*/1, /*isForGloryMode=*/true, LocalPadSource::Vpad);
+			BFG_CHECK(game2VpadRouting == game1Routing);
+
+			// GameCube adapter (native GC triggers) and non-4Glory mode keep factory default routing.
+			BFG_CHECK(ResolveMatchLaunchMappedShoulderRouting(
+				setup, /*localMatchSlot=*/1, /*isForGloryMode=*/true, LocalPadSource::GameCube) ==
+				Rollback::MappedShoulderRouting{});
+			BFG_CHECK(ResolveMatchLaunchMappedShoulderRouting(
+				setup, /*localMatchSlot=*/1, /*isForGloryMode=*/false, LocalPadSource::Kpad) ==
+				Rollback::MappedShoulderRouting{});
+
+			// Classic Controller slice (KPAD with untouched Pro slice + edited Classic slice) also re-arms cleanly.
+			std::array<uint8_t, 60> classicKc{};
+			std::copy(std::begin(kDefaultSmash4KeyConfigProSlice), std::end(kDefaultSmash4KeyConfigProSlice), classicKc.begin() + 0x21);
+			std::copy(std::begin(kDefaultSmash4KeyConfigClassicSlice), std::end(kDefaultSmash4KeyConfigClassicSlice), classicKc.begin() + 0x2E);
+			classicKc[0x2Fu] = 0x03u; // Classic L = Jump
+			classicKc[0x30u] = 0x04u; // Classic R = Shield
+			classicKc[0x2Eu] = 0x05u; // Classic ZL = Grab
+			classicKc[0x31u] = 0x03u; // Classic ZR = Jump
+			std::array<uint8_t, 60> classicProj = classicKc;
+			BFG_CHECK(ResolveLocalKeyConfigForNetplay(classicProj, /*isForGloryMode=*/true, LocalPadSource::Kpad));
+			const auto classicG1 = Rollback::GetActiveMappedShoulderRouting();
+			MatchSetup classicSetup{};
+			classicSetup.players[0].active = true;
+			classicSetup.players[0].hasKeyConfig = true;
+			classicSetup.players[0].keyConfig = classicProj;
+			BFG_CHECK(ResolveMatchLaunchMappedShoulderRouting(
+				classicSetup, /*localMatchSlot=*/0, /*isForGloryMode=*/true, LocalPadSource::Kpad) == classicG1);
+			Rollback::ResetActiveMappedShoulderRouting();
+		}
+
+		// 2. #191: Early disconnect / LRAS abort result-screen teardown & FadeManager capture clear
+		{
+			// Retail onEnterResult (0x02FBC450) MUST be skipped on abort and salty runback, run on normal finish.
+			BFG_CHECK(ShouldSkipRetailOnEnterResult(/*abortingToCss=*/true, /*saltyRunback=*/false));
+			BFG_CHECK(ShouldSkipRetailOnEnterResult(/*abortingToCss=*/false, /*saltyRunback=*/true));
+			BFG_CHECK(!ShouldSkipRetailOnEnterResult(/*abortingToCss=*/false, /*saltyRunback=*/false));
+
+			// FadeManager clear predicate detects normal fade-out, non-zero/NaN alpha, AND captured framebuffer overlay flags!
+			BFG_CHECK(!ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 0u, 0u, 0u, 0u));
+			BFG_CHECK(ShouldClearStuckFadeManager(1u, 0u, 0.0f, 0u, 0u, 0u, 0u, 0u));
+			BFG_CHECK(ShouldClearStuckFadeManager(0u, 1u, 0.0f, 0u, 0u, 0u, 0u, 0u));
+			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.5f, 0u, 0u, 0u, 0u, 0u));
+			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, std::numeric_limits<float>::quiet_NaN(), 0u, 0u, 0u, 0u, 0u));
+			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 1u, 0u, 0u, 0u, 0u)); // capFade (+0x2C)
+			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 1u, 0u, 0u, 0u)); // capTex0 (+0x2D)
+			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 0u, 1u, 0u, 0u)); // capTex1 (+0x2E)
+			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 0u, 0u, 1u, 0u)); // capFlag0 (+0x2F)
+			BFG_CHECK(ShouldClearStuckFadeManager(0u, 0u, 0.0f, 0u, 0u, 0u, 0u, 1u)); // capFlag1 (+0x30)
+
+			// Abort CSS return (resetFid == 0xFF) restores coin-in-hand (holderSlot == retSlot); placed fighter uses 0xFF.
+			BFG_CHECK(ResolvePostMatchCssHolderSlot(0, 0xFFu) == 0u);
+			BFG_CHECK(ResolvePostMatchCssHolderSlot(2, 0xFFu) == 2u);
+			BFG_CHECK(ResolvePostMatchCssHolderSlot(0, 4u) == 0xFFu);
+			BFG_CHECK(ResolvePostMatchCssHolderSlot(2, 10u) == 0xFFu);
+		}
+
+		// 3. #360 2a: novA custom Mii CSS rematch slot resolution
+		{
+			// Custom Mii save slot 7 preserved when live slot was cleared/defaulted on CSS return.
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(1u, 0xFFFFFFFFu, 7u) == 7u);
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(2u, 0xFFFFFFFFu, 12u) == 12u);
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(3u, 15u, 12u) == 15u);
+			// Fallback to default class slot (fid - 1) only when neither live nor remembered slot is valid.
+			BFG_CHECK(ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(2u, 0xFFFFFFFFu, 0xFFFFFFFFu) == 1u);
+		}
+
+		// 4. #360 2b: Rebecca Room/Direct 4xM handicap preservation across character switches vs Vanilla/Queue zeroing
+		{
+			const EffectiveHandicapPolicy hcOn{ 2u, 30u };
+			const EffectiveHandicapPolicy hcOff{ 0u, 0u };
+
+			// Player selects Mario (4) and dials handicap to 20% (idx=2)
+			auto st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/2u, /*rem=*/0u, 4u, 4u, false, false);
+			BFG_CHECK(st.effectiveIdx == 2u && st.nextRememberedIdx == 2u);
+
+			// Player picks up coin (B: fid 4->0xFF, coinHeld false->true); retail zeroes slot -> preserved at 2!
+			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/2u, 0xFFu, 4u, true, false);
+			BFG_CHECK(st.effectiveIdx == 2u && st.nextRememberedIdx == 2u && st.writeToGuestSlot);
+
+			// Next frame while still holding coin in hand: retail zeroes slot again -> STILL preserved at 2!
+			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/2u, 0xFFu, 0xFFu, true, true);
+			BFG_CHECK(st.effectiveIdx == 2u && st.nextRememberedIdx == 2u && st.writeToGuestSlot);
+
+			// Player drops coin onto Fox (10): retail resets entry92[0]=0 -> restored to 2!
+			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/2u, 10u, 0xFFu, false, true);
+			BFG_CHECK(st.effectiveIdx == 2u && st.nextRememberedIdx == 2u && st.writeToGuestSlot);
+
+			// Player intentionally dials handicap back down to 0% while staying on Fox (no coin/fighter change)!
+			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/2u, 10u, 10u, false, false);
+			BFG_CHECK(st.effectiveIdx == 0u && st.nextRememberedIdx == 0u);
+
+			// Vanilla / Unranked / Ranked / handicap-OFF Rooms ALWAYS force 0 (INV-S2.8)!
+			st = ResolveRoomCssHandicapStep(false, hcOff, /*live=*/2u, /*rem=*/2u, 4u, 4u, false, false);
+			BFG_CHECK(st.effectiveIdx == 0u && st.nextRememberedIdx == 0u && st.writeToGuestSlot);
+		}
+
+		// 5. #361: CoreBackend packed client_release carries 0.3.17 (0x0311) on SM4M entry packets
+		{
+			const uint16_t packed = smash4_online::pack_client_release_from_string("0.3.17-cemu-poyo");
+			BFG_CHECK(packed == 0x0311u);
+			BFG_CHECK(smash4_online::pack_client_release_from_string("0.1.0-cemu-poyo") == 0x0100u);
+		}
+
+		std::printf("  [PASS] Suite 56: v0.3.17 Controls (#193), Abort Overlay (#191), Mii Memory, Room Handicap, Client Release (#360/#361)\n");
+	}
+
+	void TestV0317FinalFixesMaintenanceAndRankedLrasBan()
+	{
+		// 1. Defect #3 (#190): Built-in 4xM Room default resolves {On(2), 30%} while Queues stay {0, 0},
+		//    Vanilla Room stays {0, 0}, explicit custom ruleset handicap:false stays {0, 0}, and third-party
+		//    mods opting in via 4glory-ruleset.json resolve their configured room default mod-agnostically!
+		{
+			using namespace Smash4Online;
+			using namespace smash4_online;
+			using namespace smash4_online::plugins;
+
+			// (a) 4xM 1.8.2 built-in: Queue config stays 0% (INV-S2.8), Room default resolves {2, 30}.
+			const auto fourXm = ModRulesetConfig::four_xm_182();
+			uint8_t rmMode = 0u;
+			uint16_t rmMax = 0u;
+			fourXm.resolve_room_default_handicap(rmMode, rmMax);
+			BFG_CHECK(rmMode == 2u && rmMax == 30u);
+			const auto fourXmRoomPol = ResolveEffectiveRoomHandicapPolicy(
+				/*hasHostOverride=*/false, /*roomHc=*/false, /*roomMax=*/0u,
+				/*hasExplicitRulesetHandicap=*/false, /*modAllows=*/(rmMode == 2u), /*modMaxPct=*/rmMax);
+			BFG_CHECK(fourXmRoomPol.handicapMode == 2u && fourXmRoomPol.maxHandicapPct == 30u);
+
+			// (b) 4xM Ranked / Unranked / Twos queues STILL resolve strictly {0, 0}!
+			const bool queueModAllows = (fourXm.handicap_mode == 2u);
+			BFG_CHECK(!queueModAllows);
+			const auto rankedPol = ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Ranked, /*inRoom=*/false, queueModAllows, kMaxQueueHandicapPct);
+			const auto unrankedPol = ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Unranked, /*inRoom=*/false, queueModAllows, kMaxQueueHandicapPct);
+			const auto twosPol = ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Twos, /*inRoom=*/false, queueModAllows, kMaxQueueHandicapPct);
+			BFG_CHECK(rankedPol.handicapMode == 0u && rankedPol.maxHandicapPct == 0u);
+			BFG_CHECK(unrankedPol.handicapMode == 0u && unrankedPol.maxHandicapPct == 0u);
+			BFG_CHECK(twosPol.handicapMode == 0u && twosPol.maxHandicapPct == 0u);
+
+			// (c) Vanilla Room STILL resolves {0, 0}!
+			const auto vanilla = ModRulesetConfig::vanilla_smash4();
+			vanilla.resolve_room_default_handicap(rmMode, rmMax);
+			BFG_CHECK(rmMode == 0u && rmMax == 0u);
+			const auto vanillaRoomPol = ResolveEffectiveRoomHandicapPolicy(
+				false, false, 0u, false, (rmMode == 2u), rmMax);
+			BFG_CHECK(vanillaRoomPol.handicapMode == 0u && vanillaRoomPol.maxHandicapPct == 0u);
+
+			// (d) Explicit custom ruleset handicap:false STILL resolves {0, 0} even on 4xM!
+			const auto explicitOffRoomPol = ResolveEffectiveRoomHandicapPolicy(
+				false, /*roomHc=*/false, 0u, /*hasExplicitRulesetHandicap=*/true, /*modAllows=*/true, /*modMaxPct=*/30u);
+			BFG_CHECK(explicitOffRoomPol.handicapMode == 0u && explicitOffRoomPol.maxHandicapPct == 0u);
+
+			// (e) Arbitrary third-party mod opting into room handicap via 4glory-ruleset.json works identically!
+			ModRulesetConfig thirdParty{};
+			std::string parseErr;
+			BFG_CHECK(parse_mod_ruleset_json(
+				R"({"schemaVersion":1,"modKey":"project-omega","defaultRules":{"stocks":3,"timeMinutes":7,"roomDefaultHandicap":true,"roomDefaultHandicapMaxPct":20}})",
+				thirdParty, &parseErr));
+			thirdParty.resolve_room_default_handicap(rmMode, rmMax);
+			BFG_CHECK(rmMode == 2u && rmMax == 20u);
+			const auto customRoomPol = ResolveEffectiveRoomHandicapPolicy(
+				false, false, 0u, false, (rmMode == 2u), rmMax);
+			BFG_CHECK(customRoomPol.handicapMode == 2u && customRoomPol.maxHandicapPct == 20u);
+		}
+
+		// 2. Item 4B: Full In-Game Maintenance Mode (/v1/status JSON, mm ProtocolError, menu gate, offline passthrough)
+		{
+			using namespace ForGloryOnline;
+
+			// Pure mm ProtocolError maintenance detail parser
+			std::string eta;
+			BFG_CHECK(ParseMaintenanceFromMmDetail("Maintenance (ETA 20 min) - try again soon", eta));
+			BFG_CHECK(eta == "20 min");
+			BFG_CHECK(ParseMaintenanceFromMmDetail("4Glory maintenance - try again soon", eta));
+			BFG_CHECK(eta.empty());
+			BFG_CHECK(!ParseMaintenanceFromMmDetail("Update required (v0.3.17) - reopen 4Glory", eta));
+			BFG_CHECK(!ParseMaintenanceFromMmDetail("Room not found", eta));
+
+			// Pure popup body formatter (plain ASCII, ETA line omitted when absent, offline line always clear)
+			const std::string bodyWithEta = FormatMaintenancePopupBody("", "15 minutes");
+			BFG_CHECK(bodyWithEta ==
+				"4Glory is undergoing temporary maintenance.\nETA: 15 minutes\nOffline modes remain available.");
+			const std::string bodyNoEta = FormatMaintenancePopupBody("", "");
+			BFG_CHECK(bodyNoEta ==
+				"4Glory is undergoing temporary maintenance.\nOffline modes remain available.");
+			const std::string bodyCustom = FormatMaintenancePopupBody("Upgrading matchmaking servers.", "10 min");
+			BFG_CHECK(bodyCustom.find("Upgrading matchmaking servers.") != std::string::npos);
+			BFG_CHECK(bodyCustom.find("\nETA: 10 min") != std::string::npos);
+			BFG_CHECK(bodyCustom.find("\nOffline modes remain available.") != std::string::npos);
+
+			// Menu gate: blocks Main Menu Online (0x1010E208/1) + Online submenus (13/14/23/24);
+			// passes through ALL offline modes (Smash=0, Smash Tour=2, Games & More/Training=3, Vault=4+) & active matches!
+			BFG_CHECK(ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010E208u, 1u));
+			BFG_CHECK(ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010F20Cu, 13u));
+			BFG_CHECK(ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010F20Cu, 14u));
+			BFG_CHECK(ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010F05Cu, 23u));
+			BFG_CHECK(ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010F05Cu, 24u));
+			BFG_CHECK(!ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010E208u, 0u)); // Smash (Local VS)
+			BFG_CHECK(!ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010E208u, 2u)); // Smash Tour
+			BFG_CHECK(!ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010E208u, 3u)); // Games & More / Training
+			BFG_CHECK(!ShouldBlockOnlineMenuActionForMaintenance(true, false, 0x1010E208u, 4u)); // Vault
+			BFG_CHECK(!ShouldBlockOnlineMenuActionForMaintenance(true, true, 0x1010E208u, 1u));  // Active match untouched
+			BFG_CHECK(!ShouldBlockOnlineMenuActionForMaintenance(false, false, 0x1010E208u, 1u));
+
+			// CoreBackend /v1/status JSON parsing + clear on absent + mm ProtocolError fallback
+			CoreBackend::ResetUpdateRequiredStateForTest();
+			BFG_CHECK(!CoreBackend::GetServiceMaintenanceInfo(false).active);
+			BFG_CHECK(CoreBackend::ApplyServerStatusJsonForTest(
+				R"({"ok":true,"product":"4Glory","latestVersion":"0.3.17","minOnlineVersion":"0.3.15","maintenance":{"message":"Server upgrade in progress.","eta":"15 minutes"}})"));
+			{
+				const auto m = CoreBackend::GetServiceMaintenanceInfo(false);
+				BFG_CHECK(m.active);
+				BFG_CHECK(m.message == "Server upgrade in progress.");
+				BFG_CHECK(m.eta == "15 minutes");
+				BFG_CHECK(!CoreBackend::GetServiceMaintenanceInfo(/*inActiveMatch=*/true).active);
+			}
+			// Clearing maintenance on /v1/status lifts the block immediately
+			BFG_CHECK(CoreBackend::ApplyServerStatusJsonForTest(
+				R"({"ok":true,"product":"4Glory","latestVersion":"0.3.17","minOnlineVersion":"0.3.15"})"));
+			BFG_CHECK(!CoreBackend::GetServiceMaintenanceInfo(false).active);
+
+			// mm ProtocolError maintenance fallback while already inside Online menus
+			CoreBackend::NoteMmMaintenanceForTest("Maintenance (ETA 30 min) - try again soon");
+			{
+				const auto m = CoreBackend::GetServiceMaintenanceInfo(false);
+				BFG_CHECK(m.active);
+				BFG_CHECK(m.eta == "30 min");
+			}
+			CoreBackend::ResetUpdateRequiredStateForTest();
+		}
+
+		// 3. #379 + #381: Ranked LRAS Ban + Start-Hint Suppression + BrawlOnline LeaveUnfinishedSet on Shutdown
+		{
+			using namespace Smash4Online;
+			// Pure SSOT helpers
+			BFG_CHECK(!IsManualLrasAllowedForMatch(/*rankedMode=*/true));
+			BFG_CHECK(IsManualLrasAllowedForMatch(/*rankedMode=*/false));
+			BFG_CHECK(!ShouldShowPauseQuitHintForMatch(/*rankedMode=*/true, /*pauseEnabled=*/false));
+			BFG_CHECK(!ShouldShowPauseQuitHintForMatch(/*rankedMode=*/true, /*pauseEnabled=*/true));
+			BFG_CHECK(ShouldShowPauseQuitHintForMatch(/*rankedMode=*/false, /*pauseEnabled=*/false));
+			BFG_CHECK(!ShouldShowPauseQuitHintForMatch(/*rankedMode=*/false, /*pauseEnabled=*/true));
+
+			// End-to-end loopback HTTP test proving CoreBackend::Shutdown() enqueues & flushes
+			// POST /v1/ranked/report-leave (kind="left", cause="window_close") for an unfinished Ranked set,
+			// and skips it cleanly once g_rankedSetOver == true or already reported!
+			SOCKET httpListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			BFG_CHECK(httpListen != INVALID_SOCKET);
+			sockaddr_in httpBind{};
+			httpBind.sin_family = AF_INET;
+			httpBind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			httpBind.sin_port = 0;
+			BFG_CHECK(::bind(httpListen, reinterpret_cast<const sockaddr*>(&httpBind), sizeof(httpBind)) == 0);
+			BFG_CHECK(::listen(httpListen, 8) == 0);
+			sockaddr_in httpBound{};
+			int httpLen = sizeof(httpBound);
+			BFG_CHECK(::getsockname(httpListen, reinterpret_cast<sockaddr*>(&httpBound), &httpLen) == 0);
+			const uint16_t httpPort = ntohs(httpBound.sin_port);
+			BFG_CHECK(httpPort != 0u);
+
+			std::mutex capMtx;
+			std::vector<std::pair<std::string, std::string>> leavePosts;
+			std::atomic<bool> stopSrv{ false };
+			std::thread srvThread([&]() {
+				while (!stopSrv.load(std::memory_order_acquire))
+				{
+					fd_set rfds;
+					FD_ZERO(&rfds);
+					FD_SET(httpListen, &rfds);
+					timeval tv{ 0, 40000 };
+					if (::select(0, &rfds, nullptr, nullptr, &tv) <= 0)
+						continue;
+					SOCKET cli = ::accept(httpListen, nullptr, nullptr);
+					if (cli == INVALID_SOCKET)
+						continue;
+					DWORD rto = 1500;
+					::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+					std::string req;
+					char buf[2048];
+					size_t hdrEnd = std::string::npos;
+					size_t contentLen = 0u;
+					for (;;)
+					{
+						const int n = ::recv(cli, buf, sizeof(buf), 0);
+						if (n <= 0)
+							break;
+						req.append(buf, static_cast<size_t>(n));
+						if (hdrEnd == std::string::npos)
+						{
+							hdrEnd = req.find("\r\n\r\n");
+							if (hdrEnd != std::string::npos)
+							{
+								std::string low = req.substr(0, hdrEnd);
+								for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+								const size_t p = low.find("content-length:");
+								if (p != std::string::npos)
+									contentLen = static_cast<size_t>(std::strtoul(req.c_str() + p + 15, nullptr, 10));
+							}
+						}
+						if (hdrEnd != std::string::npos && req.size() >= hdrEnd + 4u + contentLen)
+							break;
+					}
+					if (hdrEnd != std::string::npos)
+					{
+						const size_t lineEnd = req.find("\r\n");
+						const std::string reqLine = (lineEnd != std::string::npos) ? req.substr(0, lineEnd) : std::string{};
+						const std::string body = req.substr(hdrEnd + 4u, contentLen);
+						if (reqLine.find("POST /v1/ranked/report-leave") != std::string::npos)
+						{
+							std::lock_guard lk(capMtx);
+							leavePosts.emplace_back(reqLine, body);
+						}
+					}
+					const char* resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"status\":\"ABANDONED\"}";
+					(void)::send(cli, resp, static_cast<int>(std::strlen(resp)), 0);
+					::closesocket(cli);
+				}
+			});
+
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_v0317_ranked_close_test";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream ofs(tmpDir / "user.json");
+				ofs << R"({"uid":"u-close-test","playKey":"pk-close-test","connectCode":"CLOS#123","displayName":"Closer"})";
+			}
+			_putenv_s("FORGLORY_DISABLE_CHAT", "1");
+			const std::string apiUrl = "http://127.0.0.1:" + std::to_string(httpPort);
+
+			// Case A: Unfinished Ranked set (after stage select) -> Shutdown() MUST flush POST /v1/ranked/report-leave!
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, apiUrl);
+			BrawlOnlineCore::MatchHandover rho{};
+			rho.mode = BrawlOnlineCore::SearchMode::Ranked;
+			rho.matchId = "rm-window-close-001";
+			rho.localSlot = 0;
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(rho);
+			ForGloryOnline::CoreBackend::RankedOnStageSelect();
+			ForGloryOnline::CoreBackend::Shutdown();
+			{
+				std::lock_guard lk(capMtx);
+				BFG_CHECK(leavePosts.size() == 1u);
+				const std::string& body = leavePosts[0].second;
+				BFG_CHECK(body.find("\"matchId\":\"rm-window-close-001\"") != std::string::npos);
+				BFG_CHECK(body.find("\"kind\":\"left\"") != std::string::npos);
+				BFG_CHECK(body.find("\"cause\":\"window_close\"") != std::string::npos);
+				BFG_CHECK(body.find("\"beforeStageSelect\":false") != std::string::npos);
+			}
+
+			// Case B: Completed Ranked set (g_rankedSetOver == true) -> Shutdown() MUST NOT send report-leave!
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, apiUrl);
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(rho);
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				ForGloryOnline::CoreBackend::Detail::g_rankedSetOver = true;
+			}
+			ForGloryOnline::CoreBackend::Shutdown();
+			{
+				std::lock_guard lk(capMtx);
+				BFG_CHECK(leavePosts.size() == 1u);
+			}
+
+			// Case C: Already-reported Ranked set (g_rankedAbortReported == true) -> Shutdown() MUST NOT duplicate!
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, apiUrl);
+			ForGloryOnline::CoreBackend::RankedOnSessionStart(rho);
+			{
+				std::lock_guard lk(ForGloryOnline::CoreBackend::Detail::g_mtx);
+				ForGloryOnline::CoreBackend::Detail::g_rankedAbortReported = true;
+			}
+			ForGloryOnline::CoreBackend::Shutdown();
+			{
+				std::lock_guard lk(capMtx);
+				BFG_CHECK(leavePosts.size() == 1u);
+			}
+
+			stopSrv.store(true, std::memory_order_release);
+			srvThread.join();
+			::closesocket(httpListen);
+			_putenv_s("FORGLORY_DISABLE_CHAT", "");
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 57: v0.3.17 Final Fixes (4xM Room Handicap, In-Game Maintenance, Ranked LRAS Ban & Window-Close Leave)\n");
+	}
 } // namespace
 
 int main()
@@ -12893,10 +13506,19 @@ int main()
 		std::printf("[53/54] TestV0315DirectTo2v2InPlaceCssRulesRefresh...\n");
 		std::fflush(stdout);
 		TestV0315DirectTo2v2InPlaceCssRulesRefresh();
-		std::printf("[54/54] TestV0315RoomRematchAndDirectS4skDeterminism...\n");
+		std::printf("[54/55] TestV0315RoomRematchAndDirectS4skDeterminism...\n");
 		std::fflush(stdout);
 		TestV0315RoomRematchAndDirectS4skDeterminism();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 54 SUITES PASSED\n");
+		std::printf("[55/56] TestV0317StabilizationAndUpdateBeforeOnline...\n");
+		std::fflush(stdout);
+		TestV0317StabilizationAndUpdateBeforeOnline();
+		std::printf("[56/57] TestV0317ControlsAbortMiiHandicapAndClientRelease...\n");
+		std::fflush(stdout);
+		TestV0317ControlsAbortMiiHandicapAndClientRelease();
+		std::printf("[57/57] TestV0317FinalFixesMaintenanceAndRankedLrasBan...\n");
+		std::fflush(stdout);
+		TestV0317FinalFixesMaintenanceAndRankedLrasBan();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 57 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

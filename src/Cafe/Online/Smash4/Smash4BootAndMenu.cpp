@@ -1,5 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
 
@@ -154,32 +155,60 @@ namespace Smash4Online::Detail
 
 	void ClearStuckFadeOutIfNeeded(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
-		// USA v304 FadeManager singleton (0x102F704C) & StartFadeInImmediate (0x03023AE8):
-		// MeleePause::State_LrasDone (0x02FC6300) fades to ColorPreset1 RGBA(1,1,1,1) SOLID WHITE
-		// (+0x00 active != 0 or +0x08 state == 1). Reset immediately on SceneReplace / PushCSS
-		// so an aborted or forced return can never leave the screen stuck solid white.
+		// USA v304 FadeManager singleton (0x102F704C), StartFadeIn (0x03023AE8), and
+		// FinishImmediate (0x03023BD0 -> ResetCapture 0x03023B50):
+		// MeleePause::State_LrasDone (0x02FC6300) fades to solid white (+0x00/+0x08/+0x1C), and
+		// State5_ReturnToCSS (0x0217740C) / result teardown can leave captured-framebuffer overlay
+		// flags (+0x2C..+0x30) armed, rendering a frozen end-match frame on top of CSS.
 		constexpr uint32_t kVaFadeManagerPtr = 0x102F704Cu;
 		constexpr uint32_t kVaFadeManagerFadeInImmediate = 0x03023AE8u;
 		if (!memory_isAddressRangeAccessible(kVaFadeManagerPtr, 4u))
 			return;
 		const uint32_t fadeMgr = ReadBE32(kVaFadeManagerPtr);
-		if (fadeMgr < 0x10000000u || !memory_isAddressRangeAccessible(fadeMgr, 12u))
+		if (fadeMgr < 0x10000000u || !memory_isAddressRangeAccessible(fadeMgr, 0x34u))
 			return;
-		const uint8_t active = ReadU8(fadeMgr + 0u);
-		const uint32_t state = ReadBE32(fadeMgr + 8u);
-		if (active != 0u || state == 1u)
+		const uint8_t active = ReadU8(fadeMgr + 0x00u);
+		const uint32_t state = ReadBE32(fadeMgr + 0x08u);
+		const uint32_t alphaBits = ReadBE32(fadeMgr + 0x1Cu);
+		float alpha = 0.0f;
+		std::memcpy(&alpha, &alphaBits, sizeof(alpha));
+		const uint8_t capFade = ReadU8(fadeMgr + 0x2Cu);
+		const uint8_t capTex0 = ReadU8(fadeMgr + 0x2Du);
+		const uint8_t capTex1 = ReadU8(fadeMgr + 0x2Eu);
+		const uint8_t capFlag0 = ReadU8(fadeMgr + 0x2Fu);
+		const uint8_t capFlag1 = ReadU8(fadeMgr + 0x30u);
+		if (ShouldClearStuckFadeManager(active, state, alpha, capFade, capTex0, capTex1, capFlag0, capFlag1))
 		{
 			const uint32_t sr3 = ctx.gpr[3];
 			const uint32_t sr4 = ctx.gpr[4];
 			const uint32_t sr5 = ctx.gpr[5];
 			const uint32_t sr6 = ctx.gpr[6];
-			PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeInImmediate, fadeMgr);
+			if (state != 0u)
+				PoyoBridge::CallGuest(ctx, kVaFadeManagerFadeInImmediate, fadeMgr);
+			if (g_hasFadeMgrFinishImmediate)
+				PoyoBridge::CallGuest(ctx, kVaFadeManagerFinishImmediate, fadeMgr);
 			ctx.gpr[3] = sr3;
 			ctx.gpr[4] = sr4;
 			ctx.gpr[5] = sr5;
 			ctx.gpr[6] = sr6;
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Cleared stuck FadeManager fade-out (mgr=0x{:08x} active={} state={})",
-				fadeMgr, static_cast<unsigned>(active), state);
+			// Defensively clear alpha, capture-fade progress, and fullscreen captured-framebuffer
+			// flags so no stale white curtain or end-match capture frame can linger over CSS.
+			if (IsGuestWritable(fadeMgr, 0x34u))
+			{
+				WriteBE32(fadeMgr + 0x1Cu, 0u); // alpha = 0.0f
+				WriteBE32(fadeMgr + 0x28u, 0u); // captureFade = 0.0f
+				WriteU8(fadeMgr + 0x2Cu, 0u);
+				WriteU8(fadeMgr + 0x2Du, 0u);
+				WriteU8(fadeMgr + 0x2Eu, 0u);
+				WriteU8(fadeMgr + 0x2Fu, 0u);
+				WriteU8(fadeMgr + 0x30u, 0u);
+			}
+			cemuLog_log(LogType::Force,
+				"[Smash4OnlineUI] Cleared stuck FadeManager state (mgr=0x{:08x} active={} state={} alpha={:.2f} cap=[{},{},{},{},{}])",
+				fadeMgr, static_cast<unsigned>(active), state, alpha,
+				static_cast<unsigned>(capFade), static_cast<unsigned>(capTex0),
+				static_cast<unsigned>(capTex1), static_cast<unsigned>(capFlag0),
+				static_cast<unsigned>(capFlag1));
 		}
 	}
 
@@ -252,9 +281,12 @@ namespace Smash4Online::Detail
 		    g_hasMenuBtnSeqUpdate && g_hasMenuSeqTransition)
 			return false;
 
-		// Never replace CSS re-entrantly while MeleeLocalSequenceScene / CharacterSelectNormalScene is mid-loading!
-		if (curScene == "MeleeLocalSequenceScene" ||
-		    (curScene == "CharacterSelectNormalScene" && onCssLive && cssF < 25u))
+		// Never replace CSS re-entrantly while MeleeLocalSequenceScene / CharacterSelectNormalScene is mid-loading
+		// unless an explicit server room-rejection is aborting a ghost room (#164).
+		const bool rejectClearFade = g_sceneReplaceFadeState.roomRejectFadeClear.load(std::memory_order_acquire);
+		if (!rejectClearFade &&
+		    (curScene == "MeleeLocalSequenceScene" ||
+		     (curScene == "CharacterSelectNormalScene" && onCssLive && cssF < 25u))) // INVARIANT-TIMING(CSS entry settle)
 			return false;
 
 		const uint32_t nextSceneVa = g_pendingReplaceSceneNameVa.exchange(0u, std::memory_order_acq_rel);
@@ -298,6 +330,7 @@ namespace Smash4Online::Detail
 			if (g_hasMenuTearDown && curScene == "MenuButtonSequenceScene")
 				PoyoBridge::CallGuest(ctx, kVaMenuTearDown);
 			ClearStuckFadeOutIfNeeded(ctx);
+			g_sceneReplaceFadeState.roomRejectFadeClear.store(false, std::memory_order_release);
 			ctx.gpr[3] = savedR3;
 			ctx.gpr[4] = savedR4;
 			return true;
@@ -445,6 +478,23 @@ namespace Smash4Online::Detail
 		}
 		if (vtbl == 0x1010F20Cu && !IsForGloryMode())
 			HideDisabledWifiMenuTiles(ctx, viewThis);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		// Keep /v1/status (maintenance + minOnlineVersion) warm on Main/Online menus without touching
+		// CoreBackend::g_mtx on every frame (throttled to every 10s here and 30s inside CoreBackend).
+		if (IsForGloryMode() && (vtbl == 0x1010E208u || vtbl == 0x1010F20Cu || vtbl == 0x1010F05Cu))
+		{
+			static std::atomic<uint64_t> s_lastMenuStatusPollTick{ 0u };
+			const uint64_t nowTick = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+			uint64_t prev = s_lastMenuStatusPollTick.load(std::memory_order_relaxed);
+			if (prev == 0u || (nowTick >= prev && (nowTick - prev) >= 10000ull))
+			{
+				if (s_lastMenuStatusPollTick.compare_exchange_strong(prev, nowTick, std::memory_order_relaxed))
+					ForGloryOnline::CoreBackend::RefreshServerStatusAsync(/*force=*/false);
+			}
+		}
+#endif
 		// Pre-intercept in-place/blocked A-decide clicks BEFORE MenuViewBase::update (0x029ABE5C..0x029ABE7C)
 		// calls FadeManager::StartFadeOut (0x03023B18) on scene-transition tiles (e.g. Internet Options
 		// btnId=18/19), preventing the screen from fading to permanent black while keeping the menu alive.
@@ -493,9 +543,90 @@ namespace Smash4Online::Detail
 		}
 		if (const uint32_t sfx = g_pendingCssSfx.exchange(0u, std::memory_order_acq_rel); sfx != 0u)
 			PlayUiSfx(ctx, sfx);
+		if (g_sceneReplaceFadeState.roomRejectFadeClear.exchange(false, std::memory_order_acq_rel))
+			ClearStuckFadeOutIfNeeded(ctx);
 		DrainAndPollNativePopup(ctx);
 		(void)TryConsumePendingSceneReplace(ctx);
 		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	bool MaybePromptUpdateRequiredIfBlocked(bool allowRefresh) noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (!IsForGloryMode())
+			return false;
+		const State st = g_state.load(std::memory_order_acquire);
+		const bool inActiveMatch =
+			g_inMeleeScene.load(std::memory_order_acquire) ||
+			st == State::InMatchRollback ||
+			st == State::LaunchingMatch;
+		if (inActiveMatch)
+			return false;
+		if (allowRefresh)
+			ForGloryOnline::CoreBackend::RefreshServerStatusAsync(/*force=*/false);
+		const auto info = ForGloryOnline::CoreBackend::GetUpdateRequiredInfo(/*inActiveMatch=*/false);
+		if (!info.required)
+			return false;
+		const std::string body = ForGloryOnline::FormatUpdateRequiredPopupBody(
+			info.requiredVersion, info.launchedViaLauncher);
+		{
+			std::lock_guard lk(g_mtx);
+			g_pendingUpdateRequiredVersion = info.requiredVersion;
+			g_onlineMenuBlockedNotice = true;
+			g_onlineMenuBannerText = "4Glory update (v" + info.requiredVersion + ") required to play online.";
+			g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+		}
+		g_pendingCssSfx.store(3u, std::memory_order_release);
+		if (info.launchedViaLauncher)
+			QueueNativePopup(1u, body, 0u, NativePopupPurpose::UpdateRequiredConfirm);
+		else
+			QueueNativePopup(0u, body, 0u, NativePopupPurpose::UpdateRequiredNotice);
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] Update required before online entry (cur={} req={} launcher={})",
+			info.currentVersion, info.requiredVersion, info.launchedViaLauncher ? 1 : 0);
+		return true;
+#else
+		(void)allowRefresh;
+		return false;
+#endif
+	}
+
+	bool MaybePromptMaintenanceIfBlocked(bool allowRefresh) noexcept
+	{
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (!IsForGloryMode())
+			return false;
+		const State st = g_state.load(std::memory_order_acquire);
+		const bool inActiveMatch =
+			g_inMeleeScene.load(std::memory_order_acquire) ||
+			st == State::InMatchRollback ||
+			st == State::LaunchingMatch;
+		if (inActiveMatch)
+			return false;
+		if (allowRefresh)
+			ForGloryOnline::CoreBackend::RefreshServerStatusAsync(/*force=*/false);
+		const auto info = ForGloryOnline::CoreBackend::GetServiceMaintenanceInfo(/*inActiveMatch=*/false);
+		if (!info.active)
+			return false;
+		const std::string body = ForGloryOnline::FormatMaintenancePopupBody(info.message, info.eta);
+		{
+			std::lock_guard lk(g_mtx);
+			g_onlineMenuBlockedNotice = true;
+			g_onlineMenuBannerText = info.eta.empty()
+				? "4Glory is undergoing temporary maintenance."
+				: ("4Glory maintenance (ETA: " + info.eta + ")");
+			g_onlineMenuBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+		}
+		g_pendingCssSfx.store(3u, std::memory_order_release);
+		QueueNativePopup(0u, body, 0u, NativePopupPurpose::OnlineMenuNotice);
+		cemuLog_log(LogType::Force,
+			"[Smash4OnlineUI] Online entry blocked during service maintenance (eta='{}')",
+			info.eta);
+		return true;
+#else
+		(void)allowRefresh;
+		return false;
+#endif
 	}
 
 	bool ShouldKeepMenuOpenOnClick(uint32_t vtable, uint32_t globalButtonId) noexcept
@@ -508,6 +639,20 @@ namespace Smash4Online::Detail
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
+			const bool inActiveMatch = g_inMeleeScene.load(std::memory_order_acquire);
+			const auto maintInfo = ForGloryOnline::CoreBackend::GetServiceMaintenanceInfo(inActiveMatch);
+			if (ForGloryOnline::ShouldBlockOnlineMenuActionForMaintenance(
+				    maintInfo.active, inActiveMatch, vtable, globalButtonId))
+			{
+				return true;
+			}
+			if ((vtable == 0x1010F20Cu && (globalButtonId == 13u || globalButtonId == 14u)) ||
+			    (vtable == 0x1010F05Cu && (globalButtonId == 23u || globalButtonId == 24u)))
+			{
+				const auto info = ForGloryOnline::CoreBackend::GetUpdateRequiredInfo(inActiveMatch);
+				if (info.required)
+					return true;
+			}
 			std::string gateNotice;
 			const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
 			if (ForGloryOnline::Extensions::EvaluateOnlineMenuButtonClick(vtable, globalButtonId, pol, gateNotice) ==
@@ -578,6 +723,32 @@ namespace Smash4Online::Detail
 		{
 			std::lock_guard lk(g_mtx);
 			if (g_codePrompt != CodePromptKind::None)
+			{
+				CancelMenuViewDecisionAndFade(ctx, viewThis);
+				return true;
+			}
+		}
+
+		// 0a. Service Maintenance native gate (blocks Main Menu Online tile + Online submenus cleanly
+		//     with a native single-button OK popup while leaving Offline Smash / Training / Local VS 100% playable).
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode() &&
+		    ForGloryOnline::ShouldBlockOnlineMenuActionForMaintenance(true, false, vtable, globalButtonId))
+		{
+			if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true))
+			{
+				CancelMenuViewDecisionAndFade(ctx, viewThis);
+				return true;
+			}
+		}
+#endif
+
+		// 0. #345 Update-before-online native gate (blocks With Friends / With Anyone / For Fun / For Glory
+		//    cleanly with a Nintendo-native Yes/No or OK popup, never mid-match, never nagging optional updates).
+		if ((vtable == 0x1010F20Cu && (globalButtonId == 13u || globalButtonId == 14u)) ||
+		    (vtable == 0x1010F05Cu && (globalButtonId == 23u || globalButtonId == 24u)))
+		{
+			if (MaybePromptUpdateRequiredIfBlocked(/*allowRefresh=*/true))
 			{
 				CancelMenuViewDecisionAndFade(ctx, viewThis);
 				return true;

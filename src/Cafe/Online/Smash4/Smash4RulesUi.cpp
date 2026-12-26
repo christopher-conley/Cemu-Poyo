@@ -79,7 +79,11 @@ namespace Smash4Online::Detail
 		     std::to_string(room.rules.damageGauge ? 1 : 0) + ":" +
 		     std::to_string(room.rules.stockControl ? 1 : 0) + ":" +
 		     std::to_string(room.rules.handicap ? 1 : 0) + ":" +
-		     std::to_string(room.rules.handicapMaxPercent) + "|";
+		     std::to_string(room.rules.handicapMaxPercent) + ":" +
+		     std::to_string(room.rules.hasExplicitHandicap ? 1 : 0) + ":" +
+		     std::to_string(room.rules.itemSwitchMask[0]) + "," +
+		     std::to_string(room.rules.itemSwitchMask[1]) + "," +
+		     std::to_string(room.rules.itemSwitchMask[2]) + "|";
 		s += room.ruleset.code + ":" + std::to_string(room.ruleset.bestOf) + ":" +
 		     room.ruleset.stageChoice + ":" + std::to_string(room.ruleset.bans) + ":" +
 		     std::to_string(room.ruleset.dsr ? 1 : 0) + ":" +
@@ -137,10 +141,12 @@ namespace Smash4Online::Detail
 				g_roomRules.teamAttack = room.rules.teamAttack;
 				g_roomRules.pauseNormal = room.rules.pauseNormal;
 				g_roomRules.itemFrequency = room.rules.itemFrequency;
+				g_roomRules.itemSwitchMask = room.rules.itemSwitchMask;
 				g_roomRules.hazards = room.rules.hazards;
 				g_roomRules.scoreDisplay = room.rules.scoreDisplay;
 				g_roomRules.damageGauge = room.rules.damageGauge;
 				g_roomRules.stockControl = room.rules.stockControl;
+				g_roomRules.hasRulesetHandicapPolicy = room.rules.hasExplicitHandicap;
 				if (room.isHost)
 				{
 					g_roomRules.hasHandicapPolicyOverride = false;
@@ -244,12 +250,14 @@ namespace Smash4Online::Detail
 		wr.teamAttack = cfg.teamAttack;
 		wr.pauseNormal = cfg.pauseNormal;
 		wr.itemFrequency = cfg.itemFrequency;
+		wr.itemSwitchMask = cfg.itemSwitchMask;
 		wr.hazards = cfg.hazards;
 		wr.scoreDisplay = cfg.scoreDisplay;
 		wr.damageGauge = cfg.damageGauge;
 		wr.stockControl = cfg.stockControl;
 		wr.handicap = cfg.handicap;
 		wr.handicapMaxPercent = cfg.handicapMaxPercent;
+		wr.hasExplicitHandicap = cfg.hasHandicapPolicyOverride || cfg.hasRulesetHandicapPolicy || cfg.handicap;
 		// Update stage list and format BEFORE rules/bestOf so the first S4RR broadcast and any
 		// concurrent RoomSnapshot poll already see the authoritative stageChoice and stage pool.
 		if (pushStages)
@@ -338,8 +346,12 @@ namespace Smash4Online::Detail
 	void WriteRoomRulesToAppState(const RoomRulesConfig& cfg) noexcept
 	{
 		// +0x03 is kRuleDataHandicapOff (0=Off, 1=Auto, 2=On/Custom = 4xM Input Buffer row).
-		// Never overwrite +0x03 with Best-Of!
-		const uint8_t handicapRow = (cfg.handicap || cfg.handicapMaxPercent > 0u) ? 2u : 0u;
+		// Reflect the effective active handicap policy (including mod default inheritance) so
+		// native Room Rules displays On when 4xM inherits {2, 30} and never overwrites Best-Of.
+		const EffectiveHandicapPolicy effHc = GetActiveOnlineHandicapPolicy();
+		const uint8_t handicapRow = (effHc.handicapMode == 2u && effHc.maxHandicapPct > 0u)
+			? 2u
+			: ((cfg.handicap || cfg.handicapMaxPercent > 0u) ? 2u : 0u);
 		const uint8_t scRow = RoomStageChoiceToNative(cfg.stageChoice);
 		const uint8_t dsrRow = cfg.dsr ? 1u : 0u;
 		for (const uint32_t off : { kAppRuleLiveOff, kAppRuleBackupOff })
@@ -496,7 +508,7 @@ namespace Smash4Online::Detail
 					ForGloryOnline::Hygiene::ResolveHandicapFromNativeRuleRow(
 						hcRow, cfg.handicapMaxPercent, kMaxRoomCustomHandicapPct,
 						cfg.handicap, cfg.handicapMaxPercent, keepHandicapRow);
-					cfg.hasHandicapPolicyOverride = false;
+					cfg.hasHandicapPolicyOverride = true;
 					cfg.damageRatio = std::clamp<uint8_t>(ReadU8(r + 0x04u), 5u, 20u);
 					cfg.stageChoice = NativeStageChoiceToRoom(ReadU8(r + 0x05u));
 					cfg.dsr = (ReadU8(r + 0x06u) != 0u);
@@ -599,13 +611,18 @@ namespace Smash4Online::Detail
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		g_inNativeRuleFlow.store(true, std::memory_order_release);
 		uint8_t itemFreq = 0u;
+		std::array<uint32_t, 3> itemMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 		{
 			std::lock_guard lk(g_mtx);
 			g_currentScene = "RuleViewItemSwitchScene";
 			itemFreq = std::min<uint8_t>(g_roomRules.itemFrequency, 3u);
+			itemMask = g_roomRules.itemSwitchMask;
 		}
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] RuleViewItemSwitchScene::onSetupLayout entered");
 		WriteU8(kVaAppState + 0xE4u, itemFreq);
+		WriteBE32(kVaAppState + 0xE8u, itemMask[0]);
+		WriteBE32(kVaAppState + 0xECu, itemMask[1]);
+		WriteBE32(kVaAppState + 0xF0u, itemMask[2]);
 		const auto rm = GetEffectiveRoomSnapshot();
 		if (rm.inRoom && !rm.isHost)
 			WriteU8(ctx.gpr[3] + 0x1A8u, 1u);
@@ -620,15 +637,21 @@ namespace Smash4Online::Detail
 		if (!rm.inRoom || rm.isHost)
 		{
 			const uint8_t itemFreq = std::min<uint8_t>(ReadU8(kVaAppState + 0xE4u), 3u);
+			const std::array<uint32_t, 3> itemMask = {
+				ReadBE32(kVaAppState + 0xE8u),
+				ReadBE32(kVaAppState + 0xECu),
+				ReadBE32(kVaAppState + 0xF0u),
+			};
 			RoomRulesConfig cfg{};
 			{
 				std::lock_guard lk(g_mtx);
 				g_roomRules.itemFrequency = itemFreq;
+				g_roomRules.itemSwitchMask = itemMask;
 				cfg = g_roomRules;
 			}
 			PushRoomRulesToWire(cfg, false, false);
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] RuleViewItemSwitchScene::onExit synced itemFreq={}",
-				static_cast<unsigned>(itemFreq));
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] RuleViewItemSwitchScene::onExit synced itemFreq={} mask={:08x}:{:08x}:{:08x}",
+				static_cast<unsigned>(itemFreq), itemMask[0], itemMask[1], itemMask[2]);
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}

@@ -497,7 +497,7 @@ void InputSettings2::on_controller_changed()
 			{
 				if (const auto controller = data->ref())
 				{
-					if (controller->connect())
+					if (controller->is_connected())
 						page_data.m_controller_connected->SetBitmap(m_connected);
 					else
 						page_data.m_controller_connected->SetBitmap(m_disconnected);

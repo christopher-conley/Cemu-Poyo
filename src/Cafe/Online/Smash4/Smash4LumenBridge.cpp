@@ -2,6 +2,7 @@
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
 
@@ -76,7 +77,18 @@ namespace Smash4Online::Detail
 	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind, uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot) noexcept
 	{
 		std::memset(dst, 0, 92);
-		dst[0] = 0u; // handicap
+		uint8_t preservedHandicap = 0u;
+		if (kind == 2u && slotIdx >= 0 && slotIdx < 8)
+		{
+			const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+			if (hcPol.handicapMode == 2u && hcPol.maxHandicapPct > 0u)
+			{
+				const uint32_t hcVa = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride + 0x18u;
+				if (memory_isAddressRangeAccessible(hcVa, 1u))
+					preservedHandicap = ClampHandicapIdxForPolicy(ReadU8(hcVa), hcPol);
+			}
+		}
+		dst[0] = preservedHandicap; // handicap (preserved & clamped when active; 0 otherwise)
 		dst[1] = 0u; // cpuLevel (dial hidden)
 		dst[2] = fid;
 		dst[3] = ResolveSlotEntryHolderSlot(slotIdx, isLocalHeldEmpty);
@@ -207,6 +219,26 @@ namespace Smash4Online::Detail
 					else if (res == 1u || res == 3u)
 						RespondRankedPingCheck(false);
 				}
+#if defined(ENABLE_4GLORY_PLUGIN)
+				else if (purpose == NativePopupPurpose::UpdateRequiredConfirm)
+				{
+					std::string reqVer;
+					{
+						std::lock_guard lk(g_mtx);
+						reqVer = g_pendingUpdateRequiredVersion;
+						g_pendingUpdateRequiredVersion.clear();
+					}
+					if (res == 0u)
+					{
+						(void)ForGloryOnline::CoreBackend::TriggerUpdateAndRequestClose(reqVer);
+					}
+				}
+				else if (purpose == NativePopupPurpose::UpdateRequiredNotice)
+				{
+					std::lock_guard lk(g_mtx);
+					g_pendingUpdateRequiredVersion.clear();
+				}
+#endif
 			}
 		}
 

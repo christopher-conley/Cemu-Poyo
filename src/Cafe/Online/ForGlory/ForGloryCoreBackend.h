@@ -476,4 +476,37 @@ namespace ForGloryOnline::CoreBackend
 		}
 		return pol;
 	}
+
+	// ---- Update-Before-Online Status & Clean Launcher Update Trigger ----
+	struct UpdateRequiredInfo
+	{
+		bool required = false;
+		bool launchedViaLauncher = false;
+		std::string requiredVersion;
+		std::string latestVersion;
+		std::string currentVersion;
+	};
+
+	struct ServiceMaintenanceInfo
+	{
+		bool active = false;
+		std::string message;
+		std::string eta;
+	};
+
+	void RefreshServerStatusAsync(bool force = false);
+	UpdateRequiredInfo GetUpdateRequiredInfo(bool inActiveMatch = false);
+	ServiceMaintenanceInfo GetServiceMaintenanceInfo(bool inActiveMatch = false);
+	// Launcher-mode only: latches requestUpdate + updateRequestedVersion in game-status.json
+	// (preserved across Shutdown()) and triggers clean Cemu close via registered callback.
+	// Standalone mode returns false and never writes requestUpdate or closes Cemu.
+	bool TriggerUpdateAndRequestClose(std::string_view requiredVersion);
+	void RegisterCleanCloseCallback(std::function<void()> cb);
+
+	// Headless test helpers for /v1/status + mm ProtocolError update/maintenance coverage.
+	bool ApplyServerStatusJsonForTest(std::string_view json);
+	void NoteMmUpdateRequiredForTest(std::string_view detail);
+	void NoteMmMaintenanceForTest(std::string_view detail);
+	void SetLauncherModeForTest(std::optional<bool> overrideLauncherMode);
+	void ResetUpdateRequiredStateForTest();
 } // namespace ForGloryOnline::CoreBackend

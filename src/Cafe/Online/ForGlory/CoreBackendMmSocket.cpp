@@ -397,6 +397,7 @@ namespace ForGloryOnline::CoreBackend
 		bool EncodePresenceHeartbeat(uint64_t clientId,
 		                             PresenceState state,
 		                             uint8_t flags,
+		                             uint16_t packedClientVersion,
 		                             const std::array<uint8_t, 32>& manifestSha256,
 		                             const std::array<uint8_t, smash4_online::kAccountUidBytes>& uid,
 		                             std::string_view playKey,
@@ -415,12 +416,15 @@ namespace ForGloryOnline::CoreBackend
 			out[5] = kMmMsgPresenceHeartbeat;
 			wiiunet::wire::write_u16_le(out.data() + 6u, static_cast<uint16_t>(kMmPresenceHeartbeatBodyBytes));
 
-			// 104B body: client_id(8) + state(1) + flags(1) + reserved(2) + manifest(32) + auth(16 + 44)
+			// 104B body: client_id(8) + state(1) + flags(1) + packed_client_version(2) + manifest(32) + auth(16 + 44)
 			uint8_t* body = out.data() + smash4_online::kMmHeaderBytes;
 			wiiunet::wire::write_u64_le(body + 0u, clientId);
 			body[8] = stVal;
-			body[9] = flags;
-			wiiunet::wire::write_u16_le(body + 10u, 0u);
+			uint8_t effectiveFlags = flags;
+			if (packedClientVersion != 0u)
+				effectiveFlags = static_cast<uint8_t>(effectiveFlags | smash4_online::kMmPresenceFlagClientVersion);
+			body[9] = effectiveFlags;
+			wiiunet::wire::write_u16_le(body + 10u, packedClientVersion);
 			std::memcpy(body + 12u, manifestSha256.data(), 32u);
 			std::memcpy(body + 44u, uid.data(), smash4_online::kAccountUidBytes);
 			std::memcpy(body + 60u, playKey.data(), playKey.size());

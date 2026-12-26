@@ -104,6 +104,19 @@ namespace Smash4Online::Detail
 	};
 	static_assert(sizeof(PreMatchMiiPacket) == 132);
 
+	// Companion item-switch bitmask sync packet ("S4IM" v1, 24B) sent by Room Host alongside S4RM
+	// whenever itemFrequency > 0 so Guest's appState +0xE8/+0xEC/+0xF0 matches Host bit-for-bit (#174).
+	struct alignas(4) PreMatchItemMaskPacket
+	{
+		char magic[4];           // "S4IM"
+		uint8_t version;         // 1
+		uint8_t hostSlot;        // 0
+		uint8_t reserved[2];     // 0
+		uint8_t wordsBe[12];     // 3 x BE32 item switch mask words (+0xE8, +0xEC, +0xF0)
+		uint32_t crc32Be;        // big-endian IEEE CRC-32 over bytes [0..19]
+	};
+	static_assert(sizeof(PreMatchItemMaskPacket) == 24);
+
 	// Companion Room Rules & Stage-Strike sync packet ("S4RM" v1, 64B) broadcast by Room Host (slot 0)
 	// alongside S4MS so Guests receive authoritative stocks/time/pause/stageChoice/starters/counterpicks/strikes
 	// BEFORE S4SK setup-key verification and StartAfterPreMatch().
@@ -2135,6 +2148,8 @@ namespace Smash4Online::Detail
 
 		bool hasLocalRoomRulesPkt = false;
 		PreMatchRoomRulesPacket localRoomRulesPkt{};
+		bool hasLocalItemMaskPkt = false;
+		PreMatchItemMaskPacket localItemMaskPkt{};
 		auto refreshLocalRoomRulesPkt = [&]() {
 			bool inRoomNow = false;
 			RoomRulesConfig rrCopy{};
@@ -2193,6 +2208,30 @@ namespace Smash4Online::Detail
 			localRoomRulesPkt = pkt;
 			hasLocalRoomRulesPkt = true;
 			localPkt.reserved[1] |= 0x08u;
+			hasLocalItemMaskPkt = false;
+			if (rrCopy.itemFrequency > 0u)
+			{
+				PreMatchItemMaskPacket ipkt{};
+				std::memcpy(ipkt.magic, "S4IM", 4);
+				ipkt.version = 1u;
+				ipkt.hostSlot = 0u;
+				for (size_t i = 0u; i < 3u; ++i)
+				{
+					const uint32_t w = rrCopy.itemSwitchMask[i];
+					ipkt.wordsBe[i * 4u + 0u] = static_cast<uint8_t>((w >> 24u) & 0xFFu);
+					ipkt.wordsBe[i * 4u + 1u] = static_cast<uint8_t>((w >> 16u) & 0xFFu);
+					ipkt.wordsBe[i * 4u + 2u] = static_cast<uint8_t>((w >> 8u) & 0xFFu);
+					ipkt.wordsBe[i * 4u + 3u] = static_cast<uint8_t>(w & 0xFFu);
+				}
+				const uint32_t icrc = Crc32Bytes(reinterpret_cast<const uint8_t*>(&ipkt), 20u);
+				auto* icrcDst = reinterpret_cast<uint8_t*>(&ipkt.crc32Be);
+				icrcDst[0] = static_cast<uint8_t>((icrc >> 24u) & 0xFFu);
+				icrcDst[1] = static_cast<uint8_t>((icrc >> 16u) & 0xFFu);
+				icrcDst[2] = static_cast<uint8_t>((icrc >> 8u) & 0xFFu);
+				icrcDst[3] = static_cast<uint8_t>(icrc & 0xFFu);
+				localItemMaskPkt = ipkt;
+				hasLocalItemMaskPkt = true;
+			}
 		};
 		refreshLocalRoomRulesPkt();
 
@@ -2286,6 +2325,7 @@ namespace Smash4Online::Detail
 		std::array<bool, 8> peerRoomCharPickCapable{};
 		bool expectRoomRules = false;
 		bool receivedRoomRules = (localPkt.slot == 0u);
+		bool receivedItemMask = (localPkt.slot == 0u);
 		received[localPkt.slot] = true;
 		receivedMii[localPkt.slot] = true;
 		peerNeedRoomCharPick[localPkt.slot] = localNeedsRoomCharPick;
@@ -2316,6 +2356,8 @@ namespace Smash4Online::Detail
 						sock.SendTo(&localMiiPkt, sizeof(localMiiPkt), ra);
 					if (hasLocalRoomRulesPkt)
 						sock.SendTo(&localRoomRulesPkt, sizeof(localRoomRulesPkt), ra);
+					if (hasLocalItemMaskPkt)
+						sock.SendTo(&localItemMaskPkt, sizeof(localItemMaskPkt), ra);
 				}
 				nextSend = now + std::chrono::milliseconds(50);
 			}
@@ -2470,6 +2512,12 @@ namespace Smash4Online::Detail
 						g_roomRules.damageRatio = std::clamp<uint8_t>(rrx.damageRatio, 5u, 20u);
 						g_roomRules.style = std::min<uint8_t>(rrx.style, 2u);
 						g_roomRules.itemFrequency = std::min<uint8_t>(rrx.itemFrequency, 4u);
+						if (!receivedItemMask)
+						{
+							g_roomRules.itemSwitchMask = (g_roomRules.itemFrequency > 0u)
+								? std::array<uint32_t, 3>{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu }
+								: std::array<uint32_t, 3>{ 0u, 0u, 0u };
+						}
 						g_roomRules.teamAttack = (rrx.flags & 0x01u) != 0u;
 						g_roomRules.pauseNormal = (rrx.flags & 0x02u) != 0u;
 						g_roomRules.scoreDisplay = (rrx.flags & 0x04u) != 0u;
@@ -2547,6 +2595,34 @@ namespace Smash4Online::Detail
 						static_cast<unsigned>(rrx.stageChoice), static_cast<unsigned>(rrx.bestOf),
 						static_cast<unsigned>(rrx.starterCount), static_cast<unsigned>(rrx.cpCount),
 						static_cast<unsigned>(hostRoomSeq));
+				}
+			}
+			else if (n == static_cast<int>(sizeof(PreMatchItemMaskPacket)) &&
+			         std::memcmp(rxRaw, "S4IM", 4) == 0 && rxRaw[4] == 1 && rxRaw[5] == 0u && localPkt.slot != 0u)
+			{
+				const uint32_t rxCrc =
+					(static_cast<uint32_t>(rxRaw[20]) << 24u) |
+					(static_cast<uint32_t>(rxRaw[21]) << 16u) |
+					(static_cast<uint32_t>(rxRaw[22]) << 8u) |
+					static_cast<uint32_t>(rxRaw[23]);
+				if (rxCrc == Crc32Bytes(rxRaw, 20u))
+				{
+					std::array<uint32_t, 3> mask{};
+					for (size_t i = 0u; i < 3u; ++i)
+					{
+						mask[i] =
+							(static_cast<uint32_t>(rxRaw[8u + i * 4u + 0u]) << 24u) |
+							(static_cast<uint32_t>(rxRaw[8u + i * 4u + 1u]) << 16u) |
+							(static_cast<uint32_t>(rxRaw[8u + i * 4u + 2u]) << 8u) |
+							static_cast<uint32_t>(rxRaw[8u + i * 4u + 3u]);
+					}
+					receivedItemMask = true;
+					{
+						std::lock_guard lk(g_mtx);
+						g_roomRules.itemSwitchMask = mask;
+					}
+					cemuLog_log(LogType::Force, "[Smash4S4IM] Synced Host itemSwitchMask={:08x}:{:08x}:{:08x}",
+						mask[0], mask[1], mask[2]);
 				}
 			}
 			else

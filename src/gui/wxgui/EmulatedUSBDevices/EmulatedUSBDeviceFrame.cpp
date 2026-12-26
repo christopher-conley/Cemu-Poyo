@@ -117,7 +117,21 @@ wxPanel* EmulatedUSBDeviceFrame::AddGameCubeAdapterPage(wxNotebook* notebook)
 	UpdateGameCubeAdapterStatus();
 	m_gcStatusTimer = new wxTimer(this);
 	Bind(wxEVT_TIMER, [this](wxTimerEvent&) { UpdateGameCubeAdapterStatus(); }, m_gcStatusTimer->GetId());
-	m_gcStatusTimer->Start(500);
+	Bind(wxEVT_SHOW, [this](wxShowEvent& evt) {
+		if (evt.IsShown())
+		{
+			UpdateGameCubeAdapterStatus();
+			if (m_gcStatusTimer && !m_gcStatusTimer->IsRunning())
+				m_gcStatusTimer->Start(500);
+		}
+		else if (m_gcStatusTimer && m_gcStatusTimer->IsRunning())
+		{
+			m_gcStatusTimer->Stop();
+		}
+		evt.Skip();
+	});
+	if (IsShown())
+		m_gcStatusTimer->Start(500);
 	return panel;
 }
 

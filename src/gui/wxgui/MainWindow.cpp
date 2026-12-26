@@ -1,5 +1,8 @@
 #include "MainWindow.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#endif
 #include "Cafe/Rollback/Rollback.h"
 
 // subwindows
@@ -166,6 +169,7 @@ wxDEFINE_EVENT(wxEVT_REQUEST_GAMELIST_REFRESH, wxCommandEvent);
 wxDEFINE_EVENT(wxEVT_LAUNCH_GAME, wxLaunchGameEvent);
 wxDEFINE_EVENT(wxEVT_REQUEST_RECREATE_CANVAS, wxCommandEvent);
 wxDEFINE_EVENT(wxEVT_REQUEST_GAME_EXIT, wxCommandEvent);
+wxDEFINE_EVENT(wxEVT_REQUEST_APP_CLOSE, wxCommandEvent);
 
 wxBEGIN_EVENT_TABLE(MainWindow, wxFrame)
 EVT_TIMER(MAINFRAME_ID_TIMER1, MainWindow::OnTimer)
@@ -248,6 +252,7 @@ EVT_COMMAND(wxID_ANY, wxEVT_ACCOUNTLIST_REFRESH, MainWindow::OnAccountListRefres
 EVT_COMMAND(wxID_ANY, wxEVT_SET_WINDOW_TITLE, MainWindow::OnSetWindowTitle)
 EVT_COMMAND(wxID_ANY, wxEVT_REQUEST_RECREATE_CANVAS, MainWindow::OnRequestRecreateCanvas)
 EVT_COMMAND(wxID_ANY, wxEVT_REQUEST_GAME_EXIT, MainWindow::OnRequestGameExit)
+EVT_COMMAND(wxID_ANY, wxEVT_REQUEST_APP_CLOSE, MainWindow::OnRequestAppClose)
 
 wxEND_EVENT_TABLE()
 
@@ -308,6 +313,9 @@ MainWindow::MainWindow()
 	g_window_info.window_main = initHandleContextFromWxWidgetsWindow(this);
 	g_mainFrame = this;
 	CafeSystem::SetImplementation(this);
+#if defined(ENABLE_4GLORY_PLUGIN)
+	ForGloryOnline::CoreBackend::RegisterCleanCloseCallback([]() { MainWindow::RequestAppClose(); });
+#endif
 
 	RecreateMenu();
 	SetClientSize(1280, 720);
@@ -387,6 +395,9 @@ MainWindow::MainWindow()
 
 MainWindow::~MainWindow()
 {
+#if defined(ENABLE_4GLORY_PLUGIN)
+	ForGloryOnline::CoreBackend::RegisterCleanCloseCallback(nullptr);
+#endif
 	if (m_padView)
 	{
 		m_padView->Destroy();
@@ -847,7 +858,16 @@ WXLRESULT MainWindow::MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lPara
 	{
 		if (wParam == DBT_DEVNODES_CHANGED)
 		{
-			InputManager::instance().on_device_changed();
+			// Defer & coalesce device-change rescans off WM_DEVICECHANGE so Win32 never blocks
+			// inside WndProc or re-enters InputManager::m_mutex during USB detach storms (d8f2b496).
+			if (!m_deviceChangePending.exchange(true, std::memory_order_acq_rel))
+			{
+				CallAfter([this]() {
+					m_deviceChangePending.store(false, std::memory_order_release);
+					if (!m_isClosing)
+						InputManager::instance().on_device_changed();
+				});
+			}
 		}
 	}
 
@@ -2528,6 +2548,26 @@ void MainWindow::CafePPCProcessExit()
 {
 	// this is called from the emulated PPC thread, so queue an event instead of handling it directly
 	wxQueueEvent(g_mainFrame, new wxCommandEvent(wxEVT_REQUEST_GAME_EXIT));
+}
+
+void MainWindow::RequestAppClose()
+{
+	std::shared_lock lock(g_mutex);
+	if (g_mainFrame)
+	{
+		cemuLog_log(LogType::Force, "[MainWindow] RequestAppClose queued wxEVT_REQUEST_APP_CLOSE");
+		wxQueueEvent(g_mainFrame, new wxCommandEvent(wxEVT_REQUEST_APP_CLOSE));
+	}
+	else
+	{
+		cemuLog_log(LogType::Force, "[MainWindow] RequestAppClose ignored: g_mainFrame is null");
+	}
+}
+
+void MainWindow::OnRequestAppClose(wxCommandEvent&)
+{
+	cemuLog_log(LogType::Force, "[MainWindow] OnRequestAppClose closing window cleanly");
+	Close(true);
 }
 
 void MainWindow::OnRequestGameExit(wxCommandEvent& event)

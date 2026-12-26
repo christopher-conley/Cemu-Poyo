@@ -27,7 +27,21 @@ namespace ForGloryOnline::CoreBackend
 		std::string g_lastIpcStatus;
 		std::string g_lastIpcMsg;
 		std::string g_lastDelayIpcReqId;
+		bool g_requestUpdateLatched = false;
+		std::string g_requestUpdateVersion;
+		bool g_seenLauncherIpcThisRun = false;
+		std::optional<bool> g_launcherModeTestOverride;
 		OfflineDelayPolicyConfig g_offlineDelayPolicy{};
+
+		bool IsLaunchedViaLauncherLocked() noexcept
+		{
+			if (g_launcherModeTestOverride.has_value())
+				return *g_launcherModeTestOverride;
+			if (g_seenLauncherIpcThisRun)
+				return true;
+			const char* lv = LookupEnv4Glory("LAUNCHER_VERSION");
+			return (lv && lv[0] != '\0');
+		}
 		std::optional<int> g_lastOnlineDelayFrames{};
 		OfflineDelayChangedFn g_offlineDelayChangedCb = nullptr;
 
@@ -254,6 +268,12 @@ namespace ForGloryOnline::CoreBackend
 					lr["message"] = picojson::value(g_lastIpcMsg);
 				root["lastRequest"] = picojson::value(lr);
 			}
+			if (g_requestUpdateLatched)
+			{
+				root["requestUpdate"] = picojson::value(true);
+				if (!g_requestUpdateVersion.empty())
+					root["updateRequestedVersion"] = picojson::value(g_requestUpdateVersion);
+			}
 
 			const std::string payloadNoTs = picojson::value(root).serialize();
 			if (!force && payloadNoTs == g_lastStatusPayloadNoTs && (now - g_lastStatusWriteMs) < 2000u)
@@ -466,6 +486,7 @@ namespace ForGloryOnline::CoreBackend
 			};
 
 			const std::string reqId = getStr("id");
+			g_seenLauncherIpcThisRun = true;
 			g_lastIpcReqId = reqId;
 
 			// Reject stale join-room.json files (createdAt older than 120s) so an abandoned

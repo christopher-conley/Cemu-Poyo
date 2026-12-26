@@ -88,6 +88,22 @@ namespace ForGloryOnline::CoreBackend
 				smash4_online::default_official_rulesets_bundle();
 			std::string g_officialRulesetsEtag;
 			bool g_officialRulesetsFetchInFlight = false;
+		} // anonymous namespace
+
+		std::string g_serverMinOnlineVersion;
+		std::string g_serverLatestVersion;
+		std::string g_mmRequiredUpdateVersion;
+		bool g_serverMaintenanceActive = false;
+		std::string g_serverMaintenanceMessage;
+		std::string g_serverMaintenanceEta;
+		bool g_mmMaintenanceActive = false;
+		std::string g_mmMaintenanceEta;
+		bool g_serverStatusFetchInFlight = false;
+		ServerStatusPollClock g_serverStatusPollClock{};
+		std::function<void()> g_cleanCloseCallback;
+
+		namespace
+		{
 
 			bool IsLoopbackHostName(std::string_view raw) noexcept
 			{
@@ -514,15 +530,15 @@ namespace ForGloryOnline::CoreBackend
 			{
 				std::lock_guard lk(g_httpMtx);
 				g_httpStop = true;
-				// Retain up to 2 short-timeout POST jobs (e.g. match-end telemetry / ranked report)
-				// capped at 1000 ms so closing Cemu right after a match does not drop telemetry,
+				// Retain up to 2 short-timeout POST jobs (e.g. match-end telemetry / ranked report-leave)
+				// capped at 2000 ms so closing Cemu right after or mid-Ranked set flushes cleanly,
 				// while discarding any queued background GETs immediately.
 				std::deque<PendingHttpJob> flushPosts;
 				for (auto& j : g_httpQueue)
 				{
 					if (j.method == "POST" && j.timeoutMs <= 2500u && flushPosts.size() < 2u)
 					{
-						j.timeoutMs = std::min<uint32_t>(j.timeoutMs, 1000u);
+						j.timeoutMs = std::min<uint32_t>(j.timeoutMs, 2000u);
 						flushPosts.push_back(std::move(j));
 					}
 				}
@@ -591,6 +607,132 @@ namespace ForGloryOnline::CoreBackend
 			}
 			std::lock_guard lk(g_mtx);
 			g_officialRulesetsFetchInFlight = false;
+		}
+
+		bool ParseServerStatusJsonLocked(std::string_view json)
+		{
+			if (json.empty() || !Hygiene::ValidateJsonNestingDepth(json))
+				return false;
+			picojson::value v;
+			if (!picojson::parse(v, std::string(json)).empty() || !v.is<picojson::object>())
+				return false;
+			const auto& obj = v.get<picojson::object>();
+			auto getStr = [&](const char* key) -> std::string {
+				const auto it = obj.find(key);
+				if (it != obj.end() && it->second.is<std::string>())
+					return TrimAscii(it->second.get<std::string>());
+				return {};
+			};
+			const std::string minVer = getStr("minOnlineVersion");
+			const std::string latestVer = getStr("latestVersion");
+			bool updated = false;
+			uint8_t maj = 0u, min = 0u, pat = 0u;
+			if (!minVer.empty() && ParseSemverTriple(minVer, maj, min, pat))
+			{
+				g_serverMinOnlineVersion = std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
+				updated = true;
+			}
+			if (!latestVer.empty() && ParseSemverTriple(latestVer, maj, min, pat))
+			{
+				g_serverLatestVersion = std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
+				updated = true;
+			}
+			const auto maintIt = obj.find("maintenance");
+			if (maintIt != obj.end() && maintIt->second.is<picojson::object>())
+			{
+				const auto& mObj = maintIt->second.get<picojson::object>();
+				auto getMaintStr = [&](const char* key) -> std::string {
+					const auto it = mObj.find(key);
+					if (it != mObj.end() && it->second.is<std::string>())
+						return TrimAscii(it->second.get<std::string>());
+					return {};
+				};
+				const std::string msg = SanitizeMaintenancePopupField(getMaintStr("message"), 200u);
+				const std::string eta = SanitizeMaintenancePopupField(getMaintStr("eta"), 64u);
+				if (!msg.empty())
+				{
+					g_serverMaintenanceActive = true;
+					g_serverMaintenanceMessage = msg;
+					g_serverMaintenanceEta = eta;
+					g_mmMaintenanceActive = false;
+					g_mmMaintenanceEta.clear();
+				}
+				else
+				{
+					g_serverMaintenanceActive = false;
+					g_serverMaintenanceMessage.clear();
+					g_serverMaintenanceEta.clear();
+					g_mmMaintenanceActive = false;
+					g_mmMaintenanceEta.clear();
+				}
+				updated = true;
+			}
+			else if (maintIt == obj.end() || maintIt->second.is<picojson::null>())
+			{
+				if (obj.find("ok") != obj.end() || updated)
+				{
+					g_serverMaintenanceActive = false;
+					g_serverMaintenanceMessage.clear();
+					g_serverMaintenanceEta.clear();
+					g_mmMaintenanceActive = false;
+					g_mmMaintenanceEta.clear();
+					updated = true;
+				}
+			}
+			return updated;
+		}
+
+		void HandleServerStatusHttpResponse(HttpRespEx respEx)
+		{
+			std::lock_guard lk(g_mtx);
+			g_serverStatusFetchInFlight = false;
+			g_serverStatusPollClock.fetchedMs = MonotonicNowMs();
+			if (respEx.base.transport_ok && respEx.base.http_status == 200 && !respEx.base.body.empty())
+			{
+				if (ParseServerStatusJsonLocked(respEx.base.body))
+				{
+					EmitLog("[ForGlory:Update] Server status loaded: minOnline=" + g_serverMinOnlineVersion +
+						" latest=" + g_serverLatestVersion +
+						" maintenance=" + (g_serverMaintenanceActive ? "active" : "off"));
+				}
+			}
+		}
+
+		bool EnqueueRankedWindowCloseLeaveIfActiveLocked()
+		{
+			if (!g_initialized || g_rankedMatchId.empty() || g_rankedSetOver || g_rankedAbortReported)
+				return false;
+			ParseUserJsonFileLocked(false);
+			const std::string baseUrl = ResolveRankedApiBaseUrlLocked();
+			if (baseUrl.empty())
+				return false;
+			g_rankedAbortReported = true;
+			picojson::object o;
+			if (!g_userIdentity.uid_str.empty())
+				o["uid"] = picojson::value(g_userIdentity.uid_str);
+			if (!g_userIdentity.play_key.empty())
+				o["playKey"] = picojson::value(g_userIdentity.play_key);
+			o["matchId"] = picojson::value(g_rankedMatchId);
+			o["kind"] = picojson::value("left");
+			o["beforeStageSelect"] = picojson::value(!g_rankedEnteredStageSelect);
+			o["cause"] = picojson::value("window_close");
+			const std::string body = picojson::value(o).serialize();
+			auto headers = BuildRankedHeadersLocked(/*isPost=*/true);
+			EmitLog("[ForGlory:Ranked] Window close during unfinished Ranked set -> POST " +
+				baseUrl + "/v1/ranked/report-leave (matchId=" + g_rankedMatchId +
+				" beforeStageSelect=" + (!g_rankedEnteredStageSelect ? "1" : "0") + ")");
+			EnqueueHttpRequestAsync(
+				"POST",
+				baseUrl + "/v1/ranked/report-leave",
+				body,
+				std::move(headers),
+				[](smash4_online::HttpPostResponse resp) {
+					EmitLog("[ForGlory:Ranked] Window-close report-leave finished (ok=" +
+						std::to_string(resp.transport_ok ? 1 : 0) +
+						" status=" + std::to_string(resp.http_status) + ")");
+				},
+				/*timeoutMs=*/1800u);
+			return true;
 		}
 
 		void MaybeRefreshOfficialRulesetsForRevLocked(uint32_t serverRev)
@@ -3046,10 +3188,16 @@ namespace ForGloryOnline::CoreBackend
 
 	std::string ResolveMatchTelemetryClientVersion(const char* envOverride)
 	{
+		bool fromLauncherVer = false;
 		const char* raw = (envOverride && envOverride[0]) ? envOverride : Detail::LookupEnv4Glory("CLIENT_VERSION");
+		if (!raw || !raw[0])
+		{
+			raw = Detail::LookupEnv4Glory("LAUNCHER_VERSION");
+			fromLauncherVer = (raw && raw[0] != '\0');
+		}
 		std::string src = (raw && raw[0]) ? Detail::TrimAscii(raw) : std::string(kDefaultClientVersion);
 		std::string out;
-		out.reserve(std::min<size_t>(src.size(), 64u));
+		out.reserve(std::min<size_t>(src.size() + 16u, 64u));
 		for (char ch : src)
 		{
 			const unsigned char u = static_cast<unsigned char>(ch);
@@ -3060,7 +3208,15 @@ namespace ForGloryOnline::CoreBackend
 					break;
 			}
 		}
-		return out.empty() ? std::string(kDefaultClientVersion) : out;
+		if (out.empty())
+			return std::string(kDefaultClientVersion);
+		if (fromLauncherVer && out.find('-') == std::string::npos)
+		{
+			constexpr std::string_view kSuffix = "-cemu-poyo";
+			if (out.size() + kSuffix.size() <= 64u)
+				out.append(kSuffix);
+		}
+		return out;
 	}
 
 	std::string BuildHttpUserAgent(const char* envOverride)
@@ -3166,6 +3322,198 @@ namespace ForGloryOnline::CoreBackend
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_officialRulesetsFetchInFlight = inFlight;
+	}
+
+	void RefreshServerStatusAsync(bool force)
+	{
+		if (Detail::g_httpStoppingFast.load(std::memory_order_acquire))
+			return;
+		std::string url;
+		std::vector<std::pair<std::string, std::string>> headers;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (!Detail::g_initialized || Detail::g_serverStatusFetchInFlight)
+				return;
+			const uint64_t nowMs = Detail::MonotonicNowMs();
+			if (!force && Detail::g_serverStatusPollClock.fetchedMs != 0u &&
+			    nowMs >= Detail::g_serverStatusPollClock.fetchedMs &&
+			    (nowMs - Detail::g_serverStatusPollClock.fetchedMs) < 30000ull)
+			{
+				return;
+			}
+			const std::string baseUrl = Detail::ResolveRankedApiBaseUrlLocked();
+			if (baseUrl.empty())
+				return;
+			Detail::g_serverStatusFetchInFlight = true;
+			url = baseUrl + "/v1/status";
+			headers.emplace_back("Accept", "application/json");
+		}
+		Detail::EnqueueHttpRequestExAsync(
+			"GET",
+			std::move(url),
+			{},
+			std::move(headers),
+			&Detail::HandleServerStatusHttpResponse,
+			/*timeoutMs=*/4000u);
+	}
+
+	UpdateRequiredInfo GetUpdateRequiredInfo(bool inActiveMatch)
+	{
+		UpdateRequiredInfo info{};
+		info.currentVersion = ResolveMatchTelemetryClientVersion();
+		std::string minOnline;
+		std::string mmRequired;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			info.launchedViaLauncher = Detail::IsLaunchedViaLauncherLocked();
+			info.latestVersion = Detail::g_serverLatestVersion;
+			minOnline = Detail::g_serverMinOnlineVersion;
+			mmRequired = Detail::g_mmRequiredUpdateVersion;
+		}
+		if (const char* testMin = Detail::LookupEnv4Glory("TEST_MIN_ONLINE_VERSION"); testMin && testMin[0] != '\0')
+		{
+			uint8_t maj = 0u, min = 0u, pat = 0u;
+			if (ParseSemverTriple(testMin, maj, min, pat))
+				minOnline = std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
+		}
+		if (inActiveMatch)
+			return info;
+		if (!mmRequired.empty())
+		{
+			info.required = true;
+			info.requiredVersion = !info.latestVersion.empty() ? info.latestVersion : mmRequired;
+			return info;
+		}
+		if (!minOnline.empty() && EvaluateUpdateRequiredPolicy(info.currentVersion, minOnline, false))
+		{
+			info.required = true;
+			info.requiredVersion = !info.latestVersion.empty() ? info.latestVersion : minOnline;
+			return info;
+		}
+		return info;
+	}
+
+	ServiceMaintenanceInfo GetServiceMaintenanceInfo(bool inActiveMatch)
+	{
+		ServiceMaintenanceInfo info{};
+		if (inActiveMatch)
+			return info;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (Detail::g_serverMaintenanceActive)
+			{
+				info.active = true;
+				info.message = Detail::g_serverMaintenanceMessage;
+				info.eta = Detail::g_serverMaintenanceEta;
+			}
+			else if (Detail::g_mmMaintenanceActive)
+			{
+				info.active = true;
+				info.eta = Detail::g_mmMaintenanceEta;
+			}
+		}
+		if (const char* testMsg = Detail::LookupEnv4Glory("TEST_MAINTENANCE_NOTICE"); testMsg && testMsg[0] != '\0')
+		{
+			const std::string cleanMsg = SanitizeMaintenancePopupField(testMsg, 200u);
+			if (!cleanMsg.empty())
+			{
+				info.active = true;
+				info.message = cleanMsg;
+				if (const char* testEta = Detail::LookupEnv4Glory("TEST_MAINTENANCE_ETA"); testEta && testEta[0] != '\0')
+					info.eta = SanitizeMaintenancePopupField(testEta, 64u);
+			}
+		}
+		return info;
+	}
+
+	bool TriggerUpdateAndRequestClose(std::string_view requiredVersion)
+	{
+		std::function<void()> closeCb;
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			if (!Detail::IsLaunchedViaLauncherLocked())
+				return false;
+			std::string cleanVer;
+			uint8_t maj = 0u, min = 0u, pat = 0u;
+			if (ParseSemverTriple(requiredVersion, maj, min, pat))
+				cleanVer = std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
+			else if (!Detail::g_serverLatestVersion.empty())
+				cleanVer = Detail::g_serverLatestVersion;
+			else if (!Detail::g_serverMinOnlineVersion.empty())
+				cleanVer = Detail::g_serverMinOnlineVersion;
+			else if (!Detail::g_mmRequiredUpdateVersion.empty())
+				cleanVer = Detail::g_mmRequiredUpdateVersion;
+			Detail::g_requestUpdateLatched = true;
+			Detail::g_requestUpdateVersion = cleanVer;
+			Detail::WriteGameStatusLocked(true);
+			closeCb = Detail::g_cleanCloseCallback;
+			Detail::EmitLog("[ForGlory:Update] Latched requestUpdate=true (version=" +
+				(cleanVer.empty() ? std::string("latest") : cleanVer) +
+				(closeCb ? ") and closing Cemu cleanly" : ") WARNING: clean-close callback not registered"));
+		}
+		if (closeCb)
+			closeCb();
+		return true;
+	}
+
+	void RegisterCleanCloseCallback(std::function<void()> cb)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_cleanCloseCallback = std::move(cb);
+	}
+
+	bool ApplyServerStatusJsonForTest(std::string_view json)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		return Detail::ParseServerStatusJsonLocked(json);
+	}
+
+	void NoteMmUpdateRequiredForTest(std::string_view detail)
+	{
+		std::string ver;
+		if (ParseUpdateRequiredFromMmDetail(detail, ver))
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::g_mmRequiredUpdateVersion = std::move(ver);
+		}
+	}
+
+	void NoteMmMaintenanceForTest(std::string_view detail)
+	{
+		std::string eta;
+		if (ParseMaintenanceFromMmDetail(detail, eta))
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::g_mmMaintenanceActive = true;
+			if (!eta.empty())
+				Detail::g_mmMaintenanceEta = std::move(eta);
+		}
+	}
+
+	void SetLauncherModeForTest(std::optional<bool> overrideLauncherMode)
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_launcherModeTestOverride = overrideLauncherMode;
+	}
+
+	void ResetUpdateRequiredStateForTest()
+	{
+		std::lock_guard lk(Detail::g_mtx);
+		Detail::g_serverMinOnlineVersion.clear();
+		Detail::g_serverLatestVersion.clear();
+		Detail::g_mmRequiredUpdateVersion.clear();
+		Detail::g_serverMaintenanceActive = false;
+		Detail::g_serverMaintenanceMessage.clear();
+		Detail::g_serverMaintenanceEta.clear();
+		Detail::g_mmMaintenanceActive = false;
+		Detail::g_mmMaintenanceEta.clear();
+		Detail::g_serverStatusFetchInFlight = false;
+		Detail::g_serverStatusPollClock.fetchedMs = 0u;
+		Detail::g_requestUpdateLatched = false;
+		Detail::g_requestUpdateVersion.clear();
+		Detail::g_seenLauncherIpcThisRun = false;
+		Detail::g_launcherModeTestOverride.reset();
+		Detail::g_cleanCloseCallback = nullptr;
 	}
 
 	std::string BuildMatchTelemetryMatchId(std::string_view baseMatchId, uint32_t gameNumber, uint64_t matchSeed)

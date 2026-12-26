@@ -445,6 +445,13 @@ namespace Smash4Online
 
 	void ChooseWithFriendsOption(int optionIndex)
 	{
+		if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true))
+		{
+			std::lock_guard lk(g_mtx);
+			g_codePrompt = CodePromptKind::None;
+			g_codePromptError.clear();
+			return;
+		}
 		if (optionIndex == 0)
 		{
 			// Direct 1v1 (docs/game-code.md §6 & rooms.md §1 #2-3):
@@ -576,6 +583,13 @@ namespace Smash4Online
 		}
 		if (kind == CodePromptKind::DirectConnectCode)
 		{
+			if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true))
+			{
+				std::lock_guard lk(g_mtx);
+				g_codePrompt = CodePromptKind::None;
+				g_codePromptError.clear();
+				return;
+			}
 			auto norm = BrawlOnlineCore::NormalizeConnectCode(code);
 			if (!norm.has_value())
 			{
@@ -623,6 +637,13 @@ namespace Smash4Online
 		}
 		else if (kind == CodePromptKind::JoinRoomCode)
 		{
+			if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true))
+			{
+				std::lock_guard lk(g_mtx);
+				g_codePrompt = CodePromptKind::None;
+				g_codePromptError.clear();
+				return;
+			}
 			if (IsForGloryMode() && BrawlOnlineCore::IsAvailable() && g_coreInited &&
 			    !BrawlOnlineCore::GetAccountInfo().loggedIn)
 			{
@@ -982,11 +1003,13 @@ namespace Smash4Online
 					if (plusEdge)
 					{
 						bool pauseOn = false;
+						bool rankedNow = false;
 						{
 							std::lock_guard lk(g_mtx);
 							pauseOn = g_activeSetup.pauseEnabled;
+							rankedNow = g_activeSetup.rankedMode || (g_activeHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
 						}
-						if (!pauseOn)
+						if (ShouldShowPauseQuitHintForMatch(rankedNow, pauseOn))
 							g_pauseQuitHintFrames.store(180, std::memory_order_release);
 					}
 				}

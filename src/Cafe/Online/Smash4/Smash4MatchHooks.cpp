@@ -709,14 +709,27 @@ namespace Smash4Online::Detail
 							ps.players[0].fighterId, preLiveMiiSlot, remMiiSlot);
 						WriteBE32(kVaCssSelectionBlock + 0x18u + kCssSelMiiSlotOffset, validSlot);
 					}
-					WriteBE32(kVaGlobalModeId, 0x37u);
+					WriteBE32(kVaGlobalModeId, 0x01u);
+					// Route PracticeScene through retail With Friends Online Practice BattleModeInfo (0x14)
+					// so BattleLoad spawns P1 (including Mii Brawler/Swordfighter/Gunner) natively in
+					// FIGHTER_STATUS_KIND_WAIT (0x00) with full motion/control init instead of frozen ENTRY (0xFF).
+					ApplyWaitingRoomBattleModeToGuest();
 					// Invoke PracticeScene's own match/stage setup helpers (from 0x02177290 & 0x02fdcb54).
 					// kVaStageSetPractice (0x03014D3C) rebuilds MatchPlayerSetup[0..7] via BuildMatchFromCSS (0x03012D34),
 					// so ApplyPostBuildMatchSetup MUST run after it to preserve padSlot, nametag, specials, and Mii FFL.
 					PoyoBridge::CallGuest(ctx, kVaStageInit1, 0u);
 					PoyoBridge::CallGuest(ctx, kVaStageInit2);
+					// Explicitly set internal stage 0x62 ("stage/other/OnlineTraining_f") matching retail
+					// Online Waiting Room (0x02174CC8 / 0x021763B0 -> 0x03015844 -> 0x03014700(0x62, 1, 0xFF, 0))
+					// so mod overrides of OnlineTraining_f always load cleanly even if ui_stage_db is customized.
+					if (g_hasStageInitCore)
+					{
+						const uint32_t stageArgs[4] = { kInternalStageIdOnlineTraining, 1u, 0xFFu, 0u };
+						(void)PoyoBridge::CallGuestFull(ctx, kVaStageInitCore, stageArgs, 4u, nullptr, 0u);
+					}
 					PoyoBridge::CallGuest(ctx, kVaStageSetPractice, 1u);
 					ApplyPostBuildMatchSetup(ps);
+					ApplyWaitingRoomBattleModeToGuest();
 					PoyoBridge::CallGuest(ctx, kVaStageInit3);
 
 					PoyoBridge::CallGuest(ctx, kVaStateQueueClear, seqThis + 0x8Cu);
@@ -767,8 +780,16 @@ namespace Smash4Online::Detail
 				if (g_hasActiveHandover && g_activeHandover.localSlot >= 0 && g_activeHandover.localSlot < 8)
 					localMatchSlot = g_activeHandover.localSlot;
 			}
+			// Re-arm mapped shoulder routing on EVERY match launch (Game 1, Ranked Bo3 Game 2/3,
+			// Direct/Room Rematch, Salty Runback) because ReturningToCss resets shoulder routing.
+			{
+				const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
+				Rollback::SetActiveMappedShoulderRouting(
+					ResolveMatchLaunchMappedShoulderRouting(setupCopy, localMatchSlot, IsForGloryMode(), activeSrc));
+			}
 			InjectPreBuildMatchSetup(setupCopy);
 			ApplyPostBuildMatchSetup(setupCopy);
+			RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/false);
 			// Restore local and synced opponent CSS port colors across BaseSnapshot restore into
 			// any LaunchMelee (0x02177310) port-color patch table (e.g. PortColors _pcrCol) for
 			// non-team matches, mapped to each player's online match slot. Keep Team Battle
@@ -824,6 +845,12 @@ namespace Smash4Online::Detail
 				}
 				return PoyoBridge::GuestHookAction::Return;
 			}
+		}
+		else
+		{
+			// Never let local offline Smash inherit Waiting Room BattleModeInfo 0x14;
+			// preserve non-0x14 vanilla modes (e.g. 8-Player Smash, Special Smash).
+			RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/true);
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -1004,15 +1031,29 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookOnEnterResult(PoyoBridge::GuestHookContext&, void*) noexcept
 	{
 		const MatchLifecyclePhase phase = GetMatchLifecyclePhase();
+		bool skipRetailOnEnter = false;
 		if (phase == MatchLifecyclePhase::InMatchActive ||
-		    phase == MatchLifecyclePhase::MatchEndedPendingExit)
+		    phase == MatchLifecyclePhase::MatchEndedPendingExit ||
+		    phase == MatchLifecyclePhase::ReturningToCss)
 		{
+			const bool aborting = g_abortingToCss.load(std::memory_order_acquire);
 			const int32_t curSim = static_cast<int32_t>(Rollback::GetSimFrame());
 			const bool isResim = Rollback::IsResimulating();
 			std::lock_guard lk(g_mtx);
-			g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
-			g_matchEndGateRuntime.gate.on_enter_result(curSim, isResim);
-			CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/false);
+			if (phase == MatchLifecyclePhase::InMatchActive ||
+			    phase == MatchLifecyclePhase::MatchEndedPendingExit)
+			{
+				g_matchEndGateRuntime.gate.on_sim_frame_observed(curSim);
+				g_matchEndGateRuntime.gate.on_enter_result(curSim, isResim);
+				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/false);
+			}
+			skipRetailOnEnter = ShouldSkipRetailOnEnterResult(aborting, g_activeSetup.saltyRunback);
+		}
+		if (skipRetailOnEnter)
+		{
+			cemuLog_log(LogType::Force,
+				"[Smash4Online] Skipping retail MeleeScene::onEnterResult on abort/runback exit (prevents stuck result overlay & HomeButton lock leak)");
+			return PoyoBridge::GuestHookAction::Return;
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -1259,7 +1300,7 @@ namespace Smash4Online::Detail
 				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/true);
 				if (g_pendingBo3NextGame || g_pendingReenterStageSelectAfterCss)
 					g_pendingReturnToCss = true;
-				else if (g_activeSetup.saltyRunback)
+				else if (g_activeSetup.saltyRunback && !g_activeSetup.rankedMode)
 					g_pendingSaltyRunback = true;
 				else
 					g_pendingReturnToCss = true;
@@ -1288,7 +1329,7 @@ namespace Smash4Online::Detail
 				CommitConfirmedMatchResultIfReadyLocked(/*forceOnExit=*/true);
 				if (g_pendingBo3NextGame || g_pendingReenterStageSelectAfterCss)
 					g_pendingReturnToCss = true;
-				else if (g_activeSetup.saltyRunback)
+				else if (g_activeSetup.saltyRunback && !g_activeSetup.rankedMode)
 				{
 					g_pendingSaltyRunback = true;
 					return PoyoBridge::GuestHookAction::Return;
@@ -1404,6 +1445,22 @@ namespace Smash4Online::Detail
 			// and restore MenuCommonMgr full mode if a forced SceneReplace bypassed SystemIngameCallScene::OnExit.
 			ClearStuckFadeOutIfNeeded(ctx);
 			EnsureMenuCommonFullModeIfNeeded(ctx);
+			// Release HomeButtonMgr result-screen lock bit 0x12 ([0x102F706C]) on every return to CSS
+			// so early abort/result teardown can never leave Home/menu state locked.
+			if (g_hasHomeButtonSetLock && memory_isAddressRangeAccessible(kVaHomeButtonMgrPtr, 4u))
+			{
+				const uint32_t hbMgr = ReadBE32(kVaHomeButtonMgrPtr);
+				if (hbMgr >= 0x10000000u)
+				{
+					const uint32_t sr3 = ctx.gpr[3];
+					const uint32_t sr4 = ctx.gpr[4];
+					const uint32_t sr5 = ctx.gpr[5];
+					PoyoBridge::CallGuest(ctx, kVaHomeButtonSetLock, hbMgr, 0x12u, 0u);
+					ctx.gpr[3] = sr3;
+					ctx.gpr[4] = sr4;
+					ctx.gpr[5] = sr5;
+				}
+			}
 			// Restore remembered local player CSS selection on return to local CSS.
 			int retSlot = 0;
 			bool inRoomNow = false;
@@ -1427,11 +1484,15 @@ namespace Smash4Online::Detail
 			bool stayPairedActive = false;
 			uint8_t remFid = 0xFFu;
 			uint8_t remCid = 0u;
+			uint32_t remMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+			uint8_t remRoomHcIdx = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				stayPairedActive = (g_pairedRematchState != PairedRematchState::Idle);
 				remFid = g_rememberedFighterId;
 				remCid = g_rememberedCostumeId;
+				remMiiSlot = g_rememberedMiiSlot;
+				remRoomHcIdx = g_rememberedRoomHandicapIdx;
 			}
 			const bool wasAbortReturn = g_abortingToCss.load(std::memory_order_acquire);
 			const bool keepFighterBetweenMatches = ShouldPreserveFighterOnPostMatchCssReturn(
@@ -1439,9 +1500,45 @@ namespace Smash4Online::Detail
 			const uint8_t resetFid = ComputePostMatchCssSlotFighter(remFid, keepFighterBetweenMatches);
 			const uint8_t resetCid = (resetFid != 0xFFu) ? remCid : 0u;
 			WriteU8(sb0 + 0x18u + 0x02u, resetFid);
+			WriteU8(sb0 + 0x18u + 0x03u, ResolvePostMatchCssHolderSlot(retSlot, resetFid));
 			WriteU8(sb0 + 0x18u + 0x04u, resetCid);
 			WriteU8(sb0 + 0x18u + 0x07u, resetFid);
 			WriteU8(sb0 + 0x18u + 0x08u, resetCid);
+			// Restore custom Mii save slot (+0x40) alongside resetFid/resetCid so CSS displays and
+			// rematches the player's actual custom Mii instead of reverting to the default class Mii.
+			constexpr uint32_t kCssSelMiiSlotOffset = 0x40u;
+			if (IsGuestWritable(sb0 + 0x18u + kCssSelMiiSlotOffset, 4u))
+			{
+				if (resetFid >= 1u && resetFid <= 3u)
+				{
+					const uint32_t liveMiiSlot = ReadBE32(sb0 + 0x18u + kCssSelMiiSlotOffset);
+					const uint32_t restoredMiiSlot = ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(
+						resetFid, liveMiiSlot, remMiiSlot);
+					WriteBE32(sb0 + 0x18u + kCssSelMiiSlotOffset, restoredMiiSlot);
+				}
+				else
+				{
+					WriteBE32(sb0 + 0x18u + kCssSelMiiSlotOffset, ForGloryOnline::Hygiene::kInvalidMiiSaveSlot);
+				}
+			}
+			// Preserve clamped Room/Direct handicap across post-match return; zero strictly outside handicap-enabled modes.
+			{
+				const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
+				const uint8_t restoredHcIdx = (hcPol.handicapMode == 2u && hcPol.maxHandicapPct > 0u)
+					? ClampHandicapIdxForPolicy(remRoomHcIdx, hcPol)
+					: 0u;
+				WriteU8(sb0 + 0x18u + 0x00u, restoredHcIdx);
+				const uint16_t hcDmg = (restoredHcIdx < kFourXmHandicapOptions.size())
+					? kFourXmHandicapOptions[restoredHcIdx] : 0u;
+				if (IsGuestWritable(kVaCssSelectionBlock + 0x448u + static_cast<uint32_t>(retSlot) * 2u, 2u))
+					WriteBE16(kVaCssSelectionBlock + 0x448u + static_cast<uint32_t>(retSlot) * 2u, hcDmg);
+				if (IsGuestWritable(kVaCssGlobalHandicapIdx, 4u))
+					WriteBE32(kVaCssGlobalHandicapIdx, static_cast<uint32_t>(restoredHcIdx));
+				std::lock_guard lk(g_mtx);
+				g_rememberedRoomHandicapIdx = restoredHcIdx;
+				g_roomHandicapCssTracker.observedFid = resetFid;
+				g_roomHandicapCssTracker.observedCoinHeld = (resetFid == 0xFFu);
+			}
 			g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 			g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 			(void)RestoreRememberedNameTagToCssSlot(retSlot);
@@ -2104,6 +2201,12 @@ namespace Smash4Online
 			PoyoBridge::VerifyGuestSig4(kVaFighterForceWaitFromEntry, { 0x7C0802A6u, 0x9421FFE8u, 0x93A1000Cu, 0x93C10010u }) &&
 			PoyoBridge::VerifyGuestSig4(kVaFighterEnableControls, { 0x7C0802A6u, 0x9421FFE8u, 0x93A1000Cu, 0x93C10010u }) &&
 			PoyoBridge::VerifyGuestSig4(kVaFighterSetActive, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x7C9E2378u });
+		g_hasStageInitCore = PoyoBridge::VerifyGuestSig4(
+			kVaStageInitCore, { 0x9421FFD8u, 0x7C0802A6u, 0xBF21000Cu, 0x7C7F1B78u });
+		g_hasFadeMgrFinishImmediate = PoyoBridge::VerifyGuestSig4(
+			kVaFadeManagerFinishImmediate, { 0x39800001u, 0x99830000u, 0x81830008u, 0x2C0C0000u });
+		g_hasHomeButtonSetLock = PoyoBridge::VerifyGuestSig4(
+			kVaHomeButtonSetLock, { 0x7C0802A6u, 0x9421FFE8u, 0xBF810008u, 0x7C7F1B78u });
 
 		if (const char* lm = std::getenv("CEMU_SMASH4_LOG_MSBT"); lm && lm[0] && lm[0] != '0')
 			g_logMsbtLabels = true;

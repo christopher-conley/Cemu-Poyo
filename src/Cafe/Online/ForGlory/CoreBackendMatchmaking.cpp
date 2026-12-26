@@ -548,16 +548,17 @@ namespace ForGloryOnline::CoreBackend
 
 		PresenceState ResolveCurrentPresenceStateLocked() noexcept
 		{
-			if (g_roomScreen == 5u || (g_handoverConsumed && g_transport.IsConnected()))
-				return PresenceState::kInMatch;
 			const auto mmSt = g_mmClient.state();
-			if (g_room.inRoom || mmSt == smash4_online::MatchmakingState::kInRoom ||
-			    mmSt == smash4_online::MatchmakingState::kQueuing ||
-			    g_roomScreen == 3u || g_roomScreen == 4u)
-			{
-				return PresenceState::kWaitingRoom;
-			}
-			return PresenceState::kMenuIdle;
+			const uint8_t st = ResolvePresenceStatePure(
+				g_roomScreen,
+				g_handoverConsumed,
+				g_transport.IsConnected(),
+				mmSt == smash4_online::MatchmakingState::kMatchFound,
+				g_hasStoredHandoverPlan,
+				g_room.inRoom,
+				mmSt == smash4_online::MatchmakingState::kInRoom,
+				mmSt == smash4_online::MatchmakingState::kQueuing);
+			return static_cast<PresenceState>(st);
 		}
 
 		void TickPresenceHeartbeatLocked(bool force)
@@ -577,9 +578,10 @@ namespace ForGloryOnline::CoreBackend
 			if (!force && !duePeriodic && !dueStateChange)
 				return;
 
+			const uint16_t packedClientVer = PackClientReleaseVersion(ResolveMatchTelemetryClientVersion());
 			std::array<uint8_t, kMmPresenceHeartbeatWireBytes> wire{};
-			if (!EncodePresenceHeartbeat(g_clientId, curState, smash4_online::kMmPresenceFlagRulesetRev, g_activeManifestSha256,
-			                             g_userIdentity.uuid, g_userIdentity.play_key, wire))
+			if (!EncodePresenceHeartbeat(g_clientId, curState, smash4_online::kMmPresenceFlagRulesetRev, packedClientVer,
+			                             g_activeManifestSha256, g_userIdentity.uuid, g_userIdentity.play_key, wire))
 			{
 				return;
 			}
@@ -900,10 +902,13 @@ namespace ForGloryOnline::CoreBackend
 				def.ruleset.omegaStages = def.omegaStages;
 				def.linkedStages = std::move(linkedStages);
 				def.ruleset.linkedStages = def.linkedStages;
-				def.handicap = handicap && hcMaxRaw > 0u;
+				const bool hasExplicitHc = fHc || fHcMax;
+				def.handicap = handicap;
 				def.handicapMaxPercent = def.handicap ? static_cast<uint16_t>(hcMaxRaw) : 0u;
+				def.hasExplicitHandicap = hasExplicitHc;
 				def.rules.handicap = def.handicap;
 				def.rules.handicapMaxPercent = def.handicapMaxPercent;
+				def.rules.hasExplicitHandicap = hasExplicitHc;
 
 				if (outParsed)
 					*outParsed = def;
@@ -1238,6 +1243,8 @@ namespace ForGloryOnline::CoreBackend
 			cfg.relay_only = g_relayOnly;
 			cfg.gameplay_only = true;
 			cfg.netcode_version = smash4_online::kCurrentNetcodeVersion;
+			cfg.client_release = smash4_online::pack_client_release_from_string(
+				ResolveMatchTelemetryClientVersion());
 			cfg.identity = g_userIdentity;
 			if (!g_handoverConsumed)
 			{
@@ -1362,8 +1369,10 @@ namespace ForGloryOnline::CoreBackend
 				r1.ruleset.omegaStages = r1.omegaStages;
 				r1.handicap = false;
 				r1.handicapMaxPercent = 0u;
+				r1.hasExplicitHandicap = false;
 				r1.rules.handicap = false;
 				r1.rules.handicapMaxPercent = 0u;
+				r1.rules.hasExplicitHandicap = false;
 				g_roomRulesetCatalog.push_back(std::move(r1));
 
 				auto r2 = MakeBuiltinRuleset(
@@ -1374,8 +1383,10 @@ namespace ForGloryOnline::CoreBackend
 				r2.ruleset.omegaStages = r2.omegaStages;
 				r2.handicap = false;
 				r2.handicapMaxPercent = 0u;
+				r2.hasExplicitHandicap = false;
 				r2.rules.handicap = false;
 				r2.rules.handicapMaxPercent = 0u;
+				r2.rules.hasExplicitHandicap = false;
 				g_roomRulesetCatalog.push_back(std::move(r2));
 			}
 			else
@@ -1643,9 +1654,29 @@ namespace ForGloryOnline::CoreBackend
 
 				if (g_mmClient.on_datagram(rxBuf.data(), len) && decodedOk)
 				{
+					auto noteUpdateOrMaintenanceIfMatched = [&](std::string_view detail) {
+						std::string reqVer;
+						if (ParseUpdateRequiredFromMmDetail(detail, reqVer))
+						{
+							g_mmRequiredUpdateVersion = reqVer;
+							EmitLog("[ForGlory:Update] Matchmaker requires client v" + reqVer);
+							return;
+						}
+						std::string maintEta;
+						if (ParseMaintenanceFromMmDetail(detail, maintEta))
+						{
+							g_mmMaintenanceActive = true;
+							if (!maintEta.empty())
+								g_mmMaintenanceEta = maintEta;
+							EmitLog("[ForGlory:Maintenance] Matchmaker reported temporary maintenance" +
+								(maintEta.empty() ? std::string{} : (" (ETA " + maintEta + ")")));
+						}
+					};
 					if (decoded.type == smash4_online::MmMsgType::kQueueAck)
 					{
 						g_searchAckWatchdog.OnAckReceived();
+						if (decoded.status == smash4_online::MatchmakingError::kProtocolError)
+							noteUpdateOrMaintenanceIfMatched(decoded.detail);
 						EmitLog("SM4M QueueAck(status=" + std::string(smash4_online::matchmaking_error_name(decoded.status)) +
 							", ticket=" + std::to_string(decoded.queue_ticket) + ")");
 					}
@@ -1653,6 +1684,8 @@ namespace ForGloryOnline::CoreBackend
 					{
 						receivedRoomReplyThisPoll = true;
 						g_searchAckWatchdog.OnAckReceived();
+						if (decoded.status == smash4_online::MatchmakingError::kProtocolError)
+							noteUpdateOrMaintenanceIfMatched(decoded.detail);
 						if (decoded.status == smash4_online::MatchmakingError::kOk &&
 						    decoded.current_players > 0u &&
 						    g_hasRoomRosterSnapshot &&
@@ -1676,6 +1709,12 @@ namespace ForGloryOnline::CoreBackend
 					{
 						g_searchAckWatchdog.OnAckReceived();
 						g_lastSearchError = g_mmClient.last_error_notice();
+						if (decoded.status == smash4_online::MatchmakingError::kProtocolError)
+						{
+							noteUpdateOrMaintenanceIfMatched(decoded.detail);
+							if (g_mmRequiredUpdateVersion.empty() && !g_mmMaintenanceActive)
+								noteUpdateOrMaintenanceIfMatched(g_lastSearchError);
+						}
 						EmitLog("SM4M Error: " + g_lastSearchError);
 					}
 				}
@@ -2553,10 +2592,17 @@ namespace ForGloryOnline::CoreBackend
 		ForGloryOnline::GlobalChatClient().Configure(
 			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 		RefreshOfficialRulesetsAsync(/*force=*/false);
+		RefreshServerStatusAsync(/*force=*/false);
 	}
 
 	void Shutdown()
 	{
+		// BrawlOnline LeaveUnfinishedSet parity: report an unfinished Ranked set on window close
+		// BEFORE StopHttpWorker() so the bounded flush (<= 2s) settles immediately on the server.
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			(void)Detail::EnqueueRankedWindowCloseLeaveIfActiveLocked();
+		}
 		ForGloryOnline::GlobalChatClient().Shutdown();
 		Detail::StopHttpWorker();
 		std::lock_guard lk(Detail::g_mtx);

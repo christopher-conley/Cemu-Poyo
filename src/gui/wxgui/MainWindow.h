@@ -12,6 +12,7 @@
 #include "wxgui/LoggingWindow.h"
 #include "wxgui/components/wxGameList.h"
 
+#include <atomic>
 #include <future>
 #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
 #include "Cafe/CafeSystem.h"
@@ -145,6 +146,7 @@ public:
 
 	static void RequestGameListRefresh();
 	static void RequestLaunchGame(fs::path filePath, wxLaunchGameEvent::INITIATED_BY initiatedBy);
+	static void RequestAppClose();
 
 private:
 	bool FullscreenEnabled() const;
@@ -163,6 +165,7 @@ private:
 	void OnRequestRestart(wxCommandEvent& event);
 	void OnRequestRecreateCanvas(wxCommandEvent& event);
 	void OnRequestGameExit(wxCommandEvent& event);
+	void OnRequestAppClose(wxCommandEvent& event);
 
 	wxRect GetDesktopRect();
 
@@ -243,6 +246,9 @@ private:
 	wxMenuItem* m_asyncCompile{};
 
 	bool m_isClosing{ false };
+#if BOOST_OS_WINDOWS
+	std::atomic<bool> m_deviceChangePending{ false };
+#endif
 
 wxDECLARE_EVENT_TABLE();
 };

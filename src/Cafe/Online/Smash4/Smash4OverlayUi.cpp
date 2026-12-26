@@ -1741,7 +1741,7 @@ namespace
 		const float tickOut = std::round(25.5f * v.sc);
 		const float edgePad = std::round(28.0f * v.sc);
 
-		const auto drawCenteredCursor = [&](float rawX, float rawY, int portSlot, bool isLocal, float alpha) {
+		const auto drawCenteredCursor = [&](float rawX, float rawY, int portSlot, bool isLocal, float alpha, bool isActiveTurnCursor) {
 			const int p = std::clamp(portSlot, 0, 3);
 			const int colIdx = Smash4Online::ResolveSssCursorColorIndex(p, cs.teamBattle, cs.slotTeamIds[p]);
 			const float cx = std::round(std::clamp(rawX, v.gx + edgePad, v.gx + v.gw - edgePad));
@@ -1751,6 +1751,13 @@ namespace
 			const ImU32 inkCol = FadeColor(IM_COL32(8, 10, 14, 240), alpha);
 			const ImU32 whiteCol = FadeColor(IM_COL32(255, 255, 255, 235), alpha);
 			const ImU32 discFill = FadeColor(IM_COL32(10, 12, 18, 210), alpha);
+
+			// Active-turn halo during Ranked / Stage Strike so the acting player's cursor is immediately obvious.
+			if (isActiveTurnCursor)
+			{
+				const ImU32 haloCol = FadeColor(IM_COL32(255, 210, 72, 200), alpha);
+				v.dl->AddCircle(ImVec2(cx, cy), rOuter + std::round(4.5f * v.sc), haloCol, 32, std::max(2.0f, 2.8f * v.sc));
+			}
 
 			// 1. Smash 4-proportion crosshair ring + 4 cardinal ticks (uniform scale for P1..P4).
 			const float ringInkW = std::max(4.0f, 5.8f * v.sc);
@@ -1805,7 +1812,10 @@ namespace
 			{
 				continue;
 			}
-			drawCenteredCursor(v.px(s_remoteDisplay[s].curX), v.py(s_remoteDisplay[s].curY), s, /*isLocal=*/false, 0.92f);
+			const bool remoteIsActiveTurn = cs.rankedModal && !cs.isLocalTurn &&
+				(cs.activeTurnSlot == s || (cs.activeTurnSlot < 0 && !cs.teamBattle));
+			const float remoteAlpha = cs.rankedModal ? (remoteIsActiveTurn ? 1.0f : 0.68f) : 0.92f;
+			drawCenteredCursor(v.px(s_remoteDisplay[s].curX), v.py(s_remoteDisplay[s].curY), s, /*isLocal=*/false, remoteAlpha, remoteIsActiveTurn);
 		}
 
 		// 2. Layer LOCAL cursor reticle + centered P1-P4 marker directly ON TOP of Smash 4's cursor.
@@ -1816,8 +1826,9 @@ namespace
 			!(cs.localNormX == 0.0f && cs.localNormY == 0.0f);
 		if (localPosOk)
 		{
-			const float localAlpha = (cs.rankedModal && !cs.isLocalTurn) ? 0.78f : 1.0f;
-			drawCenteredCursor(v.px(cs.localNormX), v.py(cs.localNormY), cs.localSlot, /*isLocal=*/true, localAlpha);
+			const bool localIsActiveTurn = cs.rankedModal && cs.isLocalTurn;
+			const float localAlpha = (cs.rankedModal && !cs.isLocalTurn) ? 0.72f : 1.0f;
+			drawCenteredCursor(v.px(cs.localNormX), v.py(cs.localNormY), cs.localSlot, /*isLocal=*/true, localAlpha, localIsActiveTurn);
 		}
 	}
 } // namespace

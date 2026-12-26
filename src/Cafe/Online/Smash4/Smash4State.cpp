@@ -154,6 +154,9 @@ namespace Smash4Online::Detail
 	bool g_hasStateQueuePush = false;
 	bool g_hasPracticeUpdateMatchState = false;
 	bool g_hasPracticeActivateHelpers = false;
+	bool g_hasStageInitCore = false;
+	bool g_hasFadeMgrFinishImmediate = false;
+	bool g_hasHomeButtonSetLock = false;
 	std::atomic<bool> g_bootToOnlinePending{ false };
 	std::atomic<bool> g_bootToOnlineWantWifiView{ false };
 	std::atomic<bool> g_bootJoinCurtainActive{ false };
@@ -198,29 +201,34 @@ namespace Smash4Online::Detail
 		BrawlOnlineCore::SearchMode searchMode = BrawlOnlineCore::SearchMode::Unranked;
 		bool inRoom = false;
 		bool hasHandicapOverride = false;
+		bool hasRulesetHandicapPolicy = false;
 		bool roomHandicap = false;
 		uint16_t roomMaxPct = 0u;
-		bool hasRulesetCode = false;
 		{
 			std::lock_guard lk(g_mtx);
 			searchMode = g_activeSearchMode;
 			inRoom = g_inRoomSessionMode;
 			hasHandicapOverride = g_roomRules.hasHandicapPolicyOverride;
+			hasRulesetHandicapPolicy = g_roomRules.hasRulesetHandicapPolicy;
 			roomHandicap = g_roomRules.handicap;
 			roomMaxPct = g_roomRules.handicapMaxPercent;
-			hasRulesetCode = !g_roomRules.rulesetCode.empty();
 		}
 		uint8_t modMode = 0u;
 		uint16_t modMaxPct = 0u;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
-			ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(modMode, modMaxPct);
+		{
+			if (inRoom || searchMode == BrawlOnlineCore::SearchMode::Direct)
+				ForGloryOnline::Extensions::GetDefaultOnlineRoomHandicapPolicy(modMode, modMaxPct);
+			else
+				ForGloryOnline::Extensions::GetDefaultOnlineHandicapPolicy(modMode, modMaxPct);
+		}
 #endif
 		const bool modAllows = (modMode == 2u);
 		if (inRoom)
 		{
 			return ResolveEffectiveRoomHandicapPolicy(
-				hasHandicapOverride, roomHandicap, roomMaxPct, hasRulesetCode, modAllows, modMaxPct);
+				hasHandicapOverride, roomHandicap, roomMaxPct, hasRulesetHandicapPolicy, modAllows, modMaxPct);
 		}
 		// Strictly separate Direct handicap cap (30%) from Ranked/Unranked/Twos Queue cap (0%).
 		if (searchMode == BrawlOnlineCore::SearchMode::Direct)
@@ -267,6 +275,8 @@ namespace Smash4Online::Detail
 	uint8_t g_rememberedFighterId = 4u; // Mario CSS ID 4 (never Mii Brawler 0)
 	uint8_t g_rememberedCostumeId = 0;
 	uint32_t g_rememberedMiiSlot = 0xFFFFFFFFu;
+	uint8_t g_rememberedRoomHandicapIdx = 0u;
+	RoomHandicapCssTracker g_roomHandicapCssTracker{};
 	bool g_hasRememberedPick = false;
 	bool g_restoredPickThisVisit = false;
 	bool g_restoredPickActive = false;
@@ -358,6 +368,8 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_nativePopupOpen{ false };
 	std::atomic<bool> g_nativePopupDrainRelease{ false };
 	NativePopupPurpose g_activeNativePopupPurpose = NativePopupPurpose::None;
+	std::string g_pendingUpdateRequiredVersion;
+	SceneReplaceFadeState g_sceneReplaceFadeState{};
 	std::atomic<bool> g_pendingCloseNativePopup{ false };
 	std::atomic<uint32_t> g_btn08Widget{ 0u };
 	std::atomic<uint32_t> g_btn08RefreshEpoch{ 0u };

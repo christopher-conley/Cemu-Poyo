@@ -23,7 +23,7 @@
 
 namespace ForGloryOnline
 {
-	inline constexpr const char* kDefaultClientVersion = "0.3.15-cemu-poyo";
+	inline constexpr const char* kDefaultClientVersion = "0.3.17-cemu-poyo";
 
 	// ---- Online Match Pause & Camera Policy ----
 	enum class OnlineMatchPauseMode : uint8_t
@@ -278,6 +278,10 @@ namespace ForGloryOnline
 		static constexpr float kRouteUpgradeDropRatio = 0.75f;
 		static constexpr float kProbeRttFloorRatio = 0.92f;
 		static constexpr float kMatchJitterDecayFactor = 0.65f;
+		static constexpr float kMaxRetainedJitterMs = 40.0f;
+		static constexpr float kSteadyJitterEwmaAlpha = 0.15f;
+		static constexpr float kSteadyJitterSampleClampMs = 45.0f;
+		static constexpr int32_t kMinHealthyFramesForQualityRecord = 300; // 5s at 60 fps
 
 		float ewmaRttMs = 0.0f;
 		float retainedJitterMs = 0.0f;
@@ -293,6 +297,21 @@ namespace ForGloryOnline
 			return (std::isfinite(jitterMs) && jitterMs > 0.0f) ? std::clamp(jitterMs, 0.1f, 150.0f) : 0.0f;
 		}
 
+		static float UpdateSteadyJitterEwma(float curEwmaMs, float sampleJitterMs, uint32_t& sampleCount) noexcept
+		{
+			const float s = SanitizeJitter(sampleJitterMs);
+			if (!(s > 0.0f))
+				return curEwmaMs;
+			const float clamped = std::min(s, kSteadyJitterSampleClampMs);
+			if (sampleCount == 0u || !(curEwmaMs > 0.0f) || !std::isfinite(curEwmaMs))
+			{
+				sampleCount = 1u;
+				return clamped;
+			}
+			++sampleCount;
+			return curEwmaMs + kSteadyJitterEwmaAlpha * (clamped - curEwmaMs);
+		}
+
 		void SeedRtt(float rttMs) noexcept
 		{
 			const float r = SanitizeRtt(rttMs);
@@ -306,9 +325,10 @@ namespace ForGloryOnline
 				ewmaRttMs = ewmaRttMs + kMatchRttEwmaAlpha * (r - ewmaRttMs);
 		}
 
-		// Called once per completed match (or stay-paired reset) with sustained match RTT
-		// and max(endJitter, matchPeakJitter): fast-attack on spikes, slow 0.65x decay per
-		// clean game so a noisy peer never drops to 1f after one calm probe.
+		// Called once per completed healthy match (or stay-paired reset) with sustained match RTT
+		// and jitter: fast-attack on real sustained jitter, bounded at kMaxRetainedJitterMs so a
+		// transient stall or timeout can never latch players into 5-6f delay across rematches,
+		// with smooth 0.65x decay per clean game.
 		void ObserveMatch(float rttMs, float endJitterMs, float peakJitterMs = 0.0f) noexcept
 		{
 			const float r = SanitizeRtt(rttMs);
@@ -320,7 +340,9 @@ namespace ForGloryOnline
 					ewmaRttMs = ewmaRttMs + kMatchRttEwmaAlpha * (r - ewmaRttMs);
 			}
 
-			const float obsJit = std::max(SanitizeJitter(endJitterMs), SanitizeJitter(peakJitterMs));
+			const float obsJit = std::min(
+				std::max(SanitizeJitter(endJitterMs), SanitizeJitter(peakJitterMs)),
+				kMaxRetainedJitterMs);
 			if (obsJit > 0.0f)
 			{
 				if (obsJit >= retainedJitterMs)
@@ -331,9 +353,28 @@ namespace ForGloryOnline
 			++matchCount;
 		}
 
+		// Guarded match completion observer: skips history mutation when a match ended via peer
+		// disconnect, desync, or short abort (< 5s), preventing timeout jitter bursts (e.g. 130ms
+		// during disconnect) from poisoning subsequent games with inflated auto-delay.
+		bool ObserveCompletedMatch(float rttMs,
+		                           float endJitterMs,
+		                           float steadyJitterMs,
+		                           int32_t framesSimulated,
+		                           bool peerDisconnected,
+		                           uint32_t desyncCount) noexcept
+		{
+			if (peerDisconnected || desyncCount > 0u || framesSimulated < kMinHealthyFramesForQualityRecord)
+				return false;
+			const float robustJit = (steadyJitterMs > 0.0f && std::isfinite(steadyJitterMs))
+				? steadyJitterMs
+				: endJitterMs;
+			ObserveMatch(rttMs, robustJit, robustJit);
+			return true;
+		}
+
 		// Called on short pre-match probes (2-3 samples before Frame 0): NEVER erases or
-		// decays retained jitter/RTT! Only raises retainedJitterMs on an active spike and
-		// resets ewmaRttMs on a genuine >= 25% route upgrade (e.g. relay -> direct P2P).
+		// decays retained jitter/RTT! Only raises retainedJitterMs (bounded) on an active spike
+		// and resets ewmaRttMs on a genuine >= 25% route upgrade (e.g. relay -> direct P2P).
 		PeerLinkQualityEstimate ObserveProbe(float probeRttMs, float probeJitterMs) noexcept
 		{
 			const float r = SanitizeRtt(probeRttMs);
@@ -344,8 +385,9 @@ namespace ForGloryOnline
 				if (!(ewmaRttMs > 0.0f) || r <= ewmaRttMs * kRouteUpgradeDropRatio)
 					ewmaRttMs = r;
 			}
-			if (j > retainedJitterMs)
-				retainedJitterMs = j;
+			const float cappedProbeJit = std::min(j, kMaxRetainedJitterMs);
+			if (cappedProbeJit > retainedJitterMs)
+				retainedJitterMs = cappedProbeJit;
 
 			return ResolveEffective(r, j);
 		}
@@ -1841,5 +1883,264 @@ namespace ForGloryOnline
 		out.teamMasks[1] = data[15];
 		out.actionSequence = static_cast<uint16_t>(data[16]) | (static_cast<uint16_t>(data[17]) << 8u);
 		return true;
+	}
+
+	// ---- #345 Update-Before-Online Policy & Presence State Helpers ----
+	inline bool ParseSemverTriple(std::string_view raw,
+	                              uint8_t& outMajor,
+	                              uint8_t& outMinor,
+	                              uint8_t& outPatch) noexcept
+	{
+		outMajor = 0u;
+		outMinor = 0u;
+		outPatch = 0u;
+		size_t pos = 0u;
+		while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == 'v' || raw[pos] == 'V'))
+			++pos;
+		auto parsePart = [&](uint32_t maxVal, uint8_t& dst) noexcept -> bool {
+			if (pos >= raw.size() || raw[pos] < '0' || raw[pos] > '9')
+				return false;
+			uint32_t val = 0u;
+			while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9')
+			{
+				val = val * 10u + static_cast<uint32_t>(raw[pos] - '0');
+				if (val > maxVal)
+					return false;
+				++pos;
+			}
+			dst = static_cast<uint8_t>(val);
+			return true;
+		};
+		uint8_t maj = 0u, min = 0u, pat = 0u;
+		if (!parsePart(7u, maj)) return false;
+		if (pos >= raw.size() || raw[pos] != '.') return false;
+		++pos;
+		if (!parsePart(31u, min)) return false;
+		if (pos >= raw.size() || raw[pos] != '.') return false;
+		++pos;
+		if (!parsePart(255u, pat)) return false;
+		if (pos < raw.size())
+		{
+			const char tail = raw[pos];
+			if (tail != '-' && tail != '+' && tail != ' ' && tail != '\t' && tail != '\r' && tail != '\n' && tail != ')')
+				return false;
+		}
+		outMajor = maj;
+		outMinor = min;
+		outPatch = pat;
+		return true;
+	}
+
+	inline uint16_t PackClientReleaseVersion(std::string_view raw) noexcept
+	{
+		uint8_t maj = 0u, min = 0u, pat = 0u;
+		if (!ParseSemverTriple(raw, maj, min, pat))
+			return 0u;
+		return static_cast<uint16_t>(
+			((static_cast<uint16_t>(maj) & 0x7u) << 13u) |
+			((static_cast<uint16_t>(min) & 0x1Fu) << 8u) |
+			(static_cast<uint16_t>(pat) & 0xFFu));
+	}
+
+	// Parses mm ProtocolError detail: "Update required (vX.Y.Z) - reopen 4Glory" -> "X.Y.Z".
+	inline bool ParseUpdateRequiredFromMmDetail(std::string_view detail, std::string& outVersion)
+	{
+		outVersion.clear();
+		constexpr std::string_view kPrefix = "Update required (v";
+		const size_t idx = detail.find(kPrefix);
+		if (idx == std::string_view::npos)
+			return false;
+		const size_t start = idx + kPrefix.size();
+		const size_t end = detail.find(')', start);
+		if (end == std::string_view::npos || end <= start || (end - start) > 24u)
+			return false;
+		const std::string_view ver = detail.substr(start, end - start);
+		uint8_t maj = 0u, min = 0u, pat = 0u;
+		if (!ParseSemverTriple(ver, maj, min, pat))
+			return false;
+		outVersion = std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
+		return true;
+	}
+
+	// Returns true ONLY when current < minOnlineVer (exempting dev builds 0.1.0) and NOT mid-match.
+	// Optional updates (minOnlineVer <= current < latest) return false (zero nagging).
+	inline bool EvaluateUpdateRequiredPolicy(std::string_view currentVer,
+	                                         std::string_view minOnlineVer,
+	                                         bool inActiveMatch) noexcept
+	{
+		if (inActiveMatch)
+			return false;
+		uint8_t cMaj = 0u, cMin = 0u, cPat = 0u;
+		uint8_t mMaj = 0u, mMin = 0u, mPat = 0u;
+		if (!ParseSemverTriple(currentVer, cMaj, cMin, cPat) ||
+		    !ParseSemverTriple(minOnlineVer, mMaj, mMin, mPat))
+		{
+			return false;
+		}
+		if (cMaj == 0u && cMin == 1u && cPat == 0u)
+			return false; // Dev build exemption
+		if (cMaj != mMaj) return cMaj < mMaj;
+		if (cMin != mMin) return cMin < mMin;
+		return cPat < mPat;
+	}
+
+	inline std::string FormatUpdateRequiredPopupBody(std::string_view requiredVersion,
+	                                                 bool launchedViaLauncher)
+	{
+		std::string ver(requiredVersion);
+		if (!ver.empty() && (ver[0] == 'v' || ver[0] == 'V'))
+			ver.erase(ver.begin());
+		if (ver.empty())
+			ver = "latest";
+		if (launchedViaLauncher)
+		{
+			return "A 4Glory update (v" + ver + ") is required to play online.\nClose the game and update now?";
+		}
+		return "A 4Glory update (v" + ver + ") is required to play online.\nPlease open the 4Glory launcher to update.";
+	}
+
+	// ---- Service Maintenance Mode (GET /v1/status + mm ProtocolError + Online Menu Gate) ----
+	inline std::string SanitizeMaintenancePopupField(std::string_view raw, size_t maxLen)
+	{
+		std::string out;
+		out.reserve(std::min<size_t>(raw.size(), maxLen));
+		bool lastWasSpace = true;
+		for (char c : raw)
+		{
+			const unsigned char u = static_cast<unsigned char>(c);
+			if (u < 0x20u || u > 0x7Eu)
+			{
+				if (c == '\n' || c == '\r' || c == '\t')
+				{
+					if (!lastWasSpace && out.size() < maxLen)
+					{
+						out.push_back(' ');
+						lastWasSpace = true;
+					}
+				}
+				continue;
+			}
+			if (c == ' ')
+			{
+				if (lastWasSpace)
+					continue;
+				lastWasSpace = true;
+			}
+			else
+			{
+				lastWasSpace = false;
+			}
+			out.push_back(c);
+			if (out.size() >= maxLen)
+				break;
+		}
+		while (!out.empty() && out.back() == ' ')
+			out.pop_back();
+		return out;
+	}
+
+	// Parses mm ProtocolError maintenance detail:
+	//   "Maintenance (ETA 20 min) - try again soon" -> true, outEta = "20 min"
+	//   "4Glory maintenance - try again soon"       -> true, outEta = ""
+	inline bool ParseMaintenanceFromMmDetail(std::string_view detail, std::string& outEta)
+	{
+		outEta.clear();
+		if (detail.empty())
+			return false;
+		std::string low;
+		low.reserve(detail.size());
+		for (char c : detail)
+		{
+			const unsigned char u = static_cast<unsigned char>(c);
+			low.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u + ('a' - 'A')) : c);
+		}
+		if (low.find("update required") != std::string::npos)
+			return false;
+		if (low.find("maintenance") == std::string::npos)
+			return false;
+		const size_t etaPos = low.find("(eta ");
+		if (etaPos != std::string::npos)
+		{
+			const size_t start = etaPos + 5u;
+			size_t end = detail.find(')', start);
+			if (end == std::string_view::npos)
+				end = detail.size();
+			if (end > start)
+				outEta = SanitizeMaintenancePopupField(detail.substr(start, end - start), 64u);
+		}
+		return true;
+	}
+
+	// Formats the player-facing native single-button OK PopupManager body for maintenance mode.
+	// Plain ASCII, zero internal jargon, omits ETA line when empty.
+	inline std::string FormatMaintenancePopupBody(std::string_view message,
+	                                              std::string_view eta)
+	{
+		std::string cleanMsg = SanitizeMaintenancePopupField(message, 160u);
+		const std::string cleanEta = SanitizeMaintenancePopupField(eta, 64u);
+		if (cleanMsg.empty())
+			cleanMsg = "4Glory is undergoing temporary maintenance.";
+		std::string out = cleanMsg;
+		if (!cleanEta.empty())
+			out += "\nETA: " + cleanEta;
+		std::string lowMsg;
+		lowMsg.reserve(cleanMsg.size());
+		for (char c : cleanMsg)
+		{
+			const unsigned char u = static_cast<unsigned char>(c);
+			lowMsg.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u + ('a' - 'A')) : c);
+		}
+		if (lowMsg.find("offline") == std::string::npos)
+			out += "\nOffline modes remain available.";
+		return out;
+	}
+
+	// Pure menu-button gate for maintenance mode (USA v304):
+	// Blocks Online entry on Main Menu (MenuViewMainScene 0x1010E208 btnId=1),
+	// Online submenu (MenuViewWifiScene 0x1010F20C btnId=13/14), and
+	// With Anyone submenu (MenuViewWifiOtherScene 0x1010F05C btnId=23/24).
+	// Offline Smash (btnId=0), Smash Tour (2), Games & More / Training (3), Vault (4+)
+	// and active in-progress matches ALWAYS pass through untouched.
+	inline constexpr bool ShouldBlockOnlineMenuActionForMaintenance(bool maintenanceActive,
+	                                                                bool inActiveMatch,
+	                                                                uint32_t vtable,
+	                                                                uint32_t globalButtonId) noexcept
+	{
+		if (!maintenanceActive || inActiveMatch)
+			return false;
+		if (vtable == 0x1010E208u && globalButtonId == 1u)
+			return true;
+		if (vtable == 0x1010F20Cu && (globalButtonId == 13u || globalButtonId == 14u))
+			return true;
+		if (vtable == 0x1010F05Cu && (globalButtonId == 23u || globalButtonId == 24u))
+			return true;
+		return false;
+	}
+
+	// Pure presence state resolver for SM4M PresenceHeartbeat (0x24):
+	//   0 = kMenuIdle, 1 = kInMatch, 2 = kWaitingRoom
+	// Keeps non-room kMatched / active match / stay-paired rematch in kInMatch (preventing mm
+	// players_left duration_s=0 false exits) while never leaking kInMatch after real exit.
+	inline constexpr uint8_t ResolvePresenceStatePure(uint8_t roomScreen,
+	                                                  bool handoverConsumed,
+	                                                  bool transportConnected,
+	                                                  bool mmMatched,
+	                                                  bool hasStoredHandoverPlan,
+	                                                  bool roomInRoom,
+	                                                  bool mmInRoom,
+	                                                  bool mmQueuing) noexcept
+	{
+		if (roomScreen == 5u ||
+		    mmMatched ||
+		    (handoverConsumed && transportConnected) ||
+		    (hasStoredHandoverPlan && transportConnected))
+		{
+			return 1u; // kInMatch
+		}
+		if (roomInRoom || mmInRoom || mmQueuing || roomScreen == 3u || roomScreen == 4u)
+		{
+			return 2u; // kWaitingRoom
+		}
+		return 0u; // kMenuIdle
 	}
 } // namespace ForGloryOnline

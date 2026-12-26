@@ -205,6 +205,9 @@ namespace ForGloryOnline::CoreBackend
 			m_lastMmDefaultDelay = std::clamp<int>(plan.input_delay, kMinInputDelayFrames, kMaxInputDelayFrames);
 			m_autoDelayAppliedForMatch = false;
 			m_matchPeakJitterMs = 0.0f;
+			m_matchSteadyJitterMs = 0.0f;
+			m_healthyMatchSamples = 0u;
+			m_matchQualityRecordedForMatch = false;
 			m_summaryLoggedForMatch = false;
 			m_lastLiveRttForSummaryMs = 0.0f;
 			m_lastLiveRouteForSummary.clear();
@@ -654,6 +657,9 @@ namespace ForGloryOnline::CoreBackend
 			m_lastMeasuredPeerRttMs = 0.0f;
 			m_lastMeasuredPeerJitterMs = 0.0f;
 			m_matchPeakJitterMs = 0.0f;
+			m_matchSteadyJitterMs = 0.0f;
+			m_healthyMatchSamples = 0u;
+			m_matchQualityRecordedForMatch = false;
 			m_autoDelayAppliedForMatch = false;
 			m_configured.store(false, std::memory_order_release);
 			m_savedFrame0 = false;
@@ -813,6 +819,9 @@ namespace ForGloryOnline::CoreBackend
 					m_lastMeasuredPeerJitterMs = liveJitter;
 				RecordPeerMatchQualityLocked(finalRtt, finalJitter, m_matchPeakJitterMs);
 				m_matchPeakJitterMs = 0.0f;
+				m_matchSteadyJitterMs = 0.0f;
+				m_healthyMatchSamples = 0u;
+				m_matchQualityRecordedForMatch = false;
 				const auto est = ResolvePeerQualityLocked(m_lastMeasuredPeerRttMs, m_lastMeasuredPeerJitterMs);
 				if (!m_userDelayOverridden)
 				{
@@ -999,6 +1008,8 @@ namespace ForGloryOnline::CoreBackend
 				const float finalJitter = (liveJitter > 0.0f && std::isfinite(liveJitter)) ? liveJitter : m_lastMeasuredPeerJitterMs;
 				RecordPeerMatchQualityLocked(finalRtt, finalJitter, m_matchPeakJitterMs);
 				m_matchPeakJitterMs = 0.0f;
+				m_matchSteadyJitterMs = 0.0f;
+				m_healthyMatchSamples = 0u;
 				m_configured.store(false, std::memory_order_release);
 				m_adapter.Shutdown();
 			}
@@ -1021,10 +1032,17 @@ namespace ForGloryOnline::CoreBackend
 				std::lock_guard lk(m_mtx);
 				const float liveRtt = SampleLivePeerRttMsLocked();
 				const float liveJitter = SampleLivePeerJitterMsLocked();
-				if (liveJitter > 0.0f && std::isfinite(liveJitter))
+				const bool linkHealthyNow = !m_adapter.IsDisconnected() && !m_adapter.Desync().detected;
+				if (linkHealthyNow && liveJitter > 0.0f && std::isfinite(liveJitter))
 				{
 					m_lastMeasuredPeerJitterMs = liveJitter;
-					// Track in-match peak jitter without overwriting cross-game peer history!
+					// Track steady-state EWMA jitter on healthy gameplay frames only so disconnect
+					// timeouts or desync stalls never poison cross-game auto-delay history.
+					if (m_adapter.CurrentFrame() > 0)
+					{
+						m_matchSteadyJitterMs = PeerLinkQualityState::UpdateSteadyJitterEwma(
+							m_matchSteadyJitterMs, liveJitter, m_healthyMatchSamples);
+					}
 					if (liveJitter > m_matchPeakJitterMs)
 						m_matchPeakJitterMs = liveJitter;
 				}
@@ -1509,13 +1527,21 @@ namespace ForGloryOnline::CoreBackend
 			return worst;
 		}
 
-		void WiiuNetCoreTransport::RecordPeerMatchQualityLocked(float rttMs, float endJitterMs, float peakJitterMs) noexcept
+		void WiiuNetCoreTransport::RecordPeerMatchQualityLocked(float rttMs, float endJitterMs, float /*peakJitterMs*/) noexcept
 		{
+			if (m_matchQualityRecordedForMatch)
+				return;
+			m_matchQualityRecordedForMatch = true;
 			const float safeRtt = PeerLinkQualityState::SanitizeRtt(rttMs);
 			const float safeEndJit = PeerLinkQualityState::SanitizeJitter(endJitterMs);
-			const float safePeakJit = PeerLinkQualityState::SanitizeJitter(peakJitterMs);
-			if (!(safeRtt > 0.0f) && !(safeEndJit > 0.0f) && !(safePeakJit > 0.0f))
+			const float safeSteadyJit = PeerLinkQualityState::SanitizeJitter(m_matchSteadyJitterMs);
+			if (!(safeRtt > 0.0f) && !(safeEndJit > 0.0f) && !(safeSteadyJit > 0.0f))
 				return;
+			const int32_t framesSimulated = std::max<int32_t>(
+				m_adapter.CurrentFrame(),
+				static_cast<int32_t>(m_adapter.AdapterStats().framesSimulated));
+			const bool peerDisconnected = m_adapter.IsDisconnected();
+			const uint32_t desyncCount = m_adapter.Desync().detected ? 1u : 0u;
 			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 			{
 				if (s == m_cfg.localSlot)
@@ -1525,7 +1551,8 @@ namespace ForGloryOnline::CoreBackend
 					continue;
 				if (m_peerQualityCacheByKey.size() >= 64u && m_peerQualityCacheByKey.find(key) == m_peerQualityCacheByKey.end())
 					m_peerQualityCacheByKey.erase(m_peerQualityCacheByKey.begin());
-				m_peerQualityCacheByKey[key].ObserveMatch(safeRtt, safeEndJit, safePeakJit);
+				(void)m_peerQualityCacheByKey[key].ObserveCompletedMatch(
+					safeRtt, safeEndJit, safeSteadyJit, framesSimulated, peerDisconnected, desyncCount);
 			}
 		}
 

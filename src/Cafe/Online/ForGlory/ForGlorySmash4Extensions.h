@@ -200,6 +200,7 @@ namespace ForGloryOnline::Extensions
 	void GetDefaultOnlineRules(uint8_t& outStocks, uint8_t& outTimeMinutes,
 	                           bool& outTeamAttack, bool& outPauseAllowed) noexcept;
 	void GetDefaultOnlineHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept;
+	void GetDefaultOnlineRoomHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept;
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept;
 	std::array<uint8_t, 32> ResolveActiveManifestSha256() noexcept;
 
@@ -258,6 +259,8 @@ namespace ForGloryOnline::Extensions
 	bool IsRankedSss2v2TeamsActive() noexcept;
 	Teams2v2StageStrikePlan GetActiveTeams2v2Plan() noexcept;
 	bool CanLocalSlotActOnRankedSss() noexcept;
+	int GetRankedSssActiveTurnSlot() noexcept;
+	int GetRankedSssLocalSlot() noexcept;
 	std::string FormatRankedSss2v2StatusLine() noexcept;
 	bool SubmitLocalRankedSss2v2Action(uint16_t stageId, bool isPick, bool isOmega = false);
 	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt);

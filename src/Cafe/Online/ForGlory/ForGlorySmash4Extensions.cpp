@@ -1340,6 +1340,19 @@ namespace ForGloryOnline::Extensions
 			: cfg.max_handicap_pct;
 	}
 
+	void GetDefaultOnlineRoomHandicapPolicy(uint8_t& outHandicapMode, uint16_t& outMaxHandicapPct) noexcept
+	{
+		outHandicapMode = smash4_online::guest_layout::kHandicapModeOff;
+		outMaxHandicapPct = 0u;
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return;
+		const auto cfg = st.modRuleset.online_default_config();
+		if (!IsModRulesetOverlayActiveForOnlineDefault() && IsVanillaModKey(cfg.mod_key))
+			return;
+		cfg.resolve_room_default_handicap(outHandicapMode, outMaxHandicapPct);
+	}
+
 	void SetModRulesetSuspendedForOnlineRoom(bool suspended) noexcept
 	{
 		auto& st = State();
@@ -1825,6 +1838,38 @@ namespace ForGloryOnline::Extensions
 		if (st.teams2v2Plan.valid)
 			return st.teams2v2Plan.CanSlotActForSide(static_cast<int>(st.teams2v2LocalSlot), snap.active_turn_side);
 		return snap.is_local_turn;
+	}
+
+	int GetRankedSssActiveTurnSlot() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return -1;
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.rankedSss.is_active())
+			return -1;
+		const auto snap = st.rankedSss.current_snapshot();
+		if (!snap.active || snap.stage_locked)
+			return -1;
+		if (st.teams2v2Plan.valid && snap.active_turn_side < 2u)
+			return static_cast<int>(st.teams2v2Plan.captainSlot[snap.active_turn_side]);
+		return static_cast<int>(snap.active_turn_side);
+	}
+
+	int GetRankedSssLocalSlot() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return -1;
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.rankedSss.is_active())
+			return -1;
+		if (st.teams2v2Plan.valid)
+			return static_cast<int>(st.teams2v2LocalSlot);
+		const auto snap = st.rankedSss.current_snapshot();
+		if (!snap.active)
+			return -1;
+		return static_cast<int>(snap.local_side);
 	}
 
 	std::string FormatRankedSss2v2StatusLine() noexcept

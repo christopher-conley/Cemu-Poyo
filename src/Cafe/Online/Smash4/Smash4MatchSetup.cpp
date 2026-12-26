@@ -345,10 +345,16 @@ namespace Smash4Online::Detail
 		bool damageGauge = true;
 		bool pauseEnabled = setup.pauseEnabled;
 		(void)GetRoomRuleOverridesForMatch(style, damageRatio, itemFrequency, scoreDisplay, damageGauge, pauseEnabled);
+		std::array<uint32_t, 3> roomItemMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+		{
+			std::lock_guard lk(g_mtx);
+			roomItemMask = g_roomRules.itemSwitchMask;
+		}
+		const auto effItemMask = ResolveEffectiveOnlineItemSwitchMask(itemFrequency, roomItemMask);
 		const EffectiveHandicapPolicy hcPol = GetActiveOnlineHandicapPolicy();
 		return ComputeMatchSetupKeyPure(
 			setup, gcSlotMask, manifestSha256,
-			style, damageRatio, itemFrequency, scoreDisplay, damageGauge, pauseEnabled, hcPol);
+			style, damageRatio, itemFrequency, scoreDisplay, damageGauge, pauseEnabled, hcPol, effItemMask);
 	}
 
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
@@ -409,14 +415,17 @@ namespace Smash4Online::Detail
 				CanonicalizePreBuildAppStateTailBytes(rPtr, tailLen);
 			}
 		}
-		// Items (0=Off in competitive 1v1; room rules may override frequency)
-		WriteU8(kVaAppState + 0xE4u, itemFreq);
-		if (itemFreq == 0u)
+		// Items (canonical 96-bit item switch mask: zeroed when Off, synced mask when On)
+		std::array<uint32_t, 3> roomItemMask{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 		{
-			WriteBE32(kVaAppState + 0xE8u, 0u);
-			WriteBE32(kVaAppState + 0xECu, 0u);
-			WriteBE32(kVaAppState + 0xF0u, 0u);
+			std::lock_guard lk(g_mtx);
+			roomItemMask = g_roomRules.itemSwitchMask;
 		}
+		const auto effItemMask = ResolveEffectiveOnlineItemSwitchMask(itemFreq, roomItemMask);
+		WriteU8(kVaAppState + 0xE4u, itemFreq);
+		WriteBE32(kVaAppState + 0xE8u, effItemMask[0]);
+		WriteBE32(kVaAppState + 0xECu, effItemMask[1]);
+		WriteBE32(kVaAppState + 0xF0u, effItemMask[2]);
 		// Global game mode: 1 (0x01) = Regular 4-Player Smash (slot 0), 50 (0x32) = 8-Player Smash (slot 3).
 		uint8_t activePlayerCount = 0u;
 		for (uint32_t slot = 0; slot < 8; ++slot)
@@ -1041,6 +1050,49 @@ namespace Smash4Online::Detail
 		scoreDispOut = g_roomRules.scoreDisplay;
 		damageGaugeOut = g_roomRules.damageGauge;
 		return true;
+	}
+
+	// Retail With Friends Online Practice BattleModeInfo (0x14) on MatchRuleSetup (0x10470D30):
+	// spawns PracticeScene P1 (including Mii Fighters) natively in FIGHTER_STATUS_KIND_WAIT (0x00)
+	// with full motion/control initialization instead of frozen ENTRY (0xFF), disables replays/records,
+	// and sets MatchRuleSetup + 0x49 |= 0x08 (endless waiting room).
+	void ApplyWaitingRoomBattleModeToGuest() noexcept
+	{
+		constexpr uint32_t kVaMatchRuleSetup = 0x10470D30u;
+		constexpr uint32_t kBattleModeOnlinePractice = 0x14u;
+		if (IsGuestWritable(kVaMatchRuleSetup, 8u))
+		{
+			WriteBE32(kVaMatchRuleSetup + 0x00u, kBattleModeOnlinePractice);
+			WriteBE32(kVaMatchRuleSetup + 0x04u, kBattleModeOnlinePractice);
+		}
+		if (IsGuestWritable(kVaMatchRuleSetup + 0x49u, 1u))
+		{
+			const uint8_t cur = ReadU8(kVaMatchRuleSetup + 0x49u);
+			WriteU8(kVaMatchRuleSetup + 0x49u, static_cast<uint8_t>(cur | 0x08u));
+		}
+	}
+
+	void RestoreMeleeBattleModeInGuest(bool onlyIfWaitingRoomMode) noexcept
+	{
+		constexpr uint32_t kVaMatchRuleSetup = 0x10470D30u;
+		constexpr uint32_t kBattleModeOnlinePractice = 0x14u;
+		constexpr uint32_t kBattleModeMelee = 0x00u;
+		const bool modeOk = IsGuestWritable(kVaMatchRuleSetup, 8u);
+		if (onlyIfWaitingRoomMode)
+		{
+			if (!modeOk || ReadBE32(kVaMatchRuleSetup) != kBattleModeOnlinePractice)
+				return;
+		}
+		if (modeOk)
+		{
+			WriteBE32(kVaMatchRuleSetup + 0x00u, kBattleModeMelee);
+			WriteBE32(kVaMatchRuleSetup + 0x04u, kBattleModeMelee);
+		}
+		if (IsGuestWritable(kVaMatchRuleSetup + 0x49u, 1u))
+		{
+			const uint8_t cur = ReadU8(kVaMatchRuleSetup + 0x49u);
+			WriteU8(kVaMatchRuleSetup + 0x49u, static_cast<uint8_t>(cur & ~0x08u));
+		}
 	}
 
 
