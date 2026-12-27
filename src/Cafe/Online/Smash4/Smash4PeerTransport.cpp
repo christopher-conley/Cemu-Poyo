@@ -1,6 +1,8 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #include "smash4_online/guest_layout.h"
@@ -183,51 +185,27 @@ namespace Smash4Online::Detail
 		if (ho.relayHost.empty() || ho.relayPort == 0u || localTransportPort == 0u)
 			return false;
 
-		wiiunet::RelayConfig rcfg{};
-		rcfg.relay_host = ho.relayHost;
-		rcfg.relay_port = ho.relayPort;
-		rcfg.match_id = ho.relayRoomId ? ho.relayRoomId : 1u;
-		rcfg.relay_token = ho.relayToken;
-		rcfg.relay_expiry_s = ho.relayExpiryS;
-		rcfg.connect_token = (ho.connectToken != 0u) ? ho.connectToken : ho.relayToken;
-		rcfg.local_slot = std::clamp(ho.localSlot, 0, wiiunet::kMaxPlayers - 1);
-		rcfg.num_players = std::clamp<int>(static_cast<int>(ho.players.size()), 2, wiiunet::kMaxPlayers);
-		rcfg.direct_prefer_ms = 150u;
-		rcfg.enable_upnp_natpmp = false;
-		rcfg.enable_qos = false;
-		rcfg.enable_midmatch_upgrade = false;
+		ForGloryOnline::CoreBackend::NatTraversal::Ipv6HandoverBinding v6Bind{};
+		if (!ho.relayOnly)
+			v6Bind = ForGloryOnline::CoreBackend::NatTraversal::GlobalNatTraversal().ReleaseIpv6PortForBind();
 
-		bool anyDirect = false;
-		for (const auto& p : ho.players)
-		{
-			if (p.isLocal || p.isBot)
-				continue;
-			wiiunet::RelayPeerTarget tgt{};
-			tgt.slot = p.slot;
-			if (!ho.relayOnly)
-			{
-				tgt.external_host = p.endpointIp;
-				tgt.external_port = p.endpointPort;
-				tgt.lan_host = p.lanIp;
-				tgt.lan_port = p.lanPort;
-				tgt.ipv6_host = p.endpointIp6;
-				tgt.ipv6_port = p.endpointPort6;
-				if ((!tgt.external_host.empty() && tgt.external_port != 0u) ||
-				    (!tgt.lan_host.empty() && tgt.lan_port != 0u) ||
-				    (!tgt.ipv6_host.empty() && tgt.ipv6_port != 0u))
-				{
-					anyDirect = true;
-				}
-			}
-			rcfg.peers.push_back(std::move(tgt));
-		}
+		wiiunet::RelayConfig rcfg = ForGloryOnline::CoreBackend::Detail::BuildPreMatchRelayConfig(
+			ho, v6Bind.externalPort6, v6Bind.bindHost6);
 		if (rcfg.peers.empty())
 			return false;
-		rcfg.policy = (ho.relayOnly || !anyDirect) ? wiiunet::RelayPolicy::kRelayOnly : wiiunet::RelayPolicy::kAuto;
 
 		auto relay = std::make_unique<wiiunet::RelayClient>();
 		std::string err;
-		if (!relay->open(rcfg, err) || !relay->start(err))
+		bool opened = relay->open(rcfg, err);
+		if (!opened && (rcfg.external_port != 0u || rcfg.external_port6 != 0u))
+		{
+			// Fallback to ephemeral external ports if ho.localPort/external_port6 cannot be rebound immediately.
+			rcfg.external_port = 0u;
+			rcfg.external_port6 = 0u;
+			err.clear();
+			opened = relay->open(rcfg, err);
+		}
+		if (!opened || !relay->start(err))
 		{
 			relay->close();
 			cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] RelayClient open/start failed ({}:{}): {}",
@@ -250,8 +228,45 @@ namespace Smash4Online::Detail
 		}
 		remotesOut = std::move(resolved);
 		relayOut = std::move(relay);
-		cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] Opened SM4R bridge (match={}, slot={}, localPort={}, relay={}:{}, peers={})",
-			rcfg.match_id, rcfg.local_slot, localTransportPort, ho.relayHost, ho.relayPort, remotesOut.size());
+		cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] Opened SM4R bridge (match={}, slot={}, bridgePort={}, extPort={}, extPort6={}, relay={}:{}, peers={})",
+			rcfg.match_id, rcfg.local_slot, localTransportPort, rcfg.external_port, rcfg.external_port6, ho.relayHost, ho.relayPort, remotesOut.size());
+		return true;
+	}
+
+	// Opens the pre-match PeerUdpSocket without squatting on ho.localPort when TryOpenPreMatchRelayBridge
+	// is active, so RelayClient binds ho.localPort (+ IPv6 probe6 port) directly and keeps WAN NAT pinholes alive.
+	bool OpenPreMatchSocketWithRelayBridge(const BrawlOnlineCore::MatchHandover& ho,
+	                                       Online::PeerUdpSocket& sockOut,
+	                                       std::unique_ptr<wiiunet::RelayClient>& relayOut,
+	                                       std::vector<std::pair<int, Online::UdpEndpoint>>& remotesOut) noexcept
+	{
+		sockOut.Close();
+		relayOut.reset();
+		remotesOut.clear();
+
+		const bool tryRelayBridge = (!ho.relayHost.empty() && ho.relayPort != 0u);
+		if (tryRelayBridge && sockOut.OpenDualStack(0u))
+		{
+			if (TryOpenPreMatchRelayBridge(ho, sockOut.BoundPort(), sockOut.IsV6(), relayOut, remotesOut) &&
+			    !remotesOut.empty())
+			{
+				return true;
+			}
+			sockOut.Close();
+		}
+
+		if (!sockOut.OpenDualStack(ho.localPort) && (ho.localPort == 0u || !sockOut.OpenDualStack(0u)))
+			return false;
+
+		for (const auto& p : ho.players)
+		{
+			if (p.isLocal || p.isBot)
+				continue;
+			std::vector<Online::UdpEndpoint> eps;
+			AppendPlayerEndpoints(p, sockOut.IsV6(), eps);
+			for (auto& ep : eps)
+				remotesOut.emplace_back(p.slot, ep);
+		}
 		return true;
 	}
 #endif
@@ -384,31 +399,31 @@ namespace Smash4Online::Detail
 	{
 		CloseS4ssSocket();
 		Online::PeerUdpSocket sock;
+		std::vector<Online::UdpEndpoint> remotes;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> s4ssRelay;
+		std::vector<std::pair<int, Online::UdpEndpoint>> pairedRemotes;
+		if (!OpenPreMatchSocketWithRelayBridge(ho, sock, s4ssRelay, pairedRemotes))
+		{
+			cemuLog_log(LogType::Force, "[Smash4S4SS] Failed to bind UDP port {} for Stage Striking sync", ho.localPort);
+			return;
+		}
+		for (const auto& [rslot, ep] : pairedRemotes)
+			remotes.push_back(ep);
+#else
 		const uint16_t bindPort = ho.localPort;
 		if (!sock.OpenDualStack(bindPort) && (bindPort == 0u || !sock.OpenDualStack(0u)))
 		{
 			cemuLog_log(LogType::Force, "[Smash4S4SS] Failed to bind UDP port {} for Stage Striking sync", bindPort);
 			return;
 		}
-		std::vector<Online::UdpEndpoint> remotes;
-#if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> s4ssRelay;
-		std::vector<std::pair<int, Online::UdpEndpoint>> bridgeRemotes;
-		if (TryOpenPreMatchRelayBridge(ho, sock.BoundPort(), sock.IsV6(), s4ssRelay, bridgeRemotes))
+		for (const auto& p : ho.players)
 		{
-			for (const auto& [rslot, ep] : bridgeRemotes)
-				remotes.push_back(ep);
+			if (p.isLocal || p.isBot)
+				continue;
+			AppendPlayerEndpoints(p, sock.IsV6(), remotes);
 		}
 #endif
-		if (remotes.empty())
-		{
-			for (const auto& p : ho.players)
-			{
-				if (p.isLocal || p.isBot)
-					continue;
-				AppendPlayerEndpoints(p, sock.IsV6(), remotes);
-			}
-		}
 		if (remotes.empty())
 		{
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1059,33 +1074,33 @@ namespace Smash4Online::Detail
 		std::unique_ptr<wiiunet::RelayClient> s4cpRelay;
 #endif
 		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
-		if (sock.OpenDualStack(ho.localPort) || (ho.localPort != 0 && sock.OpenDualStack(0u)))
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (OpenPreMatchSocketWithRelayBridge(ho, sock, s4cpRelay, remotes))
 		{
-#if defined(ENABLE_4GLORY_PLUGIN)
-			TryOpenPreMatchRelayBridge(ho, sock.BoundPort(), sock.IsV6(), s4cpRelay, remotes);
-#endif
 			if (remotes.empty())
 			{
-				for (const auto& p : ho.players)
-				{
-					if (p.isLocal || p.isBot)
-						continue;
-					std::vector<Online::UdpEndpoint> eps;
-					AppendPlayerEndpoints(p, sock.IsV6(), eps);
-					for (auto& ep : eps)
-						remotes.emplace_back(p.slot, ep);
-				}
-			}
-			if (remotes.empty())
-			{
-#if defined(ENABLE_4GLORY_PLUGIN)
 				if (s4cpRelay)
 					s4cpRelay->close();
 				s4cpRelay.reset();
-#endif
 				sock.Close();
 			}
 		}
+#else
+		if (sock.OpenDualStack(ho.localPort) || (ho.localPort != 0 && sock.OpenDualStack(0u)))
+		{
+			for (const auto& p : ho.players)
+			{
+				if (p.isLocal || p.isBot)
+					continue;
+				std::vector<Online::UdpEndpoint> eps;
+				AppendPlayerEndpoints(p, sock.IsV6(), eps);
+				for (auto& ep : eps)
+					remotes.emplace_back(p.slot, ep);
+			}
+			if (remotes.empty())
+				sock.Close();
+		}
+#endif
 		if (!sock.IsOpen() || remotes.empty())
 		{
 			DisconnectPairedRematch(false, "Opponent connection closed");
@@ -1141,7 +1156,7 @@ namespace Smash4Online::Detail
 			ClearPlayerMiiState(g_charPickPeerMii);
 			g_charPickPeerName = peerName;
 			g_charPickHandover = ho;
-			g_charPickSkipStageStrike = true;
+			g_charPickSkipStageStrike = (ho.mode == BrawlOnlineCore::SearchMode::Unranked);
 			g_onlineCssLock = false;
 			g_onlineCssTransientError.clear();
 			g_cssLast1v1HideP2 = -1;
@@ -1164,33 +1179,33 @@ namespace Smash4Online::Detail
 		std::unique_ptr<wiiunet::RelayClient> s4cpRelay;
 #endif
 		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
-		if (sock.OpenDualStack(ho.localPort) || (ho.localPort != 0 && sock.OpenDualStack(0u)))
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (OpenPreMatchSocketWithRelayBridge(ho, sock, s4cpRelay, remotes))
 		{
-#if defined(ENABLE_4GLORY_PLUGIN)
-			TryOpenPreMatchRelayBridge(ho, sock.BoundPort(), sock.IsV6(), s4cpRelay, remotes);
-#endif
 			if (remotes.empty())
 			{
-				for (const auto& p : ho.players)
-				{
-					if (p.isLocal || p.isBot)
-						continue;
-					std::vector<Online::UdpEndpoint> eps;
-					AppendPlayerEndpoints(p, sock.IsV6(), eps);
-					for (auto& ep : eps)
-						remotes.emplace_back(p.slot, ep);
-				}
-			}
-			if (remotes.empty())
-			{
-#if defined(ENABLE_4GLORY_PLUGIN)
 				if (s4cpRelay)
 					s4cpRelay->close();
 				s4cpRelay.reset();
-#endif
 				sock.Close();
 			}
 		}
+#else
+		if (sock.OpenDualStack(ho.localPort) || (ho.localPort != 0 && sock.OpenDualStack(0u)))
+		{
+			for (const auto& p : ho.players)
+			{
+				if (p.isLocal || p.isBot)
+					continue;
+				std::vector<Online::UdpEndpoint> eps;
+				AppendPlayerEndpoints(p, sock.IsV6(), eps);
+				for (auto& ep : eps)
+					remotes.emplace_back(p.slot, ep);
+			}
+			if (remotes.empty())
+				sock.Close();
+		}
+#endif
 		std::string peerName = "Opponent";
 		for (const auto& p : ho.players)
 		{
@@ -2294,29 +2309,31 @@ namespace Smash4Online::Detail
 #endif
 
 		Online::PeerUdpSocket sock;
+		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
+#if defined(ENABLE_4GLORY_PLUGIN)
+		std::unique_ptr<wiiunet::RelayClient> preRelay;
+		if (!OpenPreMatchSocketWithRelayBridge(ho, sock, preRelay, remotes))
+		{
+			cemuLog_log(LogType::Force, "[Smash4S4MS] Failed to open local UDP socket (port={}) - aborting match launch", ho.localPort);
+			return PreMatchOutcome::Mismatch;
+		}
+#else
 		if (!sock.OpenDualStack(ho.localPort) && (ho.localPort == 0u || !sock.OpenDualStack(0u)))
 		{
 			cemuLog_log(LogType::Force, "[Smash4S4MS] Failed to open local UDP socket (port={}) - aborting match launch", ho.localPort);
 			return PreMatchOutcome::Mismatch;
 		}
-		const uint16_t boundPort = sock.BoundPort();
-		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
-#if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> preRelay;
-		TryOpenPreMatchRelayBridge(ho, boundPort, sock.IsV6(), preRelay, remotes);
-#endif
-		if (remotes.empty())
+		for (const auto& p : ho.players)
 		{
-			for (const auto& p : ho.players)
-			{
-				if (p.isLocal || p.isBot)
-					continue;
-				std::vector<Online::UdpEndpoint> eps;
-				AppendPlayerEndpoints(p, sock.IsV6(), eps);
-				for (auto& ep : eps)
-					remotes.emplace_back(p.slot, ep);
-			}
+			if (p.isLocal || p.isBot)
+				continue;
+			std::vector<Online::UdpEndpoint> eps;
+			AppendPlayerEndpoints(p, sock.IsV6(), eps);
+			for (auto& ep : eps)
+				remotes.emplace_back(p.slot, ep);
 		}
+#endif
+		const uint16_t boundPort = sock.BoundPort();
 
 		std::array<bool, 8> received{};
 		std::array<bool, 8> expectMii{};

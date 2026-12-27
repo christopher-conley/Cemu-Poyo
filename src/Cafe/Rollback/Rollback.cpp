@@ -3,6 +3,7 @@
 #include "Cafe/Rollback/RollbackCow.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackHarness.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
@@ -1771,6 +1772,7 @@ namespace Rollback
 		g_gameplayLocalMatch = false;
 		g_gameplayLocalJustEngaged = false;
 		g_sessionRunning.store(false, std::memory_order_release);
+		SetPreFrameZeroRollbackIsolationActive(false);
 		g_resimulating.store(false, std::memory_order_release);
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
 		g_hasActiveNetOp = false;

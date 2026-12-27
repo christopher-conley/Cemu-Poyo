@@ -13,6 +13,47 @@ namespace Rollback
 {
 	namespace
 	{
+		struct LastWiiuNetDesyncDiagStore
+		{
+			std::mutex mtx;
+			int32_t desyncFrame = -1;
+			bool hasDesyncFrame = false;
+			DesyncDigestV2Summary remoteDigest{};
+			bool hasRemoteDigest = false;
+		};
+
+		LastWiiuNetDesyncDiagStore& DesyncDiagStore() noexcept
+		{
+			static LastWiiuNetDesyncDiagStore s_store{};
+			return s_store;
+		}
+
+		void RecordLatchedDesyncFrame(int32_t frame) noexcept
+		{
+			if (frame < 0)
+				return;
+			auto& st = DesyncDiagStore();
+			std::lock_guard lk(st.mtx);
+			if (!st.hasDesyncFrame)
+			{
+				st.desyncFrame = frame;
+				st.hasDesyncFrame = true;
+			}
+		}
+
+		void RecordRemoteDesyncDigest(const DesyncDigestV2Summary& digest) noexcept
+		{
+			if (!digest.valid)
+				return;
+			auto& st = DesyncDiagStore();
+			std::lock_guard lk(st.mtx);
+			if (!st.hasRemoteDigest || digest.frame == st.desyncFrame)
+			{
+				st.remoteDigest = digest;
+				st.hasRemoteDigest = true;
+			}
+		}
+
 		// Inverse of RetailClampStickCircle for already-clamped HPAD axis values:
 		// round-trips through nn_hpad.cpp ClampStickCircle with 0 precision loss.
 		uint8_t UnclampRetailStickAxis(int8_t clamped, int deadzone) noexcept
@@ -177,6 +218,36 @@ namespace Rollback
 		std::atomic<uint8_t> g_localGcTriggerFixThreshold{ wiiunet::smash4::kTriggerLine };
 		std::atomic<uint8_t> g_localRectangleProfile{ 0xFFu }; // 0xFF = lazy-init from FORGLORY_RECTANGLE_MODE
 		std::atomic<uint8_t> g_localRectanglePplusTauntShield{ 0xFFu }; // 0xFF = lazy-init from FORGLORY_RECTANGLE_PPLUS_TAUNT_SHIELD
+	}
+
+	void ResetLastWiiuNetDesyncDiagnostics() noexcept
+	{
+		auto& st = DesyncDiagStore();
+		std::lock_guard lk(st.mtx);
+		st.desyncFrame = -1;
+		st.hasDesyncFrame = false;
+		st.remoteDigest = DesyncDigestV2Summary{};
+		st.hasRemoteDigest = false;
+	}
+
+	bool GetLastWiiuNetDesyncFrame(int32_t& frameOut) noexcept
+	{
+		auto& st = DesyncDiagStore();
+		std::lock_guard lk(st.mtx);
+		if (!st.hasDesyncFrame || st.desyncFrame < 0)
+			return false;
+		frameOut = st.desyncFrame;
+		return true;
+	}
+
+	bool GetLastWiiuNetRemoteDesyncDigest(DesyncDigestV2Summary& out) noexcept
+	{
+		auto& st = DesyncDiagStore();
+		std::lock_guard lk(st.mtx);
+		if (!st.hasRemoteDigest || !st.remoteDigest.valid)
+			return false;
+		out = st.remoteDigest;
+		return true;
 	}
 
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept
@@ -762,6 +833,20 @@ namespace Rollback
 			m_lastError = outErr;
 			return false;
 		}
+		// P0-3: Verify post-S4CP / post-S4SS / DesyncReplay ComputeMatchSetupKey barrier
+		// carried in local_app_blob before Frame 0 so mismatched stage/form/setup aborts cleanly!
+		int skMismatchSlot = -1;
+		if (auto skErr = VerifyHandshakeSetupKeyBlobs(
+		        m_cfg.localSlot, m_cfg.numPlayers, m_cfg.localAppBlob, m_handshake.peer_app_blobs, &skMismatchSlot))
+		{
+			m_handshake.ok = false;
+			m_handshake.config_mismatch = true;
+			m_handshake.mismatch_slot = skMismatchSlot;
+			m_handshake.error = *skErr;
+			outErr = *skErr;
+			m_lastError = outErr;
+			return false;
+		}
 
 		wiiunet::SessionConfig scfg{};
 		scfg.session_id = m_cfg.sessionId;
@@ -783,6 +868,7 @@ namespace Rollback
 		scfg.disconnect_timeout_us = m_cfg.disconnectTimeoutUs;
 
 		m_session.reset(scfg);
+		ResetLastWiiuNetDesyncDiagnostics();
 		for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 		{
 			if (s != m_cfg.localSlot)
@@ -1167,17 +1253,27 @@ namespace Rollback
 					const bool slotOk = (fromSlot >= 0 && fromSlot < self->m_cfg.numPlayers &&
 					                     fromSlot != self->m_cfg.localSlot &&
 					                     wp.sender_slot == static_cast<uint8_t>(fromSlot));
-					if (sessionOk && slotOk && self->m_rxSetupActions.size() < 64u)
+					if (sessionOk && slotOk)
 					{
-						ReceivedSetupAction act{};
-						act.fromSlot = static_cast<uint8_t>(fromSlot);
-						act.actionKind = wp.setup_action_kind;
-						act.targetSlot = wp.setup_target_slot;
-						act.setupSeq = wp.setup_seq;
-						act.matchIndex = wp.setup_match_index;
-						act.payloadLen = wp.setup_payload_len;
-						act.payload = wp.setup_payload;
-						self->m_rxSetupActions.push_back(act);
+						if (wp.setup_action_kind == kSetupActionDesyncDigestV2)
+						{
+							DesyncDigestV2Summary rem{};
+							if (DecodeDesyncDigestV2Wire(wp.setup_payload.data(), wp.setup_payload_len, rem))
+								RecordRemoteDesyncDigest(rem);
+							return;
+						}
+						if (self->m_rxSetupActions.size() < 64u)
+						{
+							ReceivedSetupAction act{};
+							act.fromSlot = static_cast<uint8_t>(fromSlot);
+							act.actionKind = wp.setup_action_kind;
+							act.targetSlot = wp.setup_target_slot;
+							act.setupSeq = wp.setup_seq;
+							act.matchIndex = wp.setup_match_index;
+							act.payloadLen = wp.setup_payload_len;
+							act.payload = wp.setup_payload;
+							self->m_rxSetupActions.push_back(act);
+						}
 					}
 					return;
 				}
@@ -1643,6 +1739,7 @@ namespace Rollback
 		wiiunet::SessionConfig scfg = m_session.config();
 		scfg.local_delay = std::clamp(m_cfg.localDelay, 0, wiiunet::kMaxLocalDelay);
 		m_session.reset(scfg);
+		ResetLastWiiuNetDesyncDiagnostics();
 		for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 		{
 			if (s != m_cfg.localSlot)
@@ -2098,7 +2195,10 @@ namespace Rollback
 			if (s != m_cfg.localSlot)
 				out.suggestionsReceived += ss.peers[static_cast<size_t>(s)].early_predictions_used;
 		}
-		out.desyncsDetected = m_session.desync_info().detected ? 1u : 0u;
+		const auto& di = m_session.desync_info();
+		if (di.detected)
+			RecordLatchedDesyncFrame(di.frame);
+		out.desyncsDetected = di.detected ? 1u : 0u;
 		return out;
 	}
 }

@@ -279,6 +279,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		// Precondition: caller already holds Detail::g_mtx (never re-acquires Detail::g_mtx).
 		size_t DrainSetupActionsLocked(std::vector<smash4_online::ReceivedSetupAction>& out);
 		uint16_t BoundPort() const noexcept;
+		Rollback::WiiuNetConfig LastConfiguredConfigForTest() const noexcept;
 
 		// Rollback::ITransportAdapter
 		bool IsConfigured() const override;
@@ -546,6 +547,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 
 		PendingOp pendingOp = PendingOp::None;
 		bool localIntendedReady = false;
+		bool ipv6RefreshQueued = false;
 		uint64_t unconfirmedTxMs = 0u;
 		uint64_t readyReconcileTxMs = 0u;
 
@@ -553,6 +555,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		{
 			pendingOp = PendingOp::None;
 			localIntendedReady = false;
+			ipv6RefreshQueued = false;
 			unconfirmedTxMs = 0u;
 			readyReconcileTxMs = 0u;
 		}
@@ -671,8 +674,18 @@ namespace ForGloryOnline::CoreBackend::Detail
 			curPlayers = clampedMax;
 		return curPlayers;
 	}
+	void PrepareNatAndIpv6ForMmLocked(uint32_t headstartMs);
 	void ConfigureMmClientLocked();
 	void FlushAndPumpMmLocked();
+	// Pure pre-match RelayClient configuration builder shared by Smash4PeerTransport and unit tests.
+	wiiunet::RelayConfig BuildPreMatchRelayConfig(const BrawlOnlineCore::MatchHandover& ho,
+	                                              uint16_t externalPort6 = 0u,
+	                                              std::string_view bindHost6 = {}) noexcept;
+	// Direct 1v1 rematches enter Stage Select cleanly; only Unranked skips Stage Strike on paired rematch.
+	inline constexpr bool ShouldSkipPairedRematchStageStrike(BrawlOnlineCore::SearchMode mode) noexcept
+	{
+		return mode == BrawlOnlineCore::SearchMode::Unranked;
+	}
 	BrawlOnlineCore::MatchHandover BuildBrawlHandoverFromAssignmentLocked(const smash4_online::MatchAssignment& ma);
 	void InitRoomSlotsLocked(uint8_t maxPlayers, bool isHost, const std::string& code);
 	std::string ActiveModRulesetKeyLocked();

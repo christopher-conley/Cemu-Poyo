@@ -1164,6 +1164,91 @@ namespace
 
 		std::printf("[OK] TestFlow26ModalHighFpsStickRepeatAndCrossSourceDedup\n");
 	}
+
+	// -------------------------------------------------------------------------
+	// Suite 10 [0.3.18 P0-4]: Pre-Frame-0 HPAD/KPAD/VPAD Input Isolation
+	// During State::LaunchingMatch WITHOUT Waiting for Rollback::IsNetConnected()
+	// -------------------------------------------------------------------------
+	void TestV0318P04PreFrameZeroInputIsolationWithoutNetConnected()
+	{
+		using namespace Rollback;
+
+		// Ensure baseline starts disarmed (CSS / offline / Training Mode unaffected!).
+		SetPreFrameZeroRollbackIsolationActive(false);
+		VC_CHECK(!IsPreFrameZeroRollbackIsolationActive());
+		{
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			VC_CHECK(!FillPreFrameZeroRollbackGcPorts(false, false, true, 0x03u, 0x03u, ports));
+			VC_CHECK(!ShouldSuppressLiveKpadInRollback(false, false, true, true, false, false));
+			VC_CHECK(!ShouldNeutralizeLiveVpadInRollback(false, false, true, false, false));
+			VC_CHECK(!ShouldNeutralizeLiveVpadInRollback(false, false, true, true, false));
+			VC_CHECK(!ShouldNeutralizeLiveKpadPreFrameZero(false, false, true, false, false, false));
+			Reached("p0_4:offline_and_css_stay_live");
+		}
+
+		// 1. Explicit isNetMatchLaunching=true with isNetConnected=false && isSessionRunning=false:
+		//    All 4 RollbackInputPolicy helpers enforce deterministic topology BEFORE handshake finishes!
+		{
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			const bool blocked = FillPreFrameZeroRollbackGcPorts(
+				/*isSessionRunning=*/false,
+				/*isNetConnected=*/false,
+				/*isGameplayRollbackEligible=*/true,
+				/*netActiveSlotMask=*/0x03u,
+				/*gcModeSlotMask=*/0x03u,
+				ports,
+				/*isNetMatchLaunching=*/true);
+			VC_CHECK(blocked);
+			VC_CHECK(ports[0].IsConnected() && ports[0] == GameCube::PadStatus::Neutral());
+			VC_CHECK(ports[1].IsConnected() && ports[1] == GameCube::PadStatus::Neutral());
+			VC_CHECK(!ports[2].IsConnected());
+			VC_CHECK(!ports[3].IsConnected());
+
+			VC_CHECK(ShouldSuppressLiveKpadInRollback(
+				false, false, true, /*isGcMode=*/true, false, false, /*isNetMatchLaunching=*/true));
+			VC_CHECK(ShouldNeutralizeLiveVpadInRollback(
+				false, false, true, /*isSlotGc=*/false, false, /*isNetMatchLaunching=*/true));
+			VC_CHECK(ShouldNeutralizeLiveVpadInRollback(
+				false, false, true, /*isSlotGc=*/true, false, /*isNetMatchLaunching=*/true));
+			VC_CHECK(ShouldNeutralizeLiveKpadPreFrameZero(
+				false, false, true, /*isGcMode=*/false, false, false, /*isNetMatchLaunching=*/true));
+			Reached("p0_4:explicit_launching_isolates_without_net_connected");
+		}
+
+		// 2. Armed global PreFrameZeroRollbackIsolationActive (covers unedited vpad.cpp + nn_hpad + padscore):
+		{
+			SetPreFrameZeroRollbackIsolationActive(true);
+			VC_CHECK(IsPreFrameZeroRollbackIsolationActive());
+
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			const bool blocked = FillPreFrameZeroRollbackGcPorts(
+				false, false, true, 0x0Fu, 0x0Fu, ports);
+			VC_CHECK(blocked);
+			for (size_t p = 0u; p < GameCube::kNumPorts; ++p)
+				VC_CHECK(ports[p].IsConnected() && ports[p] == GameCube::PadStatus::Neutral());
+
+			// Even 5-arg vpad.cpp call (isNetConnected=false) neutralizes BOTH non-GC and GC slots!
+			VC_CHECK(ShouldNeutralizeLiveVpadInRollback(false, false, true, false, false));
+			VC_CHECK(ShouldNeutralizeLiveVpadInRollback(false, false, true, true, false));
+			// Once rollback input arrives, neutralization yields cleanly!
+			VC_CHECK(!ShouldNeutralizeLiveVpadInRollback(true, false, true, false, true));
+
+			// GC-mode KPAD suppressed; non-GC KPAD neutralized!
+			VC_CHECK(ShouldSuppressLiveKpadInRollback(false, false, true, true, false, false));
+			VC_CHECK(!ShouldSuppressLiveKpadInRollback(false, false, true, false, false, false));
+			VC_CHECK(ShouldNeutralizeLiveKpadPreFrameZero(false, false, true, false, false, false));
+			VC_CHECK(!ShouldNeutralizeLiveKpadPreFrameZero(false, false, true, true, false, false));
+
+			// Disarm on disengage -> live host controllers restored cleanly!
+			SetPreFrameZeroRollbackIsolationActive(false);
+			VC_CHECK(!IsPreFrameZeroRollbackIsolationActive());
+			VC_CHECK(!ShouldNeutralizeLiveVpadInRollback(false, false, true, false, false));
+			VC_CHECK(!ShouldSuppressLiveKpadInRollback(false, false, true, true, false, false));
+			Reached("p0_4:armed_isolation_covers_all_4_helpers_and_disarms");
+		}
+
+		std::printf("[OK] TestV0318P04PreFrameZeroInputIsolationWithoutNetConnected\n");
+	}
 } // namespace
 
 int main()
@@ -1177,8 +1262,9 @@ int main()
 	TestCrossSourceCssStartEdgeResetAndNoDualCancel();
 	TestCrash101MenuCommonMgrAndIntroAbortGate();
 	TestFlow26ModalHighFpsStickRepeatAndCrossSourceDedup();
+	TestV0318P04PreFrameZeroInputIsolationWithoutNetConnected();
 
-	const std::array<const char*, 28> kRequiredReach = {
+	const std::array<const char*, 31> kRequiredReach = {
 		"vctrl:gc_mode_alias",
 		"vctrl:all_10_device_kinds",
 		"vctrl:8port_hpad_adapter0_and_1",
@@ -1207,6 +1293,9 @@ int main()
 		"crash101:intro_wait_defers_until_state_battle_with_cap",
 		"flow26:modal_60hz_repeat_single_step_all_fps",
 		"flow26:modal_cross_source_deduper_blocks_gc_vpad_double_step",
+		"p0_4:offline_and_css_stay_live",
+		"p0_4:explicit_launching_isolates_without_net_connected",
+		"p0_4:armed_isolation_covers_all_4_helpers_and_disarms",
 	};
 	for (const char* tag : kRequiredReach)
 	{

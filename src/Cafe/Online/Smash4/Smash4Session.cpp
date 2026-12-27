@@ -5,10 +5,12 @@
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
 #include "Cafe/TitleList/TitleList.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #endif
 
 namespace Smash4Online::Detail
@@ -17,6 +19,40 @@ namespace Smash4Online::Detail
 	{
 		ForGloryOnline::Hygiene::DriveKeepAwake g_driveKeepAwake;
 		std::atomic<bool> g_matchTelemetryPending{ false };
+
+		// Cohesive per-match desync replay & sub-digest diagnostic tracking (protected by g_mtx).
+		struct MatchDesyncTrackingState
+		{
+			bool replayPending = false;
+			uint8_t replayStageForm = 0u;
+			bool replayActiveForCurrentLaunch = false;
+			bool hasDesyncFrame = false;
+			uint32_t desyncFrame = 0u;
+			bool diagSent = false;
+			bool diagRetrySent = false;
+			bool hasDigestMask = false;
+			uint32_t digestMismatchMask = 0u;
+
+			void ResetPerGameDiagnostics() noexcept
+			{
+				hasDesyncFrame = false;
+				desyncFrame = 0u;
+				diagSent = false;
+				diagRetrySent = false;
+				hasDigestMask = false;
+				digestMismatchMask = 0u;
+			}
+
+			void ResetAll() noexcept
+			{
+				replayPending = false;
+				replayStageForm = 0u;
+				replayActiveForCurrentLaunch = false;
+				ResetPerGameDiagnostics();
+			}
+		};
+
+		MatchDesyncTrackingState g_desyncTrack{};
 
 		std::filesystem::path ResolveForegroundGameKeepAwakePath() noexcept
 		{
@@ -85,6 +121,12 @@ namespace Smash4Online::Detail
 		bool peerDisconnected = false;
 		bool localLrasAbort = false;
 		bool matchEndedNormally = false;
+		uint16_t stageIdNow = 0u;
+		uint8_t stageFormNow = 0u;
+		bool hasDesyncFrame = false;
+		uint32_t desyncFrameNow = 0u;
+		bool hasDigestMask = false;
+		uint32_t digestMaskNow = 0u;
 		{
 			std::lock_guard lk(g_mtx);
 			baseMatchId = g_activeHandover.matchId;
@@ -96,6 +138,8 @@ namespace Smash4Online::Detail
 			inTwos = g_inTwosPartyMode;
 			searchMode = g_hasActiveHandover ? g_activeHandover.mode : g_activeSearchMode;
 			teamBattle = g_activeSetup.teamBattle;
+			stageIdNow = g_activeSetup.stageId;
+			stageFormNow = (g_activeSetup.stageForm != 0u) ? 1u : 0u;
 			int cnt = 0;
 			for (const auto& ps : g_activeSetup.players)
 			{
@@ -109,6 +153,36 @@ namespace Smash4Online::Detail
 			                 g_pendingLrasAbort.load(std::memory_order_acquire);
 			matchEndedNormally = g_matchEndedSeen ||
 			                     IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
+			hasDesyncFrame = g_desyncTrack.hasDesyncFrame;
+			desyncFrameNow = g_desyncTrack.desyncFrame;
+			hasDigestMask = g_desyncTrack.hasDigestMask;
+			digestMaskNow = g_desyncTrack.digestMismatchMask;
+		}
+
+		if (desyncDetected)
+		{
+			int32_t wiiuDesyncFrame = -1;
+			if (Rollback::GetLastWiiuNetDesyncFrame(wiiuDesyncFrame) && wiiuDesyncFrame >= 0)
+			{
+				hasDesyncFrame = true;
+				desyncFrameNow = static_cast<uint32_t>(wiiuDesyncFrame);
+			}
+			else if (!hasDesyncFrame)
+			{
+				hasDesyncFrame = true;
+				desyncFrameNow = static_cast<uint32_t>(std::min<uint64_t>(netHud.simFrame, 10000000u));
+			}
+			if (!hasDigestMask)
+			{
+				Rollback::DesyncDigestV2Summary localDig{};
+				Rollback::DesyncDigestV2Summary remoteDig{};
+				if (Rollback::GetLastWiiuNetRemoteDesyncDigest(remoteDig) &&
+				    LookupLocalCrossplayDigest(remoteDig.frame, localDig))
+				{
+					hasDigestMask = true;
+					digestMaskNow = Rollback::ComputeCrossplayDigestMismatchMask(localDig, remoteDig);
+				}
+			}
 		}
 
 		ForGloryOnline::CoreBackend::MatchTelemetryPayload p{};
@@ -153,6 +227,18 @@ namespace Smash4Online::Detail
 			p.shaderSyncStalls = vkObs.syncCompileStalls;
 			p.shaderAsyncSkips = vkObs.asyncDrawSkips;
 			p.shaderMaxCompileUs = vkObs.maxCompileUs;
+		}
+		if (stageIdNow != 0u)
+		{
+			p.stageId = stageIdNow;
+			p.stageForm = stageFormNow;
+		}
+		if (desyncDetected)
+		{
+			if (hasDesyncFrame)
+				p.desyncFrame = desyncFrameNow;
+			if (hasDigestMask)
+				p.digestMismatchMask = digestMaskNow;
 		}
 
 		(void)ForGloryOnline::CoreBackend::SubmitMatchTelemetryAsync(p);
@@ -4339,18 +4425,30 @@ namespace Smash4Online
 					: BrawlOnlineCore::StageSetupView{};
 				if (ss.active && ss.decidedStage != 0xFFFFu)
 				{
+					BrawlOnlineCore::MatchHandover replayHo = ho;
+					bool isDesyncRetry = false;
 					{
 						std::lock_guard lk(g_mtx);
 						g_hasPendingNetHandover = false;
 						g_activeSetup.stageId = static_cast<uint8_t>(ss.decidedStage & 0xFFu);
+						isDesyncRetry = g_desyncTrack.replayPending;
+						if (isDesyncRetry)
+						{
+							g_activeSetup.stageForm = g_desyncTrack.replayStageForm;
+							g_activeSetup.matchSeed = NextDesyncReplaySeed(g_activeSetup.matchSeed, g_desyncRecoveryCount);
+							replayHo.matchId = BuildDesyncReplaySessionMatchId(ho.matchId, g_desyncRecoveryCount);
+							g_desyncTrack.replayPending = false;
+							g_desyncTrack.replayActiveForCurrentLaunch = true;
+						}
 						setup = g_activeSetup;
 					}
 					const uint8_t gcMask = g_gcSlotMask.load(std::memory_order_acquire);
-					if (auto err = ConfigureGameplayNetForActiveEngine(ho, gcMask))
+					if (auto err = ConfigureGameplayNetForActiveEngine(replayHo, gcMask))
 					{
 						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay netplay configure failed: {}", *err);
 						{
 							std::lock_guard lk(g_mtx);
+							g_desyncTrack.ResetAll();
 							ClearMatchSessionHandoverStateLocked();
 							SetTransientCssErrorLocked("Match ended due to desync", 5);
 						}
@@ -4374,8 +4472,9 @@ namespace Smash4Online
 					}
 					else
 					{
-						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay stage={} decided - relaunching directly (matchId={})",
-							static_cast<unsigned>(setup.stageId), ho.matchId);
+						cemuLog_log(LogType::Force, "[Smash4Online] Desync replay stage={} form={} seed=0x{:016x} sessionMatchId={} decided - relaunching directly (matchId={})",
+							static_cast<unsigned>(setup.stageId), static_cast<unsigned>(setup.stageForm),
+							setup.matchSeed, replayHo.matchId, ho.matchId);
 						RequestMatchLaunch(setup);
 					}
 				}
@@ -4481,16 +4580,15 @@ namespace Smash4Online
 					g_pairedCssOpponentName.clear();
 					g_pairedCssLocalReady = false;
 					g_pairedCssRemoteReady = false;
-					g_hasActiveHandover = false;
-					g_activeHandover = {};
 					g_pendingReenterStageSelectAfterCss = false;
 					g_pairedRematchState = PairedRematchState::Idle;
 				}
 			}
 			if (!bo3Next && !stayPaired)
 				CloseS4cpSocket();
-			// Disengage gameplay rollback BEFORE NotifyMatchSessionEnded() so LogSummary() reads
-			// the live route and non-zero peer RTT before the transport adapter shuts down!
+			// Disengage gameplay rollback BEFORE clearing g_activeHandover and BEFORE
+			// NotifyMatchSessionEnded() so EmitPostMatchTelemetryOnce() reads the real
+			// numeric match_id + real region and LogSummary() reads live route + RTT (P0-1)!
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 			{
 				Rollback::FlushReplayRecording();
@@ -4506,7 +4604,15 @@ namespace Smash4Online
 			// confirm anchor + buffer cleanly without stalling (#173).
 			(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
+			if (!bo3Next && !stayPaired)
+			{
+				std::lock_guard lk(g_mtx);
+				g_hasActiveHandover = false;
+				g_activeHandover = {};
+				g_desyncTrack.ResetAll();
+			}
 			if (BrawlOnlineCore::IsAvailable() && g_coreInited && !bo3Next && !stayPaired)
 			{
 				BrawlOnlineCore::StageSetupEnd();
@@ -4652,8 +4758,11 @@ namespace Smash4Online
 			if (!fireAbort && startNet)
 			{
 				const auto netHud = Rollback::GetNetHudMetrics();
+				const bool isResimNow = Rollback::IsResimulating();
 				const bool testDesync = g_testDesyncTrigger.exchange(false, std::memory_order_acq_rel);
 				const bool desyncNow = (netHud.desyncs > 0) || testDesync;
+				bool sendDesyncDigestNow = false;
+				int32_t desyncDigestTargetFrame = -1;
 				{
 					std::lock_guard lk(g_mtx);
 					if (desyncNow && !g_desyncDetectedInGame)
@@ -4661,14 +4770,31 @@ namespace Smash4Online
 						g_desyncDetectedInGame = true;
 						g_desyncCountdownFrames = 90;
 						++g_desyncRecoveryCount;
-						cemuLog_log(LogType::Force, "[Smash4Online] In-game desync detected (netDesyncs={}, test={}, recoveryCount={}) - displaying banner for 90 frames",
-							static_cast<unsigned long long>(netHud.desyncs), testDesync ? 1 : 0, g_desyncRecoveryCount);
+						int32_t latchedFrame = static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
+#if defined(ENABLE_4GLORY_PLUGIN)
+						int32_t wiiuFrame = -1;
+						if (IsForGloryMode() && Rollback::GetLastWiiuNetDesyncFrame(wiiuFrame) && wiiuFrame >= 0)
+							latchedFrame = wiiuFrame;
+#endif
+						g_desyncTrack.hasDesyncFrame = true;
+						g_desyncTrack.desyncFrame = static_cast<uint32_t>(std::max<int32_t>(0, latchedFrame));
+						g_desyncTrack.diagSent = true;
+						sendDesyncDigestNow = true;
+						desyncDigestTargetFrame = latchedFrame;
+						cemuLog_log(LogType::Force, "[Smash4Online] In-game desync detected (frame={}, netDesyncs={}, test={}, recoveryCount={}) - displaying banner for 90 live frames",
+							latchedFrame, static_cast<unsigned long long>(netHud.desyncs), testDesync ? 1 : 0, g_desyncRecoveryCount);
 					}
-					if (g_desyncDetectedInGame)
+					if (g_desyncDetectedInGame && !isResimNow)
 					{
-						if (g_desyncCountdownFrames > 0)
-							--g_desyncCountdownFrames;
-						if (g_desyncCountdownFrames <= 0)
+						constexpr int kDesyncDiagRetryAtRemainingFrames = 75;
+						if (g_desyncTrack.hasDesyncFrame && !g_desyncTrack.hasDigestMask &&
+						    !g_desyncTrack.diagRetrySent && g_desyncCountdownFrames == kDesyncDiagRetryAtRemainingFrames)
+						{
+							g_desyncTrack.diagRetrySent = true;
+							sendDesyncDigestNow = true;
+							desyncDigestTargetFrame = static_cast<int32_t>(g_desyncTrack.desyncFrame);
+						}
+						if (StepAbortBannerCountdown(g_desyncCountdownFrames, /*isResimulating=*/false))
 						{
 							fireAbort = true;
 							isDesyncAbort = true;
@@ -4676,6 +4802,52 @@ namespace Smash4Online
 						}
 					}
 				}
+#if defined(ENABLE_4GLORY_PLUGIN)
+				if (IsForGloryMode() && g_desyncDetectedInGame)
+				{
+					if (sendDesyncDigestNow && desyncDigestTargetFrame >= 0)
+					{
+						Rollback::DesyncDigestV2Summary localDig{};
+						if (LookupLocalCrossplayDigest(desyncDigestTargetFrame, localDig))
+						{
+							std::array<uint8_t, Rollback::kDesyncDigestV2WireBytes> wire{};
+							if (Rollback::EncodeDesyncDigestV2Wire(localDig, wire))
+							{
+								(void)ForGloryOnline::CoreBackend::SendSetupAction(
+									Rollback::kSetupActionDesyncDigestV2, 0xFFu, wire.data(), wire.size(), 0u);
+							}
+						}
+					}
+					Rollback::DesyncDigestV2Summary remDig{};
+					Rollback::DesyncDigestV2Summary locDig{};
+					if (Rollback::GetLastWiiuNetRemoteDesyncDigest(remDig) &&
+					    LookupLocalCrossplayDigest(remDig.frame, locDig))
+					{
+						const uint32_t mask = Rollback::ComputeCrossplayDigestMismatchMask(locDig, remDig);
+						bool logDiff = false;
+						{
+							std::lock_guard lk(g_mtx);
+							if (!g_desyncTrack.hasDigestMask)
+							{
+								g_desyncTrack.hasDigestMask = true;
+								g_desyncTrack.digestMismatchMask = mask;
+								logDiff = true;
+							}
+						}
+						if (logDiff)
+						{
+							cemuLog_log(LogType::Force,
+								"[Smash4Online] Desync CrossplayDigestV2 diff at frame={}: mask=0x{:x} (rng={} glob={} f0={} f1={})",
+								remDig.frame, mask,
+								(mask & 1u) ? 1 : 0, (mask & 2u) ? 1 : 0,
+								(mask & 4u) ? 1 : 0, (mask & 8u) ? 1 : 0);
+						}
+					}
+				}
+#else
+				(void)sendDesyncDigestNow;
+				(void)desyncDigestTargetFrame;
+#endif
 				if (!fireAbort)
 				{
 					const bool disc = netHud.peerDisconnected || (netHud.stallMs > 5000);
@@ -4684,14 +4856,12 @@ namespace Smash4Online
 					{
 						g_peerDisconnectedLatched = true;
 						g_disconnectCountdownFrames = 90;
-						cemuLog_log(LogType::Force, "[Smash4Online] Opponent disconnected (peerDisc={}, stallMs={}) - displaying banner for 90 frames",
+						cemuLog_log(LogType::Force, "[Smash4Online] Opponent disconnected (peerDisc={}, stallMs={}) - displaying banner for 90 live frames",
 							netHud.peerDisconnected ? 1 : 0, netHud.stallMs);
 					}
-					if (g_peerDisconnectedLatched)
+					if (g_peerDisconnectedLatched && !isResimNow)
 					{
-						if (g_disconnectCountdownFrames > 0)
-							--g_disconnectCountdownFrames;
-						if (g_disconnectCountdownFrames <= 0)
+						if (StepAbortBannerCountdown(g_disconnectCountdownFrames, /*isResimulating=*/false))
 						{
 							fireAbort = true;
 							isPeerDiscAbort = true;
@@ -4727,10 +4897,13 @@ namespace Smash4Online
 					ApplyMeleeAbortFlags(bc);
 				bool replayStage = false;
 				uint16_t curStageId = 1u;
+				uint8_t curStageForm = 0u;
 				bool rankedNow = false;
 				uint32_t gameNumNow = 1u;
 				uint32_t recCount = 0u;
 				uint8_t localSlotNow = 0u;
+				const auto netHudAbort = Rollback::GetNetHudMetrics();
+				const uint64_t simFrameNow = Rollback::GetSimFrame();
 				{
 					std::lock_guard lk(g_mtx);
 					if (!isDesyncAbort && g_peerDisconnectedLatched)
@@ -4741,6 +4914,7 @@ namespace Smash4Online
 					g_activeSetup.saltyRunback = false;
 					g_pendingSaltyRunback = false;
 					curStageId = g_activeSetup.stageId;
+					curStageForm = (g_activeSetup.stageForm != 0u) ? 1u : 0u;
 					rankedNow = g_activeSetup.rankedMode;
 					gameNumNow = std::max<uint32_t>(1u, g_activeGameNumber);
 					recCount = g_desyncRecoveryCount;
@@ -4749,14 +4923,18 @@ namespace Smash4Online
 						(BrawlOnlineCore::IsAvailable() && g_coreInited) && BrawlOnlineCore::StageSetupIsActive();
 					replayStage = ShouldReplayStageOnDesync(
 						isDesyncAbort, rankedNow, g_inRoomSessionMode,
-						g_roomRules.bestOf, stageSetupActiveNow, recCount);
+						g_roomRules.bestOf, stageSetupActiveNow, recCount,
+						simFrameNow, netHudAbort.rollbacksTriggered);
 					if (replayStage)
 					{
+						g_desyncTrack.replayPending = true;
+						g_desyncTrack.replayStageForm = curStageForm;
 						g_pendingBo3NextGame = true;
 						g_pendingClearHandoverOnReturn = false;
 					}
 					else
 					{
+						g_desyncTrack.replayPending = false;
 						g_pendingBo3NextGame = false;
 						g_pendingClearHandoverOnReturn = true;
 					}
@@ -4767,7 +4945,7 @@ namespace Smash4Online
 				{
 					if (isDesyncAbort && replayStage)
 					{
-						BrawlOnlineCore::StageSetupOnGameDesyncRestart(curStageId);
+						BrawlOnlineCore::StageSetupOnGameDesyncRestart(curStageId, curStageForm);
 					}
 					else if (rankedNow && (isDesyncAbort || isPeerDiscAbort || isLocalLrasAbort))
 					{
@@ -4945,16 +5123,41 @@ namespace Smash4Online
 					g_activeMatchSeedAtomic.store(nextSetup.matchSeed, std::memory_order_release);
 					g_desyncDetectedInGame = false;
 					g_desyncCountdownFrames = 0;
+					g_desyncTrack.ResetPerGameDiagnostics();
 					g_prevLocalNetPlus = false;
 					g_pendingOnSimStartEngage = false;
 					g_unpausedTickCount = 0;
 					g_pendingReturnToCss = false;
 				}
 				{
+					uint8_t launchHumanMask = 0u;
+					for (uint32_t s = 0u; s < 8u; ++s)
+					{
+						if (nextSetup.players[s].active && !nextSetup.players[s].isCpu)
+							launchHumanMask |= static_cast<uint8_t>(1u << s);
+					}
+					if (launchHumanMask != 0u)
+						g_activeHumanSlotMask.store(launchHumanMask, std::memory_order_release);
 					const auto activeSrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
 					Rollback::SetActiveMappedShoulderRouting(
 						ResolveMatchLaunchMappedShoulderRouting(nextSetup, launchLocalSlot, IsForGloryMode(), activeSrc));
 				}
+				// P0-4: Arm deterministic pre-Frame-0 HPAD/KPAD/VPAD topology isolation BEFORE
+				// MeleeScene loads or CompleteHandshake flips IsNetConnected().
+				Rollback::SetPreFrameZeroRollbackIsolationActive(nextSetup.startNetSession);
+#if defined(ENABLE_4GLORY_PLUGIN)
+				ResetLocalCrossplayDigestCache();
+				Rollback::ResetLastWiiuNetDesyncDiagnostics();
+				// P0-3: Stamp final post-S4CP / post-S4SS / DesyncReplay ComputeMatchSetupKey
+				// into WiiuNet local_app_blob so any stage/form/setup mismatch aborts in handshake!
+				if (IsForGloryMode() && nextSetup.startNetSession)
+				{
+					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
+					std::vector<uint8_t> s4skBlob;
+					if (BuildLocalHandshakeSetupKeyBlob(nextSetup, launchLocalSlot, gcMaskNow, s4skBlob))
+						ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(s4skBlob.data(), s4skBlob.size());
+				}
+#endif
 				g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
 				g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 				g_btn08Widget.store(0u, std::memory_order_release);
@@ -5105,7 +5308,9 @@ namespace Smash4Online
 					{
 						std::lock_guard lk(g_mtx);
 						mid = g_activeMatchId.empty() ? "smash4-match" : g_activeMatchId;
-						gnum = ++g_activeGameNumber;
+						gnum = ResolveNextActiveGameNumber(g_activeGameNumber, g_desyncTrack.replayActiveForCurrentLaunch);
+						g_activeGameNumber = gnum;
+						g_desyncTrack.replayActiveForCurrentLaunch = false;
 						curSetup = g_activeSetup;
 					}
 					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
@@ -5129,6 +5334,7 @@ namespace Smash4Online
 			{
 				// Phase (c) match-load disconnect recovery: NEVER leave State::LaunchingMatch armed
 				// (otherwise HookMeleePauseUnpaused would re-arm g_pendingOnSimStartEngage every frame!).
+				Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 				bool rankedNow = false;
 				{
 					std::lock_guard lk(g_mtx);
@@ -5137,6 +5343,7 @@ namespace Smash4Online
 					g_pendingOnSimStartEngage = false;
 					g_activeSetup.saltyRunback = false;
 					g_pendingSaltyRunback = false;
+					g_desyncTrack.ResetAll();
 					ClearMatchSessionHandoverStateLocked();
 					g_pendingClearHandoverOnReturn = true;
 					g_pendingReturnToCss = true;
@@ -5227,6 +5434,7 @@ namespace Smash4Online
 			if (!g_abortingToCss.load(std::memory_order_relaxed))
 				(void)Rollback::FlushMatchEndInputTail(kMatchEndTailFlushFrames);
 			Rollback::DisengageGameplayMatchRollback(/*preserveTransport=*/false);
+			Rollback::SetPreFrameZeroRollbackIsolationActive(false);
 			StopMatchDriveKeepAwake();
 			{
 				std::lock_guard lk(g_mtx);
@@ -5253,6 +5461,7 @@ namespace Smash4Online
 				else if (clearHandover)
 				{
 					const bool showDesyncNotice = wasDesyncAbort && !g_peerDisconnectedLatched;
+					g_desyncTrack.ResetAll();
 					ClearMatchSessionHandoverStateLocked();
 					if (showDesyncNotice)
 						SetTransientCssErrorLocked("Match ended due to desync", 5);
@@ -5398,6 +5607,11 @@ namespace Smash4Online
 #endif
 		ReleaseScratchArena();
 		g_meleeIntroAbortGate.Reset();
+		Rollback::SetPreFrameZeroRollbackIsolationActive(false);
+		{
+			std::lock_guard lk(g_mtx);
+			g_desyncTrack.ResetAll();
+		}
 		g_inMeleeScene.store(false, std::memory_order_release);
 		g_activeMatchPauseEnabled.store(false, std::memory_order_release);
 		g_localSourceExplicitlyChosen.store(false, std::memory_order_release);

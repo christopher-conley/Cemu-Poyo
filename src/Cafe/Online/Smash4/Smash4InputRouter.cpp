@@ -1,4 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4ClipboardSanitizer.h"
+#include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
@@ -306,39 +308,52 @@ namespace Smash4Online
 			UpdateKeypadSuggestion(3u);
 	}
 
+	static_assert(static_cast<uint8_t>(CodePromptKind::None) == static_cast<uint8_t>(ClipboardPromptKind::None));
+	static_assert(static_cast<uint8_t>(CodePromptKind::DirectConnectCode) == static_cast<uint8_t>(ClipboardPromptKind::DirectConnectCode));
+	static_assert(static_cast<uint8_t>(CodePromptKind::JoinRoomCode) == static_cast<uint8_t>(ClipboardPromptKind::JoinRoomCode));
+	static_assert(static_cast<uint8_t>(CodePromptKind::RulesetCode) == static_cast<uint8_t>(ClipboardPromptKind::RulesetCode));
+
 	void SetKeypadText(const std::string& text)
 	{
 		bool isDirect = false;
 		{
 			std::lock_guard lk(g_mtx);
-			std::string clean;
-			const size_t maxLen = Smash4Online::KeypadMaxLenForPrompt(g_codePrompt, /*isDirectAppend=*/false);
-			for (char raw : text)
-			{
-				char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
-				if (clean.size() >= maxLen)
-					break;
-				if (g_codePrompt == CodePromptKind::JoinRoomCode)
-				{
-					if (Smash4Online::IsJoinRoomCodeCharAllowed(ch))
-						clean.push_back(ch);
-				}
-				else if (g_codePrompt == CodePromptKind::RulesetCode)
-				{
-					if (IsRoomCodeCharAllowed(ch))
-						clean.push_back(ch);
-				}
-				else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '#')
-				{
-					clean.push_back(ch);
-				}
-			}
-			g_keypadText = std::move(clean);
+			g_keypadText = SanitizeClipboardForPrompt(g_codePrompt, text, /*isDirectAppend=*/false);
 			g_codePromptError.clear();
 			isDirect = (g_codePrompt == CodePromptKind::DirectConnectCode);
 		}
 		if (isDirect)
 			UpdateKeypadSuggestion(3u);
+	}
+
+	void KeypadPasteText(const char* raw)
+	{
+		bool isDirect = false;
+		{
+			std::lock_guard lk(g_mtx);
+			const std::string_view sv = raw ? std::string_view(raw) : std::string_view{};
+			const std::string clean = SanitizeClipboardForPrompt(g_codePrompt, sv, /*isDirectAppend=*/true);
+			if (clean.empty())
+			{
+				g_codePromptError = "Clipboard has no valid code.";
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				return;
+			}
+			g_keypadText = clean;
+			g_codePromptError.clear();
+			g_pendingCssSfx.store(1u, std::memory_order_release);
+			isDirect = (g_codePrompt == CodePromptKind::DirectConnectCode);
+		}
+		if (isDirect)
+			UpdateKeypadSuggestion(3u);
+	}
+
+	void SetRoomRulesToast(const std::string& text, int durationSecs)
+	{
+		const int clampedSecs = std::clamp(durationSecs, 1, 10);
+		std::lock_guard lk(g_mtx);
+		g_roomRulesToast = text;
+		g_roomRulesToastUntil = std::chrono::steady_clock::now() + std::chrono::seconds(clampedSecs);
 	}
 
 	void KeypadAppendChar(char raw)
@@ -959,19 +974,12 @@ namespace Smash4Online
 				return false;
 			const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
 			const State curState = MatchLifecyclePhaseToState(curPhase);
-			const bool inStageStrike = (curPhase == MatchLifecyclePhase::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
-			if (!inStageStrike && HasActiveCanonicalInput(hold, lx, ly, rx, ry))
-			{
-				g_activeLocalSource.store(static_cast<uint8_t>(src), std::memory_order_release);
-				if (src == LocalPadSource::GameCube && gcPort >= 0 && gcPort < 4)
-					g_activeLocalGcPort.store(static_cast<uint32_t>(gcPort), std::memory_order_release);
-				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
-			}
 			if (curPhase == MatchLifecyclePhase::LaunchingMatch)
 			{
 				// Neutralize all live host inputs while MeleeScene loads (RestoreBaseSnapshot through
-				// MeleePause::State_Unpaused tick 12) so button presses or stick drift during stage load
-				// never leak unsynchronized into FighterControlModule before Frame-0 Rollback engages.
+				// MeleePause::State_Unpaused tick 12) BEFORE touching g_activeLocalSource so button presses
+				// or stick drift during stage load never leak host controller source transitions or inputs
+				// into FighterControlModule before Frame-0 Rollback engages.
 				hold = trig = release = 0u;
 				lx = ly = rx = ry = 0.0f;
 				return true;
@@ -985,9 +993,18 @@ namespace Smash4Online
 			{
 				if (curPhase == MatchLifecyclePhase::ReturningToCss)
 					Rollback::ResetActiveMappedShoulderRouting();
-				// Hard-guard ReturningToCss, MatchEndedPendingExit, and MeleeScene: NEVER route CSS/menu
-				// inputs (such as START/LRAS held at match end) into TriggerOnlineCssStart / StartMatchmaking!
+				// Hard-guard ReturningToCss, MatchEndedPendingExit, and MeleeScene: NEVER mutate
+				// g_activeLocalSource or route CSS/menu inputs (such as START/LRAS held at match end)
+				// into TriggerOnlineCssStart / StartMatchmaking!
 				return false;
+			}
+			const bool inStageStrike = (curPhase == MatchLifecyclePhase::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
+			if (!inStageStrike && HasActiveCanonicalInput(hold, lx, ly, rx, ry))
+			{
+				g_activeLocalSource.store(static_cast<uint8_t>(src), std::memory_order_release);
+				if (src == LocalPadSource::GameCube && gcPort >= 0 && gcPort < 4)
+					g_activeLocalGcPort.store(static_cast<uint32_t>(gcPort), std::memory_order_release);
+				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 			}
 			if (curPhase == MatchLifecyclePhase::InMatchActive)
 			{
@@ -2160,8 +2177,47 @@ namespace Smash4Online
 	{
 		if (!g_enabled.load(std::memory_order_relaxed))
 			return;
-		const State curState = g_state.load(std::memory_order_acquire);
-		if (curState == State::InMatchRollback || curState == State::LaunchingMatch)
+		const MatchLifecyclePhase curPhase = GetMatchLifecyclePhase();
+		const State curState = MatchLifecyclePhaseToState(curPhase);
+		if (curPhase == MatchLifecyclePhase::ReturningToCss ||
+		    curPhase == MatchLifecyclePhase::MatchEndedPendingExit)
+		{
+			return;
+		}
+		if (curPhase == MatchLifecyclePhase::LaunchingMatch || curState == State::LaunchingMatch)
+		{
+			// Neutralize all live GC inputs during pre-Frame-0 launch WITHOUT mutating g_activeLocalSource.
+			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+			{
+				if (!ports[p].IsConnected())
+					continue;
+				ports[p].buttons = 0u;
+				ports[p].stickX = 128u;
+				ports[p].stickY = 128u;
+				ports[p].cStickX = 128u;
+				ports[p].cStickY = 128u;
+				ports[p].triggerL = 0u;
+				ports[p].triggerR = 0u;
+			}
+			// Present identical connected-neutral HPAD port topology across all PCs during
+			// pre-Frame-0 MeleeScene load (State 0x60..0x63 -> State_Unpaused tick=1..12) so
+			// 1-controller vs 2-controller / VPAD PCs never diverge via ports[1] hot-plug at Frame 0.
+			const uint8_t activeGcMask = static_cast<uint8_t>(
+				g_activeHumanSlotMask.load(std::memory_order_acquire) &
+				g_gcSlotMask.load(std::memory_order_acquire));
+			if (activeGcMask != 0u)
+			{
+				for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
+				{
+					if (p < 8 && (activeGcMask & (1u << p)) != 0u)
+						ports[p] = GameCube::PadStatus::Neutral();
+					else
+						ports[p] = GameCube::PadStatus{};
+				}
+			}
+			return;
+		}
+		if (curState == State::InMatchRollback)
 		{
 			for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
 			{
@@ -2184,35 +2240,6 @@ namespace Smash4Online
 				         static_cast<uint32_t>(p) == g_activeLocalGcPort.load(std::memory_order_acquire))
 				{
 					g_lastPrimaryHoldCanonical.store(0u, std::memory_order_relaxed);
-				}
-				if (curState == State::LaunchingMatch)
-				{
-					ports[p].buttons = 0u;
-					ports[p].stickX = 128u;
-					ports[p].stickY = 128u;
-					ports[p].cStickX = 128u;
-					ports[p].cStickY = 128u;
-					ports[p].triggerL = 0u;
-					ports[p].triggerR = 0u;
-				}
-			}
-			if (curState == State::LaunchingMatch)
-			{
-				// Present identical connected-neutral HPAD port topology across all PCs during
-				// pre-Frame-0 MeleeScene load (State 0x60..0x63 -> State_Unpaused tick=1..12) so
-				// 1-controller vs 2-controller / VPAD PCs never diverge via ports[1] hot-plug at Frame 0.
-				const uint8_t activeGcMask = static_cast<uint8_t>(
-					g_activeHumanSlotMask.load(std::memory_order_acquire) &
-					g_gcSlotMask.load(std::memory_order_acquire));
-				if (activeGcMask != 0u)
-				{
-					for (int p = 0; p < static_cast<int>(GameCube::kNumPorts); ++p)
-					{
-						if (p < 8 && (activeGcMask & (1u << p)) != 0u)
-							ports[p] = GameCube::PadStatus::Neutral();
-						else
-							ports[p] = GameCube::PadStatus{};
-					}
 				}
 			}
 			return;

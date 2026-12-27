@@ -4,6 +4,7 @@
 //   2. libs/smash4_online host adapter contract + OnlineSession + Phase 4 replay/spectate + Vanilla GC policy
 //   3. WiiuNetAdapter 8-byte Smash4Pad crossplay wire packing/unpacking & loopback handshake
 
+#include "Cafe/HW/Latte/Renderer/Vulkan/LatteSmash4SyncPipelinePolicy.h"
 #include "Cafe/Online/ForGlory/ForGloryOnline.h"
 #define FORGLORY_WAVE03_WITH_HOST_ADAPTER 1
 #include "ForGloryWave03Tests.h"
@@ -1240,7 +1241,123 @@ int main()
 	// 11. Validate Wave 0.3 OfflineInputDelay, 2v2 Teams Room stage banning, and CemuVfsHost/CemuOverlayHost adapter.
 	ForGloryWave03Tests::RunPluginAndAdapterTests();
 
-	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed/Offline Delay, 2v2 StageBan, HostAdapter, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate)\n",
+	// 12. Validate LatteSmash4SyncPipelinePolicy (StreamOut + Smash 4 persistent offscreen color RTT sync guard).
+	{
+		using LatteSmash4SyncPipelinePolicy::IsSmash4SyncPipelineRequired;
+
+		// 12a. GPU StreamOut (VGT_STRMOUT_EN != 0) MUST compile synchronously unconditionally
+		// (both Smash 4 and non-Smash 4 titles, even on TV 1920x1080 with Z_ENABLE == true).
+		FG_CHECK(IsSmash4SyncPipelineRequired(1u, true,  0u, 1920u, 1080u, true,  true,  3000u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(1u, false, 0u, 1920u, 1080u, true,  true,  3000u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0xFu, false, 1u, 1280u, 720u, false, false, 64u,   false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(1u, true,  0u, 0u,    0u,    false, false, 512u,  false));
+
+		// 12b. Non-Smash 4 titles stay async whenever StreamOut is disabled.
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, false, 1u, 512u, 512u, false, false, 4u,   true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, false, 1u, 256u, 256u, true,  false, 6u,   true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, false, 1u, 128u, 128u, true,  true,  120u, true));
+
+		// 12c. Smash 4 2D persistent quad bake with depth attached and !Z_ENABLE compiles synchronously.
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 512u,  512u,  true, false, 3u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 512u,  512u,  true, false, 4u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 1024u, 1024u, true, false, 6u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true, false, 6u, false));
+		// Once numIndices > 6 on TV 1920x1080 with depth + !Z_ENABLE, stays async.
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true, false, 7u, true));
+
+		// 12d. Smash 4 <=1024x1024 offscreen color RTT bakes (Villager / fighter / Mii textures):
+		// - Without depth buffer: always sync (even large mesh/batched index counts, window off).
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 64u,   64u,   false, false, 120u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 256u,  256u,  false, true,  600u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 2u, 1024u, 1024u, false, false, 1200u, false));
+		// - With depth attached and !Z_ENABLE: always sync (even numIndices > 6, window off).
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 256u,  256u,  true,  false, 240u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 512u,  512u,  true,  false, 1024u, false));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 1024u, 1024u, true,  false, 2048u, false));
+		// - With depth attached and Z_ENABLE == true: sync ONLY when scene-load / Mii bake window is active.
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 256u,  256u,  true,  true,  900u, true));
+		FG_CHECK(IsSmash4SyncPipelineRequired(0u, true, 1u, 1024u, 1024u, true,  true,  900u, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 256u,  256u,  true,  true,  900u, false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1024u, 1024u, true,  true,  900u, false));
+		// - Depth-only shadow map (numColorBuffers == 0) stays async even during forceSyncWindow.
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 0u, 1024u, 1024u, true,  true,  900u, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 0u, 512u,  512u,  false, false, 900u, true));
+		// - Degenerate 0-extent FBO stays async when StreamOut is off.
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 0u,    512u,  false, false, 24u,  true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 512u,  0u,    false, false, 24u,  true));
+
+		// 12e. Negative proofs: TV 1920x1080, TV 1280x720, DRC 854x480, oversized (>1024),
+		// and 3D gameplay (Z_ENABLE == true) MUST stay async (even with forceSyncWindow == true!).
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true,  true,  6u,    false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true,  true,  6u,    true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true,  true,  3000u, false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, true,  true,  3000u, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1920u, 1080u, false, false, 24u,   true));
+
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1280u, 720u,  true,  true,  6u,    false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1280u, 720u,  true,  true,  6u,    true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1280u, 720u,  true,  true,  3000u, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1280u, 720u,  true,  false, 24u,   true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1280u, 720u,  false, false, 24u,   true));
+
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 854u,  480u,  true,  true,  6u,    false));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 854u,  480u,  true,  true,  6u,    true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 854u,  480u,  true,  true,  1500u, true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 854u,  480u,  true,  false, 24u,   true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 854u,  480u,  false, false, 24u,   true));
+
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1025u, 1024u, false, false, 24u,   true));
+		FG_CHECK(!IsSmash4SyncPipelineRequired(0u, true, 1u, 1024u, 1025u, false, false, 24u,   true));
+
+		// 12f. Exhaustive property check across representative matrix:
+		//   - StreamOut != 0 ALWAYS forces sync.
+		//   - Any 3D gameplay main viewport pass (TV 1920x1080, TV 1280x720, DRC 854x480 with Z_ENABLE==true
+		//     and StreamOut==0) NEVER forces sync regardless of numIndices or forceSyncWindow.
+		struct ViewportCase { uint32_t w; uint32_t h; bool isMainViewport; };
+		constexpr ViewportCase kViewports[] = {
+			{ 1920u, 1080u, true  },
+			{ 1280u, 720u,  true  },
+			{ 854u,  480u,  true  },
+			{ 1024u, 1024u, false },
+			{ 512u,  512u,  false },
+			{ 256u,  256u,  false },
+		};
+		constexpr uint32_t kIndexCounts[] = { 3u, 6u, 7u, 120u, 3000u };
+		for (uint32_t strm : { 0u, 1u })
+		{
+			for (bool isS4 : { false, true })
+			{
+				for (uint32_t numCb : { 0u, 1u, 2u })
+				{
+					for (const auto& vp : kViewports)
+					{
+						for (bool hasDepth : { false, true })
+						{
+							for (bool zEn : { false, true })
+							{
+								for (uint32_t idx : kIndexCounts)
+								{
+									for (bool forceWin : { false, true })
+									{
+										const bool sync = IsSmash4SyncPipelineRequired(
+											strm, isS4, numCb, vp.w, vp.h, hasDepth, zEn, idx, forceWin);
+										if (strm != 0u)
+											FG_CHECK(sync);
+										if (strm == 0u && !isS4)
+											FG_CHECK(!sync);
+										if (strm == 0u && vp.isMainViewport && hasDepth && zEn)
+											FG_CHECK(!sync);
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	std::printf("CemuForGloryPluginTest: ALL PASSED (%u hooks, Gems 1-4, SaveSanitizer, Persistence, Replay, 8B crossplay wire, IPC, MenuGuard, Auto/Fixed/Offline Delay, 2v2 StageBan, HostAdapter, CodeCaveArena, ModalQueue, StatusSnapshot, MiiSync, DeferredQueueGate, Smash4SyncPipelinePolicy)\n",
 		hooksInstalled);
 	return 0;
 }

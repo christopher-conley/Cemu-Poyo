@@ -33,6 +33,7 @@
 #if defined(FORGLORY_WAVE03_WITH_CORE_BACKEND)
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
 #endif
 
 namespace ForGloryWave03Tests
@@ -1010,6 +1011,24 @@ namespace ForGloryWave03Tests
 			W03_CHECK(v.actorSlot == 0 && !v.myTurn);
 			W03_CHECK(!CoreBackend::StageSetupAct(1u));
 			CoreBackend::StageSetupEnd();
+		}
+
+		// Regression test: Room CSS Lumen bitmask refresh sentinel (0xFFu) must force updates for
+		// BOTH 0->1 (OPEN->CLOSED) and 1->0 (CLOSED->OPEN) slot transitions so shrinking 4P->3P
+		// never leaves stale "PRESS START TO READY" prompts on Slot 4.
+		{
+			for (int s = 0; s < 4; ++s)
+			{
+				W03_CHECK(Smash4Online::ShouldRefreshRoomPanelSlot(false, 0xFFu, 0x0Fu, s));
+				W03_CHECK(Smash4Online::ShouldRefreshRoomPanelSlot(false, 0xFFu, 0x00u, s));
+				W03_CHECK(Smash4Online::ShouldRefreshRoomPanelSlot(true, 0x08u, 0x08u, s));
+			}
+			// Steady-state unchanged bit does not spuriously refresh; changed bit refreshes.
+			W03_CHECK(!Smash4Online::ShouldRefreshRoomPanelSlot(false, 0x08u, 0x08u, 3));
+			W03_CHECK(Smash4Online::ShouldRefreshRoomPanelSlot(false, 0x00u, 0x08u, 3));
+			W03_CHECK(Smash4Online::ShouldRefreshRoomPanelSlot(false, 0x08u, 0x00u, 3));
+			W03_CHECK(!Smash4Online::ShouldRefreshRoomPanelSlot(false, 0x08u, 0x08u, -1));
+			W03_CHECK(!Smash4Online::ShouldRefreshRoomPanelSlot(false, 0x08u, 0x08u, 4));
 		}
 
 		CoreBackend::Shutdown();

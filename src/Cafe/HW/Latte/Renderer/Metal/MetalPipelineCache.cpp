@@ -10,6 +10,9 @@
 #include "Cafe/HW/Latte/Core/LatteShaderCache.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
+#include "Cafe/CafeSystem.h"
+#include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteSmash4TangentFallback.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/LatteSmash4SyncPipelinePolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cemu/FileCache/FileCache.h"
 #include "Common/precompiled.h"
@@ -77,15 +80,44 @@ static void queuePipeline(MetalPipelineCompiler* v)
 
 // make a guess if a pipeline is not essential
 // non-essential means that skipping these drawcalls shouldn't lead to permanently corrupted graphics
-bool IsAsyncPipelineAllowed(const MetalAttachmentsInfo& attachmentsInfo, Vector2i extend, uint32 indexCount)
+bool IsAsyncPipelineAllowed(const MetalAttachmentsInfo& attachmentsInfo, Vector2i extend, uint32 indexCount, const LatteContextRegister& lcr)
 {
-	if (OnlinePlugin::ShouldForceSyncPipelineCompile())
+	const uint32_t vgtStrmoutEn = lcr.GetRawView()[mmVGT_STRMOUT_EN];
+	const bool hasDepthBuffer = attachmentsInfo.depthFormat != Latte::E_GX2SURFFMT::INVALID_FORMAT;
+	const bool zEnable = lcr.DB_DEPTH_CONTROL.get_Z_ENABLE();
+	uint32_t numColorBuffers = 0u;
+	for (uint32 i = 0; i < LATTE_NUM_COLOR_TARGET; ++i)
+	{
+		if (attachmentsInfo.colorFormats[i] != Latte::E_GX2SURFFMT::INVALID_FORMAT)
+			++numColorBuffers;
+	}
+	const uint32_t fboWidth = extend.x > 0 ? static_cast<uint32_t>(extend.x) : 0u;
+	const uint32_t fboHeight = extend.y > 0 ? static_cast<uint32_t>(extend.y) : 0u;
+	const bool isSmash4 = LatteSmash4TangentFallback::IsSmash4TitleId(CafeSystem::GetForegroundTitleId());
+	const bool forceSyncWindow = isSmash4 && OnlinePlugin::ShouldForceSyncPipelineCompile();
+
+	if (LatteSmash4SyncPipelinePolicy::IsSmash4SyncPipelineRequired(
+		    vgtStrmoutEn,
+		    isSmash4,
+		    numColorBuffers,
+		    fboWidth,
+		    fboHeight,
+		    hasDepthBuffer,
+		    zEnable,
+		    indexCount,
+		    forceSyncWindow))
 		return false;
+
+	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)
+	{
+		if (indexCount <= 6 && hasDepthBuffer && !zEnable)
+			return false;
+	}
 
 	if (extend.x == 1600 && extend.y == 1600)
 		return false; // Splatoon ink mechanics use 1600x1600 R8 and R8G8 framebuffers, this resolution is rare enough that we can just blacklist it globally
 
-	if (attachmentsInfo.depthFormat != Latte::E_GX2SURFFMT::INVALID_FORMAT)
+	if (hasDepthBuffer)
 		return true; // aggressive filter but seems to work well so far
 
 	// Color-only FBOs without a depth attachment are used for persistent 2D/atlas RTT bakes
@@ -128,7 +160,7 @@ PipelineObject* MetalPipelineCache::GetRenderPipelineState(const LatteFetchShade
 
     bool allowAsyncCompile = false;
     if (GetConfig().async_compile)
-		allowAsyncCompile = IsAsyncPipelineAllowed(activeAttachmentsInfo, extend, indexCount);
+		allowAsyncCompile = IsAsyncPipelineAllowed(activeAttachmentsInfo, extend, indexCount, lcr);
 
 	if (allowAsyncCompile)
 	{

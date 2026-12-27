@@ -9,6 +9,84 @@
 namespace Smash4Online::Detail
 {
 	static uint32_t g_sssPeerTimeoutFrames = 0u;
+	// INVARIANT-TIMING(3 seconds at 60fps grace past 0s turn timer before waiting peer aborts cleanly to CSS)
+	static constexpr uint32_t kSssPeerTimeoutGraceFrames = 180u;
+
+	static void PopStageSelectSceneToCssGuest(PoyoBridge::GuestHookContext& ctx, uint32_t seqThis) noexcept
+	{
+		if (g_hasPopScene && seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4u))
+		{
+			const uint32_t seqMgr = ReadBE32(seqThis);
+			if (seqMgr >= 0x10000000u)
+			{
+				const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4];
+				PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
+				if (g_hasStateStackReplaceTop)
+					PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 1u);
+				ctx.gpr[3] = sr3;
+				ctx.gpr[4] = sr4;
+			}
+		}
+	}
+
+	static void HandleSssPeerLeftToCss(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		CloseS4ssSocket();
+		g_inOnlineStageStrike.store(false, std::memory_order_release);
+		g_pendingEnterStageSelect.store(false, std::memory_order_release);
+		g_sssAnyonePicksActive.store(false, std::memory_order_release);
+		g_sssPendingRandomTrigger.store(false, std::memory_order_release);
+		uint32_t seqThis = 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			seqThis = g_seqSceneThis;
+			g_sssAnyonePicksCoord.Clear();
+			g_sssPageSyncCrdt.Clear();
+		}
+		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+			BrawlOnlineCore::StageSetupEnd();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::ClearRankedSssSet();
+#endif
+		ClearMsbtOverride("MmelRule_36");
+		ClearMsbtOverride("MmelStage_55");
+		DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/true);
+		PopStageSelectSceneToCssGuest(ctx, seqThis);
+	}
+
+	static void AbortStageStrikeOnPeerTimeoutToCss(PoyoBridge::GuestHookContext& ctx) noexcept
+	{
+		g_sssPeerTimeoutFrames = 0u;
+		CloseS4ssSocket();
+		g_inOnlineStageStrike.store(false, std::memory_order_release);
+		g_pendingEnterStageSelect.store(false, std::memory_order_release);
+		uint32_t seqThis = 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			seqThis = g_seqSceneThis;
+			g_hasPendingNetHandover = false;
+			g_pendingNetHandover = {};
+			g_hasActiveHandover = false;
+			g_activeHandover = {};
+			g_pendingReenterStageSelectAfterCss = false;
+			g_roomLocalReady = false;
+			g_onlineCssLock = false;
+			SetTransientCssErrorLocked("Opponent timed out during stage strike", 5);
+		}
+		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+		{
+			BrawlOnlineCore::StageSetupEnd();
+			BrawlOnlineCore::NotifyMatchSessionEnded();
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (IsForGloryMode())
+			ForGloryOnline::Extensions::ClearRankedSssSet();
+#endif
+		TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
+		cemuLog_log(LogType::Force, "[Smash4Online] Stage strike peer timeout (!myTurn, 0s + 3s grace) -> returning to CSS");
+		PopStageSelectSceneToCssGuest(ctx, seqThis);
+	}
 
 	bool Is4xmSssCompactHeader() noexcept
 	{
@@ -912,6 +990,11 @@ namespace Smash4Online::Detail
 				HideSssNativeChrome(ctx, sssThis, /*hideWholeBtnGroup=*/false);
 				if (PumpS4ssSocket())
 					g_sssPendingSfx.store(1, std::memory_order_release);
+				if (g_sssPeerLeftRemote.exchange(false, std::memory_order_acq_rel))
+				{
+					HandleSssPeerLeftToCss(ctx);
+					return PoyoBridge::GuestHookAction::Return;
+				}
 				if ((++g_s4ssFrameTick % 3u) == 0u)
 					SendS4ssPacket();
 				const auto ssNow = BrawlOnlineCore::StageSetupCurrent();
@@ -919,6 +1002,20 @@ namespace Smash4Online::Detail
 				{
 					FinishOnlineStageStrike(ssNow.decidedStage);
 					return PoyoBridge::GuestHookAction::RunOriginal;
+				}
+				// P0-2: Waiting peer never silently mutates Ranked SSS on 20s expiry; wait on
+				// acting peer's authoritative S4SS with bounded 3s grace before clean CSS abort.
+				if (ssNow.active && !ssNow.anyonePicks && !ssNow.myTurn && ssNow.seconds == 0)
+				{
+					if (++g_sssPeerTimeoutFrames >= kSssPeerTimeoutGraceFrames)
+					{
+						AbortStageStrikeOnPeerTimeoutToCss(ctx);
+						return PoyoBridge::GuestHookAction::Return;
+					}
+				}
+				else
+				{
+					g_sssPeerTimeoutFrames = 0u;
 				}
 			}
 			PoyoBridge::GuestHookAction extAct{};
@@ -949,36 +1046,7 @@ namespace Smash4Online::Detail
 
 		if (g_sssPeerLeftRemote.exchange(false, std::memory_order_acq_rel))
 		{
-			CloseS4ssSocket();
-			g_inOnlineStageStrike.store(false, std::memory_order_release);
-			g_pendingEnterStageSelect.store(false, std::memory_order_release);
-			g_sssAnyonePicksActive.store(false, std::memory_order_release);
-			g_sssPendingRandomTrigger.store(false, std::memory_order_release);
-			uint32_t seqThis = 0u;
-			{
-				std::lock_guard lk(g_mtx);
-				seqThis = g_seqSceneThis;
-				g_sssAnyonePicksCoord.Clear();
-				g_sssPageSyncCrdt.Clear();
-			}
-			if (BrawlOnlineCore::IsAvailable() && g_coreInited)
-				BrawlOnlineCore::StageSetupEnd();
-			ClearMsbtOverride("MmelRule_36");
-			ClearMsbtOverride("MmelStage_55");
-			DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/true);
-			if (g_hasPopScene && seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4u))
-			{
-				const uint32_t seqMgr = ReadBE32(seqThis);
-				if (seqMgr >= 0x10000000u)
-				{
-					const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4];
-					PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
-					if (g_hasStateStackReplaceTop)
-						PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 1u);
-					ctx.gpr[3] = sr3;
-					ctx.gpr[4] = sr4;
-				}
-			}
+			HandleSssPeerLeftToCss(ctx);
 			return PoyoBridge::GuestHookAction::Return;
 		}
 
@@ -1067,49 +1135,9 @@ namespace Smash4Online::Detail
 		}
 		else if (!ss.anyonePicks && !ss.myTurn && ss.seconds == 0)
 		{
-			if (++g_sssPeerTimeoutFrames >= 180u)
+			if (++g_sssPeerTimeoutFrames >= kSssPeerTimeoutGraceFrames)
 			{
-				g_sssPeerTimeoutFrames = 0u;
-				CloseS4ssSocket();
-				g_inOnlineStageStrike.store(false, std::memory_order_release);
-				g_pendingEnterStageSelect.store(false, std::memory_order_release);
-				uint32_t seqThis = 0u;
-				{
-					std::lock_guard lk(g_mtx);
-					seqThis = g_seqSceneThis;
-					g_hasPendingNetHandover = false;
-					g_pendingNetHandover = {};
-					g_hasActiveHandover = false;
-					g_activeHandover = {};
-					g_pendingReenterStageSelectAfterCss = false;
-					g_roomLocalReady = false;
-					g_onlineCssLock = false;
-					SetTransientCssErrorLocked("Opponent timed out during stage strike", 5);
-				}
-				if (BrawlOnlineCore::IsAvailable() && g_coreInited)
-				{
-					BrawlOnlineCore::StageSetupEnd();
-					BrawlOnlineCore::NotifyMatchSessionEnded();
-				}
-#if defined(ENABLE_4GLORY_PLUGIN)
-				if (IsForGloryMode())
-					ForGloryOnline::Extensions::ClearRankedSssSet();
-#endif
-				TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
-				cemuLog_log(LogType::Force, "[Smash4Online] Stage strike peer timeout (!myTurn, 0s + 3s grace) -> returning to CSS");
-				if (g_hasPopScene && seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4u))
-				{
-					const uint32_t seqMgr = ReadBE32(seqThis);
-					if (seqMgr >= 0x10000000u)
-					{
-						const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4];
-						PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
-						if (g_hasStateStackReplaceTop)
-							PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 1u);
-						ctx.gpr[3] = sr3;
-						ctx.gpr[4] = sr4;
-					}
-				}
+				AbortStageStrikeOnPeerTimeoutToCss(ctx);
 				return PoyoBridge::GuestHookAction::Return;
 			}
 		}

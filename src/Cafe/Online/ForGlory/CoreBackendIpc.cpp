@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 
 #include <picojson.h>
 
@@ -591,15 +592,53 @@ namespace ForGloryOnline::CoreBackend
 			const std::string queueName = getStr("queue");
 			const bool pairedFlag = getBool("paired", false);
 			const std::string modeStr = ToLowerAscii(getStr("mode"));
+			auto objectRequestsTeams = [](const picojson::object& rObj) -> bool {
+				auto checkObj = [](const picojson::object& o) -> bool {
+					for (const char* key : { "teams", "doubles", "teamBattle", "team_battle" })
+					{
+						if (auto it = o.find(key); it != o.end() && it->second.is<bool>() && it->second.get<bool>())
+							return true;
+					}
+					for (const char* key : { "mode", "format" })
+					{
+						if (auto it = o.find(key); it != o.end() && it->second.is<std::string>())
+						{
+							const std::string v = ToLowerAscii(TrimAscii(it->second.get<std::string>()));
+							if (v == "2v2" || v == "teams" || v == "doubles" || v == "doubles_2v2")
+								return true;
+						}
+					}
+					return false;
+				};
+				if (checkObj(rObj))
+					return true;
+				if (auto rit = rObj.find("rules"); rit != rObj.end() && rit->second.is<picojson::object>())
+				{
+					if (checkObj(rit->second.get<picojson::object>()))
+						return true;
+				}
+				return false;
+			};
+			bool rulesetDataRequestsTeams = false;
+			if (auto rdit = obj.find("rulesetData"); rdit != obj.end() && rdit->second.is<picojson::object>())
+				rulesetDataRequestsTeams = objectRequestsTeams(rdit->second.get<picojson::object>());
+			if (!rulesetDataRequestsTeams)
+			{
+				if (auto rit = obj.find("ruleset"); rit != obj.end() && rit->second.is<picojson::object>())
+					rulesetDataRequestsTeams = objectRequestsTeams(rit->second.get<picojson::object>());
+			}
 			const bool teamsRequested = getBool("teams", false) || getBool("doubles", false) ||
-			                            getBool("teamBattle", false) ||
-			                            modeStr == "2v2" || modeStr == "teams" || modeStr == "doubles";
+			                            getBool("teamBattle", false) || getBool("team_battle", false) ||
+			                            modeStr == "2v2" || modeStr == "teams" || modeStr == "doubles" ||
+			                            rulesetDataRequestsTeams;
 			const bool teamAttackRequested = getBool("teamAttack", true);
 			const uint8_t defaultMaxPlayers = teamsRequested ? 4u : 2u;
 			uint8_t maxPlayers = std::clamp<uint8_t>(
 				getU8("maxPlayers", getU8("max_players", defaultMaxPlayers)), 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
 			if (teamsRequested && maxPlayers < 4u)
 				maxPlayers = 4u;
+			if (teamsRequested && (maxPlayers % 2u) != 0u)
+				maxPlayers = std::min<uint8_t>(static_cast<uint8_t>(maxPlayers + 1u), static_cast<uint8_t>(wiiunet::kMaxPlayers));
 			const uint8_t defaultMinPlayers = (maxPlayers > 4u)
 				? maxPlayers
 				: (teamsRequested ? 4u : 2u);
@@ -614,8 +653,6 @@ namespace ForGloryOnline::CoreBackend
 			const JoinRoomIpcPlan plan = ClassifyJoinRoomIpcPayload(
 				kind, action, code, connectCode, queueName, pairedFlag);
 
-			(void)g_mmSock.EnsureOpen();
-			ConfigureMmClientLocked();
 			std::string err;
 			bool ok = false;
 
@@ -624,9 +661,21 @@ namespace ForGloryOnline::CoreBackend
 				std::string roomCode = plan.code;
 				if (roomCode.empty())
 					roomCode = smash4_online::generate_room_code(MonotonicNowMs() ^ g_clientId);
+				g_handoverConsumed = false;
+				g_hasStoredAssignment = false;
+				g_hasStoredHandoverPlan = false;
+				g_sharedMmGameplayPort = 0u;
+				(void)g_mmSock.EnsureOpen();
+				PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
 				if (g_mmClient.state() != smash4_online::MatchmakingState::kIdle)
 					g_mmClient.reset();
 				ConfigureMmClientLocked();
+				{
+					smash4_online::MatchmakingClientConfig rcfg = g_mmClient.config();
+					rcfg.teams_enabled = teamsRequested;
+					rcfg.preferred_team_id = teamsRequested ? 0u : smash4_online::kMatchNoTeam;
+					g_mmClient.configure(rcfg);
+				}
 				g_directAutoCreatePending = false;
 				g_activeDirectCode.clear();
 				const uint8_t roomCapacity = std::clamp<uint8_t>(maxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
@@ -709,9 +758,21 @@ namespace ForGloryOnline::CoreBackend
 				std::string norm;
 				if (!smash4_online::normalize_room_code(plan.code, norm))
 					norm = plan.code;
+				g_handoverConsumed = false;
+				g_hasStoredAssignment = false;
+				g_hasStoredHandoverPlan = false;
+				g_sharedMmGameplayPort = 0u;
+				(void)g_mmSock.EnsureOpen();
+				PrepareNatAndIpv6ForMmLocked(NatTraversal::kPreMmNatHeadstartMs);
 				if (g_mmClient.state() != smash4_online::MatchmakingState::kIdle)
 					g_mmClient.reset();
 				ConfigureMmClientLocked();
+				{
+					smash4_online::MatchmakingClientConfig rcfg = g_mmClient.config();
+					rcfg.teams_enabled = teamsRequested;
+					rcfg.preferred_team_id = smash4_online::kMatchNoTeam;
+					g_mmClient.configure(rcfg);
+				}
 				g_directAutoCreatePending = false;
 				g_activeDirectCode.clear();
 				g_ipcAutoStartRoomHost = false;

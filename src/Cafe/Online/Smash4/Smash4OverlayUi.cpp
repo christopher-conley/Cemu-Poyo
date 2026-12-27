@@ -579,14 +579,32 @@ namespace
 		{
 			// Physical keyboard support
 			ImGuiIO& io = ImGui::GetIO();
-			for (int n = 0; n < io.InputQueueCharacters.Size; ++n)
+			const bool ctrlMod = io.KeyCtrl || io.KeySuper;
+			if (!io.KeyCtrl && !io.KeyAlt && !io.KeySuper)
 			{
-				const unsigned int ch = io.InputQueueCharacters[n];
-				if (ch >= 0x20u && ch < 0x7Fu)
-					Smash4Online::KeypadAppendChar(static_cast<char>(ch));
+				for (int n = 0; n < io.InputQueueCharacters.Size; ++n)
+				{
+					const unsigned int ch = io.InputQueueCharacters[n];
+					if (ch >= 0x20u && ch < 0x7Fu)
+						Smash4Online::KeypadAppendChar(static_cast<char>(ch));
+				}
+			}
+			if (ctrlMod && ImGui::IsKeyPressed(ImGuiKey_V, false))
+			{
+				Smash4Online::KeypadPasteText(ImGui::GetClipboardText());
+			}
+			if (ctrlMod && ImGui::IsKeyPressed(ImGuiKey_C, false))
+			{
+				if (!s4.keypadText.empty())
+					ImGui::SetClipboardText(s4.keypadText.c_str());
 			}
 			if (ImGui::IsKeyPressed(ImGuiKey_Backspace))
-				Smash4Online::KeypadBackspace();
+			{
+				if (ctrlMod)
+					Smash4Online::KeypadClear();
+				else
+					Smash4Online::KeypadBackspace();
+			}
 			if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
 				Smash4Online::SubmitCodePrompt(s4.keypadText);
 			if (ImGui::IsKeyPressed(ImGuiKey_Tab))
@@ -837,10 +855,22 @@ namespace
 	void RenderInteractiveChat(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4,
 	                           float dpiScale, float topLeftPingRightPx)
 	{
+		static bool s_wasKeypadTyping = false;
 		if (s4.codePrompt != Smash4Online::CodePromptKind::None)
 		{
-			WindowSystem::GetWindowInfo().chat_typing.store(false, std::memory_order_release);
+			const bool isKeypadPrompt =
+				s4.codePrompt == Smash4Online::CodePromptKind::DirectConnectCode ||
+				s4.codePrompt == Smash4Online::CodePromptKind::JoinRoomCode ||
+				s4.codePrompt == Smash4Online::CodePromptKind::RulesetCode;
+			s_wasKeypadTyping = isKeypadPrompt;
+			WindowSystem::GetWindowInfo().chat_typing.store(isKeypadPrompt, std::memory_order_release);
 			return;
+		}
+		if (s_wasKeypadTyping)
+		{
+			s_wasKeypadTyping = false;
+			if (!ForGloryOnline::OnlineChatUi::IsTyping())
+				WindowSystem::GetWindowInfo().chat_typing.store(false, std::memory_order_release);
 		}
 
 		// Skip entirely when chat and QuickChat are inactive and window is already hidden.
@@ -1543,7 +1573,10 @@ namespace
 		const float tw = std::min(v.gw * 0.56f, tsz.x + padX * 2.0f + 4.0f * v.sc);
 		const float th = toastSz + 14.0f * v.sc;
 		const float tx0 = std::round(v.px(0.50f) - tw * 0.5f);
-		const float ty0 = std::round(v.py(0.032f));
+		// On CSS, anchor cleanly in the open horizontal band below "PRESS START TO READY" (~0.765)
+		// and above player nameplates (~0.875) so wide toasts never collide with the native Stock
+		// header bar, READY TO FIGHT! banner, or Slot 2/3 controller prompt icons.
+		const float ty0 = s4.onOnlineCss ? std::round(v.py(0.805f)) : std::round(v.py(0.032f));
 		const float rad = th * 0.5f;
 
 		AddTranslucentCard(v.dl, ImVec2(tx0, ty0), ImVec2(tx0 + tw, ty0 + th), rad, v.sc,
@@ -1835,6 +1868,7 @@ namespace
 
 void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize, float fontSize)
 {
+	ForGloryOnline::OnlineChatUi::EnsureClipboardInstalled();
 	Smash4Theme::RequestLoad();
 	ImFont* baseFont = ImGui_GetFont(fontSize);
 	if (!baseFont)
@@ -1885,6 +1919,32 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	ImGui::PopFont();
 
 	RenderInteractiveChat(v, s4, dpiScale, topLeftPingRightPx);
+
+	// Allow Ctrl+C on Online CSS (outside Keypad & Chat typing) to copy the active Room Code
+	// or own Connect Code with a brief confirmation toast.
+	if (s4.onOnlineCss &&
+	    s4.codePrompt == Smash4Online::CodePromptKind::None &&
+	    !ForGloryOnline::OnlineChatUi::IsTyping())
+	{
+		const ImGuiIO& io = ImGui::GetIO();
+		if ((io.KeyCtrl || io.KeySuper) && ImGui::IsKeyPressed(ImGuiKey_C, false))
+		{
+			if (s4.inRoomMode && !s4.roomSnapshot.code.empty())
+			{
+				ImGui::SetClipboardText(s4.roomSnapshot.code.c_str());
+				const bool hideCode = s4.roomSnapshot.inviteOnly ||
+					s4.roomSnapshot.visibility == BrawlOnlineCore::RoomVisibility::Invite;
+				Smash4Online::SetRoomRulesToast(
+					hideCode ? "Copied room code (Invite)" : ("Copied room code " + s4.roomSnapshot.code),
+					2);
+			}
+			else if (!s4.inRoomMode && !s4.connectCode.empty())
+			{
+				ImGui::SetClipboardText(s4.connectCode.c_str());
+				Smash4Online::SetRoomRulesToast("Copied connect code " + s4.connectCode, 2);
+			}
+		}
+	}
 
 	ImGui::PushFont(v.med);
 

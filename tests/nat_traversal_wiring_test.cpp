@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <regex>
 #include <string>
@@ -227,8 +228,37 @@ namespace
 		wiiunet::udp::UdpSock sock = wiiunet::udp::kBadSock;
 		uint16_t port = 0u;
 		std::atomic<bool> stop{ false };
+		std::atomic<bool> holdReplies{ false };
 		std::atomic<int> rxRequests{ 0 };
+		std::mutex heldMtx;
+		std::vector<sockaddr_in6> heldRequesters;
 		std::thread worker;
+
+		void FlushHeldReplies()
+		{
+			holdReplies.store(false, std::memory_order_release);
+			std::vector<sockaddr_in6> pending;
+			{
+				std::lock_guard lk(heldMtx);
+				pending.swap(heldRequesters);
+			}
+			for (const auto& from : pending)
+			{
+				wiiunet::Ipv6Endpoint seen{};
+				std::memcpy(seen.addr.data(), &from.sin6_addr, 16u);
+				seen.port = ntohs(from.sin6_port);
+				seen.valid = true;
+				std::array<uint8_t, wiiunet::kProbe6ReplyLen> reply{};
+				if (wiiunet::encode_probe6_reply(seen, reply) && sock != wiiunet::udp::kBadSock)
+				{
+					(void)::sendto(
+						sock, reinterpret_cast<const char*>(reply.data()),
+						static_cast<int>(reply.size()), 0,
+						reinterpret_cast<const sockaddr*>(&from),
+						static_cast<wiiunet::udp::SockLen>(sizeof(from)));
+				}
+			}
+		}
 
 		bool Start()
 		{
@@ -275,6 +305,12 @@ namespace
 					if (!wiiunet::decode_probe6_request(buf, static_cast<size_t>(n), token))
 						continue;
 					rxRequests.fetch_add(1, std::memory_order_relaxed);
+					if (holdReplies.load(std::memory_order_acquire))
+					{
+						std::lock_guard lk(heldMtx);
+						heldRequesters.push_back(from);
+						continue;
+					}
 					wiiunet::Ipv6Endpoint seen{};
 					std::memcpy(seen.addr.data(), &from.sin6_addr, 16u);
 					seen.port = ntohs(from.sin6_port);
@@ -1596,6 +1632,194 @@ namespace
 		mgr.Shutdown();
 		std::printf("  [PASS] 8. ConnectOrder failed-connect P2P order reversal (#990)\n");
 	}
+
+	// 9. v0.3.18 Public Room vs Direct P2P/IPv6 Parity (#380 Bug A):
+	//    (a) Launcher CreateRoom / JoinRoom IPC runs PrepareNatAndIpv6ForMmLocked before SM4M send.
+	//    (b) NotifyMatchSessionEnded(keepRoom=true) re-arms Probe6 and waits via PrepareNatAndIpv6ForMmLocked
+	//        before sending Game-2 RoomJoin so local_ipv6 is populated on Game 2+.
+	//    (c) Late Probe6 valid transition while kInRoom && !g_handoverConsumed emits one idempotent
+	//        RoomJoin refresh carrying local_ipv6 without clobbering g_mmClient room confirmation.
+	void TestV0318RoomIpcAndRematchNatIpv6Parity()
+	{
+		using namespace ForGloryOnline::CoreBackend::NatTraversal;
+		namespace Detail = ForGloryOnline::CoreBackend::Detail;
+
+		MockProbe6Server probe6Srv;
+		if (!probe6Srv.Start())
+		{
+			std::printf("  [SKIP] 9. OS has no IPv6 loopback support\n");
+			return;
+		}
+
+		wiiunet::udp::ensure_wsa();
+		wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		NAT_CHECK(mockMm != wiiunet::udp::kBadSock);
+		wiiunet::udp::set_nonblocking(mockMm);
+		sockaddr_in mmAddr{};
+		mmAddr.sin_family = AF_INET;
+		mmAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		mmAddr.sin_port = 0;
+		NAT_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&mmAddr), sizeof(mmAddr)) == 0);
+		wiiunet::udp::SockLen mmLen = sizeof(mmAddr);
+		NAT_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&mmAddr), &mmLen) == 0);
+		const uint16_t mmPort = ntohs(mmAddr.sin_port);
+
+		const std::string p6PortStr = std::to_string(probe6Srv.port);
+		ScopedEnvOverride envP6Host("FORGLORY_PROBE6_HOST", "::1");
+		ScopedEnvOverride envP6Port("FORGLORY_PROBE6_PORT", p6PortStr.c_str());
+
+		const auto tmpDir = std::filesystem::temp_directory_path() / "cemu_nat_traversal_wiring_test_9";
+		std::error_code ec;
+		std::filesystem::remove_all(tmpDir, ec);
+		std::filesystem::create_directories(tmpDir, ec);
+
+		ForGloryOnline::CoreBackend::SetActive(true);
+		ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+			smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+		ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", mmPort, "https://4glory.gg");
+
+		auto recvNextMm = [&](smash4_online::MmMsgType wantType, smash4_online::MmPacket& outPkt, sockaddr_in& outFrom) -> bool {
+			uint8_t rxBuf[2048]{};
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				wiiunet::udp::SockLen fl = sizeof(outFrom);
+				const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
+				                         reinterpret_cast<sockaddr*>(&outFrom), &fl);
+				if (n > 0 && smash4_online::decode_mm_packet(rxBuf, static_cast<size_t>(n), outPkt) &&
+				    outPkt.type == wantType)
+				{
+					return true;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return false;
+		};
+
+		// (a) Launcher CreateRoom IPC MUST run PrepareNatAndIpv6ForMmLocked and send valid local_ipv6!
+		{
+			std::ofstream jf(tmpDir / "join-room.json", std::ios::binary | std::ios::trunc);
+			jf << R"({"id":"nat9-create","kind":"room","action":"create","code":"NAT9RM","public":true})";
+		}
+		ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+
+		smash4_online::MmPacket createPkt{};
+		sockaddr_in cliAddr{};
+		NAT_CHECK(recvNextMm(smash4_online::MmMsgType::kRoomCreate, createPkt, cliAddr));
+		NAT_CHECK(createPkt.room_code == "NAT9RM");
+		NAT_CHECK(createPkt.local_port == ntohs(cliAddr.sin_port));
+		NAT_CHECK((createPkt.flags & smash4_online::kMmFlagHasIpv6) != 0u);
+		NAT_CHECK(createPkt.local_ipv6.valid && createPkt.local_ipv6.port != 0u);
+
+		// Confirm room with RoomReply, then simulate Match 1 IPv6 release + NotifyMatchSessionEnded (keepRoom=true).
+		{
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.local_slot = 0u;
+			rep.current_players = 2u;
+			rep.max_players = 2u;
+			rep.room_code = "NAT9RM";
+			std::vector<uint8_t> wire;
+			NAT_CHECK(smash4_online::encode_mm_packet(rep, wire));
+			(void)::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			               reinterpret_cast<const sockaddr*>(&cliAddr), static_cast<wiiunet::udp::SockLen>(sizeof(cliAddr)));
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		ForGloryOnline::CoreBackend::GameAliveBeat();
+
+		// Release Match 1 IPv6 probe socket as WiiuNetCoreTransport::Start() does before Game 1.
+		const auto v6Game1 = GlobalNatTraversal().ReleaseIpv6PortForBind();
+		NAT_CHECK(v6Game1.externalPort6 != 0u);
+
+		// (b) NotifyMatchSessionEnded with keepRoom=true MUST re-arm Probe6 + wait + send Game-2 RoomJoin with valid local_ipv6!
+		ForGloryOnline::CoreBackend::NotifyMatchSessionEnded();
+		smash4_online::MmPacket rejoinPkt{};
+		sockaddr_in cliAddr2{};
+		NAT_CHECK(recvNextMm(smash4_online::MmMsgType::kRoomJoin, rejoinPkt, cliAddr2));
+		NAT_CHECK(rejoinPkt.room_code == "NAT9RM");
+		NAT_CHECK(rejoinPkt.local_port == ntohs(cliAddr2.sin_port));
+		NAT_CHECK((rejoinPkt.flags & smash4_online::kMmFlagHasIpv6) != 0u);
+		NAT_CHECK(rejoinPkt.local_ipv6.valid && rejoinPkt.local_ipv6.port != 0u);
+
+		// (b2) RoomNotifyReturnedToLobby when unconfirmed MUST also re-arm Probe6 & clear stale port before join_room!
+		(void)GlobalNatTraversal().ReleaseIpv6PortForBind();
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			Detail::g_mmClient.reset();
+			Detail::g_sharedMmGameplayPort = 12345u;
+			Detail::g_mmSock.Close();
+		}
+		ForGloryOnline::CoreBackend::RoomNotifyReturnedToLobby();
+		smash4_online::MmPacket lobbyRetPkt{};
+		sockaddr_in cliAddr2b{};
+		NAT_CHECK(recvNextMm(smash4_online::MmMsgType::kRoomJoin, lobbyRetPkt, cliAddr2b));
+		NAT_CHECK(lobbyRetPkt.room_code == "NAT9RM");
+		NAT_CHECK(lobbyRetPkt.local_port == ntohs(cliAddr2b.sin_port));
+		NAT_CHECK(lobbyRetPkt.local_port != 12345u);
+		NAT_CHECK((lobbyRetPkt.flags & smash4_online::kMmFlagHasIpv6) != 0u);
+		NAT_CHECK(lobbyRetPkt.local_ipv6.valid && lobbyRetPkt.local_ipv6.port != 0u);
+
+		// (c) Late Probe6 valid transition while confirmed kInRoom && !g_handoverConsumed emits idempotent RoomJoin refresh!
+		ForGloryOnline::CoreBackend::RoomLeave();
+		// Drain any RoomLeave datagram.
+		{
+			uint8_t drain[512]{};
+			sockaddr_in dfrom{};
+			wiiunet::udp::SockLen dlen = sizeof(dfrom);
+			while (::recvfrom(mockMm, reinterpret_cast<char*>(drain), sizeof(drain), 0,
+			                  reinterpret_cast<sockaddr*>(&dfrom), &dlen) > 0) {}
+		}
+
+		// Hold Probe6 replies while creating a fresh room so RoomCreate goes out without local_ipv6.
+		probe6Srv.holdReplies.store(true, std::memory_order_release);
+		(void)GlobalNatTraversal().ReleaseIpv6PortForBind();
+		NAT_CHECK(ForGloryOnline::CoreBackend::RoomCreate(/*isPublic=*/true, /*teams=*/false));
+		smash4_online::MmPacket lateCreate{};
+		sockaddr_in cliAddr3{};
+		NAT_CHECK(recvNextMm(smash4_online::MmMsgType::kRoomCreate, lateCreate, cliAddr3));
+		NAT_CHECK(!lateCreate.local_ipv6.valid);
+
+		// Confirm room with RoomReply(Ok, cur=1, max=2).
+		{
+			smash4_online::MmPacket rep{};
+			rep.type = smash4_online::MmMsgType::kRoomReply;
+			rep.status = smash4_online::MatchmakingError::kOk;
+			rep.local_slot = 0u;
+			rep.current_players = 1u;
+			rep.max_players = 2u;
+			rep.room_code = lateCreate.room_code;
+			std::vector<uint8_t> wire;
+			NAT_CHECK(smash4_online::encode_mm_packet(rep, wire));
+			(void)::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+			               reinterpret_cast<const sockaddr*>(&cliAddr3), static_cast<wiiunet::udp::SockLen>(sizeof(cliAddr3)));
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		ForGloryOnline::CoreBackend::GameAliveBeat();
+
+		// Release the delayed SM46 Probe6 reply now -> next GameAliveBeat MUST emit idempotent RoomJoin with local_ipv6!
+		probe6Srv.FlushHeldReplies();
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		ForGloryOnline::CoreBackend::GameAliveBeat();
+
+		smash4_online::MmPacket refreshPkt{};
+		sockaddr_in cliAddr4{};
+		NAT_CHECK(recvNextMm(smash4_online::MmMsgType::kRoomJoin, refreshPkt, cliAddr4));
+		NAT_CHECK(refreshPkt.room_code == lateCreate.room_code);
+		NAT_CHECK((refreshPkt.flags & smash4_online::kMmFlagHasIpv6) != 0u);
+		NAT_CHECK(refreshPkt.local_ipv6.valid && refreshPkt.local_ipv6.port != 0u);
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			NAT_CHECK(Detail::g_mmClient.room_current_players() == 1u);
+		}
+
+		ForGloryOnline::CoreBackend::Shutdown();
+		ForGloryOnline::CoreBackend::SetActive(false);
+		wiiunet::udp::close_sock(mockMm);
+		probe6Srv.Stop();
+		std::filesystem::remove_all(tmpDir, ec);
+		std::printf("  [PASS] 9. v0.3.18 Public-Room IPC, Game-2+ Rematch & Late Probe6 IPv6 Refresh Parity\n");
+	}
 } // namespace
 
 int main()
@@ -1609,6 +1833,7 @@ int main()
 	TestRelayOnlyPrivacyAndAutoDirectRouteTelemetry();
 	TestCoreBackendMatchmakingNatAndIpv6Lifecycle();
 	TestConnectOrderReversalAndFailureTracking();
+	TestV0318RoomIpcAndRematchNatIpv6Parity();
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "CemuNatTraversalWiringTest FAILED (%d failures)\n", g_failures);

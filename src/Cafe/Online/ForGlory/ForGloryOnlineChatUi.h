@@ -157,6 +157,9 @@ namespace ForGloryOnline::OnlineChatUi
 	bool IsDisabled() noexcept;
 	void SetDisabledForTest(bool disabled) noexcept;
 
+	// Install Win32 clipboard callbacks onto the current ImGuiIO context if not yet wired.
+	void EnsureClipboardInstalled() noexcept;
+
 	// Render interactive Chat (T) window and Quick-Chat compass for this ImGui frame.
 	void Display(const FrameInput& frame);
 

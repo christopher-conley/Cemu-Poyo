@@ -4390,7 +4390,7 @@ namespace
 		BFG_CHECK(!Smash4Online::ShouldReplayStageOnDesync(true, false, true, 0u, false, 0u)); // Free-Play Room -> CSS
 		BFG_CHECK(Smash4Online::ShouldReplayStageOnDesync(true, true, false, 0u, false, 0u));  // Ranked -> replay
 		BFG_CHECK(Smash4Online::ShouldReplayStageOnDesync(true, false, true, 3u, false, 0u));  // Bo3 Room -> replay
-		BFG_CHECK(Smash4Online::ShouldReplayStageOnDesync(true, false, true, 0u, true, 0u));   // Active StageSetup -> replay
+		BFG_CHECK(!Smash4Online::ShouldReplayStageOnDesync(true, false, true, 0u, true, 0u));  // Free-Play Room w/ StageSetup -> CSS (0.3.18 P0-1)
 		BFG_CHECK(!Smash4Online::ShouldReplayStageOnDesync(true, true, false, 0u, true, 3u));  // Max retries hit -> stop
 
 		// 23e. Room Guest S4CP character-pick negotiation.
@@ -13036,13 +13036,21 @@ namespace
 			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/2u, 0xFFu, 4u, true, false);
 			BFG_CHECK(st.effectiveIdx == 2u && st.nextRememberedIdx == 2u && st.writeToGuestSlot);
 
-			// Next frame while still holding coin in hand: retail zeroes slot again -> STILL preserved at 2!
-			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/2u, 0xFFu, 0xFFu, true, true);
-			BFG_CHECK(st.effectiveIdx == 2u && st.nextRememberedIdx == 2u && st.writeToGuestSlot);
+			// Steady frame while holding coin with preserved value still in slot -> stays at 2!
+			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/2u, /*rem=*/2u, 0xFFu, 0xFFu, true, true);
+			BFG_CHECK(st.effectiveIdx == 2u && st.nextRememberedIdx == 2u && !st.writeToGuestSlot);
 
 			// Player drops coin onto Fox (10): retail resets entry92[0]=0 -> restored to 2!
 			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/2u, 10u, 0xFFu, false, true);
 			BFG_CHECK(st.effectiveIdx == 2u && st.nextRememberedIdx == 2u && st.writeToGuestSlot);
+
+			// Direct fighter swap (Fox 10 -> Mario 4) with retail zeroing -> restored to 1 (10% -> 10%)!
+			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/1u, 4u, 10u, false, false);
+			BFG_CHECK(st.effectiveIdx == 1u && st.nextRememberedIdx == 1u && st.writeToGuestSlot);
+
+			// Bug #199: Steady-state coinHeld == true dialing 10% -> 0% MUST stick at 0% (no snap-back)!
+			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/1u, 0xFFu, 0xFFu, true, true);
+			BFG_CHECK(st.effectiveIdx == 0u && st.nextRememberedIdx == 0u && !st.writeToGuestSlot);
 
 			// Player intentionally dials handicap back down to 0% while staying on Fox (no coin/fighter change)!
 			st = ResolveRoomCssHandicapStep(true, hcOn, /*live=*/0u, /*rem=*/2u, 10u, 10u, false, false);
@@ -13073,16 +13081,20 @@ namespace
 			using namespace smash4_online;
 			using namespace smash4_online::plugins;
 
-			// (a) 4xM 1.8.2 built-in: Queue config stays 0% (INV-S2.8), Room default resolves {2, 30}.
+			// (a) 4xM 1.8.2 built-in (#199): Room default resolves {2, 80}, Direct stays clamped to {2, 30},
+			//     and Queue config stays {0, 0} (INV-S2.8).
 			const auto fourXm = ModRulesetConfig::four_xm_182();
 			uint8_t rmMode = 0u;
 			uint16_t rmMax = 0u;
 			fourXm.resolve_room_default_handicap(rmMode, rmMax);
-			BFG_CHECK(rmMode == 2u && rmMax == 30u);
+			BFG_CHECK(rmMode == 2u && rmMax == 80u);
 			const auto fourXmRoomPol = ResolveEffectiveRoomHandicapPolicy(
 				/*hasHostOverride=*/false, /*roomHc=*/false, /*roomMax=*/0u,
 				/*hasExplicitRulesetHandicap=*/false, /*modAllows=*/(rmMode == 2u), /*modMaxPct=*/rmMax);
-			BFG_CHECK(fourXmRoomPol.handicapMode == 2u && fourXmRoomPol.maxHandicapPct == 30u);
+			BFG_CHECK(fourXmRoomPol.handicapMode == 2u && fourXmRoomPol.maxHandicapPct == 80u);
+			const auto fourXmDirectPol = ResolveEffectiveHandicapPolicy(
+				BrawlOnlineCore::SearchMode::Direct, /*inRoom=*/false, /*modOrRulesetEnabled=*/(rmMode == 2u), rmMax);
+			BFG_CHECK(fourXmDirectPol.handicapMode == 2u && fourXmDirectPol.maxHandicapPct == 30u);
 
 			// (b) 4xM Ranked / Unranked / Twos queues STILL resolve strictly {0, 0}!
 			const bool queueModAllows = (fourXm.handicap_mode == 2u);
@@ -13341,6 +13353,433 @@ namespace
 
 		std::printf("  [PASS] Suite 57: v0.3.17 Final Fixes (4xM Room Handicap, In-Game Maintenance, Ranked LRAS Ban & Window-Close Leave)\n");
 	}
+
+	void TestV0318RoomRoutingParityDynamicTeamsAndDirectRematch()
+	{
+		namespace Detail = ForGloryOnline::CoreBackend::Detail;
+
+		// 1. Direct 1v1 rematch MUST enter Stage Select (only Unranked skips Stage Strike on paired rematch).
+		{
+			BFG_CHECK(!Detail::ShouldSkipPairedRematchStageStrike(BrawlOnlineCore::SearchMode::Direct));
+			BFG_CHECK(Detail::ShouldSkipPairedRematchStageStrike(BrawlOnlineCore::SearchMode::Unranked));
+			BFG_CHECK(!Detail::ShouldSkipPairedRematchStageStrike(BrawlOnlineCore::SearchMode::Ranked));
+			BFG_CHECK(!Detail::ShouldSkipPairedRematchStageStrike(BrawlOnlineCore::SearchMode::Teams));
+		}
+
+		// 2. Bug C: BuildPreMatchRelayConfig + real loopback RelayClient binds ho.localPort externally
+		//    while the pre-match bridge socket binds ephemeral 0u (never squatting on ho.localPort!).
+		{
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock probeSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(probeSock != wiiunet::udp::kBadSock);
+			sockaddr_in probeAddr{};
+			probeAddr.sin_family = AF_INET;
+			probeAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			probeAddr.sin_port = 0;
+			BFG_CHECK(::bind(probeSock, reinterpret_cast<const sockaddr*>(&probeAddr), sizeof(probeAddr)) == 0);
+			wiiunet::udp::SockLen probeLen = static_cast<wiiunet::udp::SockLen>(sizeof(probeAddr));
+			BFG_CHECK(::getsockname(probeSock, reinterpret_cast<sockaddr*>(&probeAddr), &probeLen) == 0);
+			const uint16_t reservedPort = ntohs(probeAddr.sin_port);
+			BFG_CHECK(reservedPort != 0u);
+			wiiunet::udp::close_sock(probeSock);
+
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "r-ABC123";
+			ho.mode = BrawlOnlineCore::SearchMode::Teams;
+			ho.localSlot = 0;
+			ho.localPort = reservedPort;
+			ho.relayHost = "127.0.0.1";
+			ho.relayPort = 43299u;
+			ho.relayRoomId = 88412u;
+			ho.relayToken = 0x1122334455667788ull;
+			ho.connectToken = 0x8877665544332211ull;
+			ho.relayOnly = false;
+			BrawlOnlineCore::MatchedPlayer p0{};
+			p0.slot = 0;
+			p0.isLocal = true;
+			p0.endpointIp = "198.51.100.10";
+			p0.endpointPort = 54321u;
+			BrawlOnlineCore::MatchedPlayer p1{};
+			p1.slot = 1;
+			p1.isLocal = false;
+			p1.endpointIp = "127.0.0.1";
+			p1.endpointPort = 54322u;
+			ho.players = { p0, p1 };
+
+			const wiiunet::RelayConfig rcfg = Detail::BuildPreMatchRelayConfig(ho, 0u, {});
+			BFG_CHECK(rcfg.external_port == reservedPort);
+			BFG_CHECK(rcfg.bind_host == "127.0.0.1");
+			BFG_CHECK(rcfg.match_id == 88412u);
+			BFG_CHECK(rcfg.mm_observed_port == 54321u);
+			BFG_CHECK(rcfg.mm_observed_ipv4_be != 0u);
+			BFG_CHECK(rcfg.enable_low_ttl_opener);
+			BFG_CHECK(rcfg.enable_low_port_punch);
+			BFG_CHECK(rcfg.enable_port_stride_prediction);
+			BFG_CHECK(rcfg.direct_prefer_ms == 500u);
+			BFG_CHECK(rcfg.policy == wiiunet::RelayPolicy::kAuto);
+
+			// Open loopback local bridge socket on 0u (ephemeral) and RelayClient on ho.localPort!
+			wiiunet::udp::UdpSock bridgeLeg = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(bridgeLeg != wiiunet::udp::kBadSock);
+			sockaddr_in legAddr{};
+			legAddr.sin_family = AF_INET;
+			legAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			legAddr.sin_port = 0;
+			BFG_CHECK(::bind(bridgeLeg, reinterpret_cast<const sockaddr*>(&legAddr), sizeof(legAddr)) == 0);
+			wiiunet::udp::SockLen legLen = static_cast<wiiunet::udp::SockLen>(sizeof(legAddr));
+			BFG_CHECK(::getsockname(bridgeLeg, reinterpret_cast<sockaddr*>(&legAddr), &legLen) == 0);
+			const uint16_t bridgeLegPort = ntohs(legAddr.sin_port);
+			BFG_CHECK(bridgeLegPort != 0u && bridgeLegPort != reservedPort);
+
+			wiiunet::RelayClient relay;
+			std::string rerr;
+			BFG_CHECK(relay.open(rcfg, rerr));
+			BFG_CHECK(relay.external_bound_port() == reservedPort);
+			relay.close();
+			wiiunet::udp::close_sock(bridgeLeg);
+
+			// Privacy check: relayOnly MUST strip direct punches and mm_observed_port.
+			ho.relayOnly = true;
+			const wiiunet::RelayConfig privCfg = Detail::BuildPreMatchRelayConfig(ho, 55555u, "::1");
+			BFG_CHECK(privCfg.policy == wiiunet::RelayPolicy::kRelayOnly);
+			BFG_CHECK(!privCfg.enable_low_ttl_opener);
+			BFG_CHECK(!privCfg.enable_low_port_punch);
+			BFG_CHECK(!privCfg.enable_port_stride_prediction);
+			BFG_CHECK(privCfg.mm_observed_port == 0u);
+			BFG_CHECK(privCfg.external_port6 == 0u);
+		}
+
+		// 3. Bug D: ConfigureFromHandover MUST preserve ho.relayRoomId and mmObservedPort on non-numeric
+		//    "r-..." and "direct-..." match IDs (matching g_storedAssignment & avoiding relayRoomId == 1).
+		{
+			std::array<uint8_t, 32> manifest{};
+			manifest.fill(0x42u);
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				Detail::g_storedAssignment = {};
+				Detail::g_storedAssignment.match_id = 91827u;
+				Detail::g_storedAssignment.self_observed_ext_ipv4_be = htonl(0xC633640Au); // 198.51.100.10
+				Detail::g_storedAssignment.self_observed_ext_port = 51234u;
+				Detail::g_hasStoredAssignment = true;
+			}
+			BrawlOnlineCore::MatchHandover hoRoom{};
+			hoRoom.matchId = "r-TEUHT7";
+			hoRoom.mode = BrawlOnlineCore::SearchMode::Teams;
+			hoRoom.localSlot = 0;
+			hoRoom.localPort = 51230u;
+			hoRoom.relayHost = "127.0.0.1";
+			hoRoom.relayPort = 43200u;
+			hoRoom.relayRoomId = 91827u;
+			hoRoom.relayToken = 0x55AA55AA55AA55AAull;
+			hoRoom.connectToken = 0xAA55AA55AA55AA55ull;
+			BrawlOnlineCore::MatchedPlayer rp0{};
+			rp0.slot = 0;
+			rp0.isLocal = true;
+			rp0.displayName = "Host";
+			BrawlOnlineCore::MatchedPlayer rp1{};
+			rp1.slot = 1;
+			rp1.isLocal = false;
+			rp1.displayName = "Guest";
+			rp1.endpointIp = "127.0.0.1";
+			rp1.endpointPort = 51231u;
+			hoRoom.players = { rp0, rp1 };
+
+			std::string cerr;
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				BFG_CHECK(Detail::g_transport.ConfigureFromHandover(hoRoom, manifest, 0x03u, nullptr, &cerr));
+				const auto cfg = Detail::g_transport.LastConfiguredConfigForTest();
+				BFG_CHECK(cfg.sessionId == 91827u);
+				BFG_CHECK(cfg.relayRoomId == 91827u);
+				BFG_CHECK(cfg.matchIdStr == "r-TEUHT7");
+				BFG_CHECK(cfg.mmObservedPort == 51234u);
+				BFG_CHECK(cfg.mmObservedIpv4Be != 0u);
+				Detail::g_hasStoredAssignment = false;
+				Detail::g_storedAssignment = {};
+			}
+
+			// Non-numeric "direct-..." fallback without stored assignment still preserves relayRoomId & self endpointPort.
+			BrawlOnlineCore::MatchHandover hoDirect = hoRoom;
+			hoDirect.matchId = "direct-deadbeef";
+			hoDirect.mode = BrawlOnlineCore::SearchMode::Direct;
+			hoDirect.relayRoomId = 91828u;
+			hoDirect.players[0].endpointIp = "198.51.100.11";
+			hoDirect.players[0].endpointPort = 51999u;
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				BFG_CHECK(Detail::g_transport.ConfigureFromHandover(hoDirect, manifest, 0x03u, nullptr, &cerr));
+				const auto cfg = Detail::g_transport.LastConfiguredConfigForTest();
+				BFG_CHECK(cfg.sessionId == 91828u);
+				BFG_CHECK(cfg.relayRoomId == 91828u);
+				BFG_CHECK(cfg.matchIdStr == "direct-deadbeef");
+				BFG_CHECK(cfg.mmObservedPort == 51999u);
+				BFG_CHECK(cfg.mmObservedIpv4Be != 0u);
+			}
+		}
+
+		// 4. Bug B + Locked Contract B + Gap C/D:
+		//    (a) Launcher CreateRoom IPC with rulesetData.rules.teams=true after consumed match clears
+		//        g_handoverConsumed, advertises fresh local_port (never stale), and sends max_players=4 + kMmFlagTeams.
+		//    (b) Launcher JoinRoom IPC clears g_handoverConsumed and guest RoomReply immediately syncs
+		//        g_room.maxPlayers + slots[i].open + game-status.json.
+		//    (c) Host RoomSetTeamsMode (FFA 2P -> Teams 4P, Teams 4P -> FFA) clamps to 4P on Teams and
+		//        ALWAYS emits RoomMemberState (0x27) with matching teamId & cap_code.
+		{
+			const fs::path tmpDir = fs::temp_directory_path() / "forglory_suite58_v0318_room_routing";
+			std::error_code ec;
+			fs::remove_all(tmpDir, ec);
+			fs::create_directories(tmpDir, ec);
+			{
+				std::ofstream uf(tmpDir / "user.json", std::ios::binary | std::ios::trunc);
+				uf << R"({"uid":"58585858-2222-3333-4444-555555555555","connectCode":"R318#58","displayName":"Host318","authToken":"tok58","hmacSecret":"0123456789abcdef0123456789abcdef"})";
+			}
+
+			wiiunet::udp::ensure_wsa();
+			wiiunet::udp::UdpSock mockMm = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			BFG_CHECK(mockMm != wiiunet::udp::kBadSock);
+			wiiunet::udp::set_nonblocking(mockMm);
+			sockaddr_in bindAddr{};
+			bindAddr.sin_family = AF_INET;
+			bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bindAddr.sin_port = 0;
+			BFG_CHECK(::bind(mockMm, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
+			wiiunet::udp::SockLen bindLen = static_cast<wiiunet::udp::SockLen>(sizeof(bindAddr));
+			BFG_CHECK(::getsockname(mockMm, reinterpret_cast<sockaddr*>(&bindAddr), &bindLen) == 0);
+			const uint16_t mmPort = ntohs(bindAddr.sin_port);
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			BrawlOnlineCore::Init(tmpDir.string(), "127.0.0.1", mmPort, {}, {});
+
+			// Simulate stale consumed match state before Launcher CreateRoom IPC.
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				Detail::g_handoverConsumed = true;
+				Detail::g_hasStoredAssignment = true;
+				Detail::g_hasStoredHandoverPlan = true;
+				Detail::g_sharedMmGameplayPort = 12345u;
+				Detail::g_mmSock.Close();
+			}
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"ipc-create-dbl-58","kind":"room","action":"create","code":"DBL328","public":true,"rulesetData":{"name":"Smash 4 Doubles","rules":{"stocks":3,"timeMinutes":8,"teamAttack":true,"teams":true}}})";
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				BFG_CHECK(!Detail::g_handoverConsumed);
+				BFG_CHECK(!Detail::g_hasStoredAssignment);
+				BFG_CHECK(!Detail::g_hasStoredHandoverPlan);
+				BFG_CHECK(Detail::g_sharedMmGameplayPort != 0u && Detail::g_sharedMmGameplayPort != 12345u);
+			}
+
+			sockaddr_in cliAddr{};
+			wiiunet::udp::SockLen cliLen = sizeof(cliAddr);
+			smash4_online::MmPacket createPkt{};
+			bool gotCreate = false;
+			{
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+				std::array<uint8_t, 512> buf{};
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					cliLen = sizeof(cliAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&cliAddr), &cliLen);
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), createPkt) &&
+					    createPkt.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						gotCreate = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(gotCreate);
+			BFG_CHECK(createPkt.room_code == "DBL328");
+			BFG_CHECK(createPkt.max_players == 4u);
+			BFG_CHECK((createPkt.flags & smash4_online::kMmFlagTeams) != 0u);
+			BFG_CHECK(createPkt.local_port == ntohs(cliAddr.sin_port));
+			BFG_CHECK(createPkt.local_port != 12345u);
+			{
+				const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(snap.teams && snap.maxPlayers == 4u);
+				BFG_CHECK(snap.slots.size() >= 4u && snap.slots[0].open && snap.slots[3].open);
+			}
+
+			// Simulate stale consumed match state before Launcher JoinRoom IPC + verify guest RoomReply immediate sync.
+			{
+				std::lock_guard lk(Detail::g_mtx);
+				Detail::g_handoverConsumed = true;
+				Detail::g_hasStoredAssignment = true;
+				Detail::g_hasStoredHandoverPlan = true;
+				Detail::g_sharedMmGameplayPort = 23456u;
+				Detail::g_mmSock.Close();
+			}
+			{
+				std::ofstream jf(tmpDir / "join-room.json", std::ios::binary | std::ios::trunc);
+				jf << R"({"id":"ipc-join-pub-58","kind":"room","action":"join","code":"PUB328","public":true})";
+			}
+			ForGloryOnline::CoreBackend::PollLauncherIpcNow();
+
+			smash4_online::MmPacket joinPkt{};
+			bool gotJoin = false;
+			{
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+				std::array<uint8_t, 512> buf{};
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					cliLen = sizeof(cliAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&cliAddr), &cliLen);
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), joinPkt) &&
+					    joinPkt.type == smash4_online::MmMsgType::kRoomJoin)
+					{
+						gotJoin = true;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(gotJoin);
+			BFG_CHECK(joinPkt.room_code == "PUB328");
+			BFG_CHECK(joinPkt.local_port == ntohs(cliAddr.sin_port));
+			BFG_CHECK(joinPkt.local_port != 23456u);
+
+			auto sendGuestReply = [&](uint8_t maxP) {
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = smash4_online::MatchmakingError::kOk;
+				rep.local_slot = 1u;
+				rep.current_players = 2u;
+				rep.max_players = maxP;
+				rep.room_code = "PUB328";
+				std::vector<uint8_t> wire;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&cliAddr), cliLen) == static_cast<int>(wire.size()));
+			};
+
+			sendGuestReply(2u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			BrawlOnlineCore::GameAliveBeat();
+			{
+				const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(!snap.isHost && snap.maxPlayers == 2u);
+				BFG_CHECK(snap.slots.size() >= 4u && snap.slots[0].open && snap.slots[1].open && !snap.slots[2].open && !snap.slots[3].open);
+			}
+			// Host expands to 3P -> Guest receives RoomReply(max=3) without new RoomRoster -> immediate sync!
+			sendGuestReply(3u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			BrawlOnlineCore::GameAliveBeat();
+			{
+				const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(snap.maxPlayers == 3u);
+				BFG_CHECK(snap.slots.size() >= 4u && snap.slots[2].open && !snap.slots[3].open);
+			}
+
+			// Host RoomSetTeamsMode: default 2P FFA -> Teams clamps to 4P + sends RoomMemberState (teamId != 0xFF, cap=4);
+			// Teams 4P -> FFA ALWAYS sends RoomMemberState (teamId == 0xFF).
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+			BFG_CHECK(BrawlOnlineCore::RoomCreate(/*isPublic=*/false, /*teams=*/false));
+			std::string hostCode;
+			{
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+				std::array<uint8_t, 512> buf{};
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					cliLen = sizeof(cliAddr);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&cliAddr), &cliLen);
+					smash4_online::MmPacket pkt{};
+					if (n > 0 && smash4_online::decode_mm_packet(buf.data(), static_cast<size_t>(n), pkt) &&
+					    pkt.type == smash4_online::MmMsgType::kRoomCreate)
+					{
+						hostCode = pkt.room_code;
+						BFG_CHECK(pkt.max_players == 2u);
+						BFG_CHECK((pkt.flags & smash4_online::kMmFlagTeams) == 0u);
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			BFG_CHECK(!hostCode.empty());
+			auto sendHostReply = [&](uint8_t maxP) {
+				smash4_online::MmPacket rep{};
+				rep.type = smash4_online::MmMsgType::kRoomReply;
+				rep.status = smash4_online::MatchmakingError::kOk;
+				rep.local_slot = 0u;
+				rep.current_players = 1u;
+				rep.max_players = maxP;
+				rep.room_code = hostCode;
+				std::vector<uint8_t> wire;
+				BFG_CHECK(smash4_online::encode_mm_packet(rep, wire));
+				BFG_CHECK(::sendto(mockMm, reinterpret_cast<const char*>(wire.data()), static_cast<int>(wire.size()), 0,
+				                   reinterpret_cast<const sockaddr*>(&cliAddr), cliLen) == static_cast<int>(wire.size()));
+			};
+			auto drainLastMemberState = [&](uint8_t& outCap, uint8_t& outTeam) -> bool {
+				bool saw = false;
+				outCap = 0u;
+				outTeam = smash4_online::kMatchNoTeam;
+				std::array<uint8_t, 512> buf{};
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					sockaddr_in from{};
+					wiiunet::udp::SockLen flen = sizeof(from);
+					const int n = ::recvfrom(mockMm, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+					                         reinterpret_cast<sockaddr*>(&from), &flen);
+					if (n <= 0)
+					{
+						if (saw)
+							break;
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						continue;
+					}
+					if (n >= 32 && buf[0] == 'S' && buf[1] == 'M' && buf[2] == '4' && buf[3] == 'M' && buf[5] == 0x27u)
+					{
+						outCap = smash4_online::decode_room_member_cap_flags(buf[28]);
+						outTeam = buf[31];
+						saw = true;
+					}
+				}
+				return saw;
+			};
+
+			sendHostReply(2u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			BrawlOnlineCore::GameAliveBeat();
+			uint8_t capSeen = 0u, teamSeen = 0u;
+			(void)drainLastMemberState(capSeen, teamSeen);
+
+			// Toggle FFA 2P -> Teams: MUST clamp to 4P and send cap=4 + teamId != 0xFF!
+			BFG_CHECK(BrawlOnlineCore::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Teams));
+			{
+				const auto snap = BrawlOnlineCore::GetRoomSnapshot();
+				BFG_CHECK(snap.teams && snap.maxPlayers == 4u);
+				BFG_CHECK(snap.slots.size() >= 4u && snap.slots[2].open && snap.slots[3].open);
+			}
+			BFG_CHECK(drainLastMemberState(capSeen, teamSeen));
+			BFG_CHECK(capSeen == 4u);
+			BFG_CHECK(teamSeen != smash4_online::kMatchNoTeam);
+
+			sendHostReply(4u);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			BrawlOnlineCore::GameAliveBeat();
+
+			// Toggle Teams 4P -> FFA: MUST ALWAYS emit RoomMemberState with teamId == 0xFF!
+			BFG_CHECK(BrawlOnlineCore::RoomSetTeamsMode(BrawlOnlineCore::RoomTeamsMode::Ffa));
+			BFG_CHECK(!BrawlOnlineCore::GetRoomSnapshot().teams);
+			BFG_CHECK(drainLastMemberState(capSeen, teamSeen));
+			BFG_CHECK(teamSeen == smash4_online::kMatchNoTeam);
+
+			BFG_CHECK(BrawlOnlineCore::RoomLeave());
+			BrawlOnlineCore::Shutdown();
+			ForGloryOnline::CoreBackend::SetActive(false);
+			wiiunet::udp::close_sock(mockMm);
+			fs::remove_all(tmpDir, ec);
+		}
+
+		std::printf("  [PASS] Suite 58: v0.3.18 Public-Room Routing Parity, Dynamic FFA<->Teams Sync & Direct Rematch SSS\n");
+	}
 } // namespace
 
 int main()
@@ -13515,10 +13954,13 @@ int main()
 		std::printf("[56/57] TestV0317ControlsAbortMiiHandicapAndClientRelease...\n");
 		std::fflush(stdout);
 		TestV0317ControlsAbortMiiHandicapAndClientRelease();
-		std::printf("[57/57] TestV0317FinalFixesMaintenanceAndRankedLrasBan...\n");
+		std::printf("[57/58] TestV0317FinalFixesMaintenanceAndRankedLrasBan...\n");
 		std::fflush(stdout);
 		TestV0317FinalFixesMaintenanceAndRankedLrasBan();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 57 SUITES PASSED\n");
+		std::printf("[58/58] TestV0318RoomRoutingParityDynamicTeamsAndDirectRematch...\n");
+		std::fflush(stdout);
+		TestV0318RoomRoutingParityDynamicTeamsAndDirectRematch();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 58 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

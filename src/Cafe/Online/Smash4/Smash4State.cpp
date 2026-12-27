@@ -724,48 +724,57 @@ namespace Smash4Online::Detail
 		case 2:  return "FD";
 		case 3:  return "MarioGal";
 		case 4:  return "Mushroom";
-		case 5:  return "Delfino";
-		case 6:  return "Mariocir";
-		case 7:  return "MarioU";
-		case 8:  return "LuigiMan";
+		case 5:  return "MarioCir";
+		case 6:  return "LuigiMan";
+		case 7:  return "Delfino";
+		case 8:  return "MarioCrB";
 		case 9:  return "JungleH";
-		case 11: return "Kongo";
-		case 12: return "Skyloft";
-		case 13: return "BridgeEl";
-		case 14: return "Temple";
-		case 15: return "Pyrosph";
-		case 16: return "Norfair";
-		case 17: return "PortTown";
-		case 18: return "Woolly";
-		case 19: return "YoshiIsl";
+		case 10: return "Kongo64";
+		case 11: return "Skyloft";
+		case 12: return "BridgeEl";
+		case 13: return "Pyrosph";
+		case 14: return "Norfair";
+		case 15: return "Woolly";
+		case 16: return "YoshiIsl";
+		case 17: return "Cave";
+		case 18: return "Halberd";
+		case 19: return "OGA";
 		case 20: return "Lylat";
 		case 21: return "Kalos";
-		case 23: return "Halberd";
-		case 24: return "Stadium2";
+		case 22: return "Stadium2";
+		case 23: return "PortTown";
+		case 24: return "Garden";
 		case 25: return "Coliseum";
 		case 26: return "CastleSg";
-		case 27: return "FlatZone";
-		case 28: return "Palutena";
+		case 27: return "Gamer";
+		case 28: return "Onett";
 		case 29: return "T&C";
 		case 30: return "SV";
-		case 31: return "Gaur";
-		case 32: return "Boxing";
-		case 33: return "Windy";
-		case 34: return "Wuhu";
-		case 35: return "Wily";
+		case 31: return "Palutena";
+		case 32: return "Skyworld";
+		case 33: return "Wuhu";
+		case 34: return "Pilot";
+		case 35: return "WiiFit";
 		case 36: return "Boxing";
-		case 37: return "Xeno";
-		case 38: return "Cave";
+		case 37: return "Gaur";
+		case 38: return "Temple";
 		case 39: return "DuckHunt";
-		case 40: return "Pilot";
-		case 41: return "Wreck";
-		case 43: return "Onett";
-		case 45: return "PacLand";
+		case 40: return "Wreck";
+		case 41: return "75m";
+		case 42: return "FlatZone";
+		case 43: return "Wily";
+		case 44: return "PacLand";
+		case 45: return "Windy";
+		case 46: return "Miiverse";
 		case 47: return "BigBF";
 		case 48: return "DL64";
 		case 49: return "Suzaku";
-		case 50: return "Midgar";
-		case 51: return "Umbra";
+		case 50: return "Peach64";
+		case 51: return "Hyrule64";
+		case 52: return "MarioMkr";
+		case 53: return "Pirate";
+		case 54: return "Midgar";
+		case 55: return "Umbra";
 		default: return "Stage";
 		}
 	}
@@ -783,6 +792,60 @@ namespace Smash4Online::Detail
 
 
 	SelfTestState g_selfTest;
+
+	// Lock-free bounded scene-load bake window (zero g_mtx on GPU thread; works offline and online).
+	struct SceneLoadBakeWindow
+	{
+		static constexpr uint64_t kDurationMs = 2500u;
+		std::atomic<uint64_t> untilMs{ 0u };
+
+		static uint64_t NowMs() noexcept
+		{
+			return static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
+
+		static bool MatchesTargetScene(const char* sceneName, size_t len) noexcept
+		{
+			if (!sceneName || len == 0u)
+				return false;
+			const std::string_view sv(sceneName, len);
+			return sv == "TrainingScene" || sv == "MeleeScene" || sv == "PracticeScene";
+		}
+
+		void Arm(const char* sceneName, size_t len) noexcept
+		{
+			if (!MatchesTargetScene(sceneName, len))
+				return;
+			const uint64_t targetMs = NowMs() + kDurationMs;
+			uint64_t prev = untilMs.load(std::memory_order_relaxed);
+			while (prev < targetMs && !untilMs.compare_exchange_weak(
+				       prev, targetMs, std::memory_order_release, std::memory_order_relaxed))
+			{
+			}
+		}
+
+		bool IsActive() const noexcept
+		{
+			const uint64_t deadlineMs = untilMs.load(std::memory_order_acquire);
+			if (deadlineMs == 0u)
+				return false;
+			return NowMs() < deadlineMs;
+		}
+	};
+
+	SceneLoadBakeWindow g_sceneLoadBakeWindow{};
+
+	void ArmSceneLoadSyncCompileWindow(const char* sceneName, size_t len) noexcept
+	{
+		g_sceneLoadBakeWindow.Arm(sceneName, len);
+	}
+
+	bool IsSceneLoadSyncCompileWindowActive() noexcept
+	{
+		return g_sceneLoadBakeWindow.IsActive();
+	}
 
 
 } // namespace Smash4Online::Detail
@@ -826,15 +889,16 @@ namespace Smash4Online
 
 	bool ShouldForceSyncPipelineCompile() noexcept
 	{
-		// Keep upstream Cemu-Poyo async Vulkan pipeline compilation enabled everywhere for TV/DRC
-		// and main gameplay, while synchronously compiling tiny one-shot offscreen Mii face/HUD
-		// color RTTs (<=1024x1024) during the bounded 2.5s Mii bake window so cold caches never
-		// drop the sole Mii bust/face drawcall.
+		// Keep upstream Cemu-Poyo async Vulkan/Metal pipeline compilation enabled everywhere for TV/DRC
+		// and 3D gameplay, while synchronously compiling tiny one-shot offscreen color RTT bakes
+		// (<=1024x1024) during the bounded 2.5s Mii or scene-load (TrainingScene / MeleeScene /
+		// PracticeScene) bake window so cold caches never drop fighter/Mii RTT bakes (offline or online).
+		bool miiBakeActive = false;
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
-			return ForGloryOnline::Extensions::IsMiiOffscreenBakeWindowActive();
+			miiBakeActive = ForGloryOnline::Extensions::IsMiiOffscreenBakeWindowActive();
 #endif
-		return false;
+		return miiBakeActive || IsSceneLoadSyncCompileWindowActive();
 	}
 
 	const std::vector<StageCatalogEntry>& GetStageCatalog()

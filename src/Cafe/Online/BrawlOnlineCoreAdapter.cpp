@@ -1551,10 +1551,11 @@ namespace BrawlOnlineCore
 #endif
 	}
 
-	void StageSetupOnGameDesyncRestart(uint16_t stageId)
+	void StageSetupOnGameDesyncRestart(uint16_t stageId, uint8_t stageForm)
 	{
-		FORGLORY_DELEGATE_VOID(StageSetupOnGameDesyncRestart, stageId);
+		FORGLORY_DELEGATE_VOID(StageSetupOnGameDesyncRestart, stageId, stageForm);
 #ifdef CEMU_HAS_BRAWL_ONLINE_CORE
+		(void)stageForm;
 		std::lock_guard lk(g_mtx);
 		if (!g_stageSetup.active)
 			return;
@@ -1566,6 +1567,7 @@ namespace BrawlOnlineCore
 		g_stageSetup.stepStartedAt = std::chrono::steady_clock::now();
 #else
 		(void)stageId;
+		(void)stageForm;
 #endif
 	}
 
@@ -1775,7 +1777,7 @@ namespace BrawlOnlineCore
 				rep.game = std::max<uint32_t>(1u, gameNumber);
 				rep.stageId = stageId;
 				rep.frames = simFrames;
-				rep.cancelled = (desyncRecoveryCount >= 3u);
+				rep.cancelled = true;
 				RankedOnGameResult(rep);
 			}
 		}

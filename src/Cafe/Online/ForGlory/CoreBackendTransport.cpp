@@ -16,6 +16,16 @@ namespace ForGloryOnline::CoreBackend
 		{
 			NatTraversal::RouteLogTracker g_routeLogTracker;
 
+			uint32_t ParseIpv4BeString(const std::string& host) noexcept
+			{
+				if (host.empty())
+					return 0u;
+				in_addr addr{};
+				if (::inet_pton(AF_INET, host.c_str(), &addr) != 1)
+					return 0u;
+				return addr.s_addr;
+			}
+
 			int PickPrimaryRemoteSlot(const Rollback::WiiuNetConfig& cfg) noexcept
 			{
 				const int numP = std::clamp(cfg.numPlayers, 2, wiiunet::kMaxPlayers);
@@ -187,6 +197,12 @@ namespace ForGloryOnline::CoreBackend
 			return m_delayPolicy;
 		}
 
+		Rollback::WiiuNetConfig WiiuNetCoreTransport::LastConfiguredConfigForTest() const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			return m_cfg;
+		}
+
 		bool WiiuNetCoreTransport::ConfigureFromPlan(const smash4_online::MatchHandoverPlan& plan,
 		                                             uint32_t relayExpiryS,
 		                                             uint64_t connectToken,
@@ -320,6 +336,102 @@ namespace ForGloryOnline::CoreBackend
 			return true;
 		}
 
+		wiiunet::RelayConfig BuildPreMatchRelayConfig(const BrawlOnlineCore::MatchHandover& ho,
+		                                              uint16_t externalPort6,
+		                                              std::string_view bindHost6) noexcept
+		{
+			wiiunet::RelayConfig rcfg{};
+			rcfg.relay_host = ho.relayHost;
+			rcfg.relay_port = ho.relayPort;
+			rcfg.match_id = ho.relayRoomId ? ho.relayRoomId : 1u;
+			rcfg.relay_token = ho.relayToken;
+			rcfg.relay_expiry_s = ho.relayExpiryS;
+			rcfg.connect_token = (ho.connectToken != 0u) ? ho.connectToken : ho.relayToken;
+			rcfg.local_slot = std::clamp(ho.localSlot, 0, wiiunet::kMaxPlayers - 1);
+			rcfg.num_players = std::clamp<int>(static_cast<int>(ho.players.size()), 2, wiiunet::kMaxPlayers);
+			rcfg.external_port = ho.localPort;
+			rcfg.direct_prefer_ms = 500u;
+			rcfg.enable_upnp_natpmp = false;
+			rcfg.enable_qos = false;
+			rcfg.enable_midmatch_upgrade = false;
+			rcfg.enable_low_ttl_opener = !ho.relayOnly;
+			rcfg.enable_low_port_punch = !ho.relayOnly;
+			rcfg.enable_port_stride_prediction = !ho.relayOnly;
+
+			Rollback::WiiuNetConfig bindProbeCfg{};
+			bindProbeCfg.relayHost = ho.relayHost;
+			bindProbeCfg.relayPort = ho.relayPort;
+
+			bool anyDirect = false;
+			bool anyIpv6Peer = false;
+			for (const auto& p : ho.players)
+			{
+				if (p.isLocal)
+				{
+					if (!ho.relayOnly)
+					{
+						if (rcfg.mm_observed_port == 0u && p.endpointPort != 0u)
+							rcfg.mm_observed_port = p.endpointPort;
+						if (rcfg.mm_observed_ipv4_be == 0u && !p.endpointIp.empty())
+							rcfg.mm_observed_ipv4_be = ParseIpv4BeString(p.endpointIp);
+					}
+					continue;
+				}
+				if (p.isBot)
+					continue;
+				wiiunet::RelayPeerTarget tgt{};
+				tgt.slot = p.slot;
+				if (!ho.relayOnly)
+				{
+					tgt.external_host = p.endpointIp;
+					tgt.external_port = p.endpointPort;
+					tgt.lan_host = p.lanIp;
+					tgt.lan_port = p.lanPort;
+					tgt.ipv6_host = p.endpointIp6;
+					tgt.ipv6_port = p.endpointPort6;
+					if (!tgt.ipv6_host.empty() && tgt.ipv6_port != 0u)
+						anyIpv6Peer = true;
+					if ((!tgt.external_host.empty() && tgt.external_port != 0u) ||
+					    (!tgt.lan_host.empty() && tgt.lan_port != 0u) ||
+					    (!tgt.ipv6_host.empty() && tgt.ipv6_port != 0u))
+					{
+						anyDirect = true;
+					}
+					bindProbeCfg.relayPeerTargets.push_back(tgt);
+				}
+				rcfg.peers.push_back(std::move(tgt));
+			}
+
+			rcfg.bind_host = Rollback::ResolveEffectiveBindHost(bindProbeCfg);
+
+			if (!ho.relayOnly)
+			{
+				if (externalPort6 != 0u)
+				{
+					rcfg.external_port6 = externalPort6;
+					rcfg.bind_host6 = std::string(bindHost6);
+				}
+				else if (!ho.localIp6.empty())
+				{
+					wiiunet::Ipv6Endpoint parsedV6{};
+					if (wiiunet::parse_ipv6_endpoint(ho.localIp6, parsedV6) &&
+					    parsedV6.valid && parsedV6.port != 0u)
+					{
+						rcfg.external_port6 = parsedV6.port;
+						rcfg.bind_host6 = wiiunet::is_ipv6_loopback(parsedV6.addr) ? "::1" : "::";
+					}
+				}
+				if (rcfg.bind_host6.empty() && rcfg.bind_host == "127.0.0.1" &&
+				    (anyIpv6Peer || rcfg.external_port6 != 0u))
+				{
+					rcfg.bind_host6 = "::1";
+				}
+			}
+
+			rcfg.policy = (ho.relayOnly || !anyDirect) ? wiiunet::RelayPolicy::kRelayOnly : wiiunet::RelayPolicy::kAuto;
+			return rcfg;
+		}
+
 		bool WiiuNetCoreTransport::ConfigureFromHandover(const BrawlOnlineCore::MatchHandover& ho,
 		                                                 const std::array<uint8_t, 32>& manifestSha256,
 		                                                 uint8_t gcSlotMask,
@@ -327,7 +439,9 @@ namespace ForGloryOnline::CoreBackend
 		                                                 std::string* errOut)
 		{
 			smash4_online::MatchHandoverPlan plan{};
-			plan.match_id = static_cast<uint32_t>(std::strtoul(ho.matchId.c_str(), nullptr, 10));
+			plan.match_id = (ho.relayRoomId != 0u)
+				? ho.relayRoomId
+				: static_cast<uint32_t>(std::strtoul(ho.matchId.c_str(), nullptr, 10));
 			if (plan.match_id == 0u)
 				plan.match_id = 1u;
 			plan.local_slot = static_cast<uint8_t>(std::clamp(ho.localSlot, 0, wiiunet::kMaxPlayers - 1));
@@ -375,6 +489,7 @@ namespace ForGloryOnline::CoreBackend
 					m_cfg.matchIdStr = ho.matchId;
 				if (ho.localPort != 0u)
 					m_cfg.listenPort = ho.localPort;
+				m_cfg.relayRoomId = (ho.relayRoomId != 0u) ? ho.relayRoomId : m_cfg.sessionId;
 				if (!ho.relayOnly)
 				{
 					NatTraversal::ConnectOrderEndpoint selfEp{};
@@ -388,6 +503,10 @@ namespace ForGloryOnline::CoreBackend
 						{
 							if (selfEp.peerKey.empty())
 								selfEp.peerKey = !p.connectCode.empty() ? p.connectCode : ("slot:" + std::to_string(p.slot));
+							if (m_cfg.mmObservedPort == 0u && p.endpointPort != 0u)
+								m_cfg.mmObservedPort = p.endpointPort;
+							if (m_cfg.mmObservedIpv4Be == 0u && !p.endpointIp.empty())
+								m_cfg.mmObservedIpv4Be = ParseIpv4BeString(p.endpointIp);
 							if (selfEp.observedPort == 0u && p.endpointPort != 0u)
 								selfEp.observedPort = p.endpointPort;
 							if (selfEp.localPort == 0u && p.lanPort != 0u)
@@ -425,8 +544,12 @@ namespace ForGloryOnline::CoreBackend
 					const uint16_t effPort = (m_cfg.listenPort != 0u)
 						? m_cfg.listenPort
 						: (portRes ? portRes->Port() : 0u);
+					const smash4_online::MatchAssignment* matchingAssignment =
+						(g_hasStoredAssignment && g_storedAssignment.match_id == plan.match_id)
+							? &g_storedAssignment
+							: nullptr;
 					NatTraversal::GlobalNatTraversal().ApplyToWiiuNetConfig(
-						m_cfg, nullptr, effPort, /*releaseProbe6Socket=*/false);
+						m_cfg, matchingAssignment, effPort, /*releaseProbe6Socket=*/false);
 					(void)NatTraversal::GlobalNatTraversal().ApplyConnectOrderToWiiuNetConfig(
 						m_cfg, m_cfg.matchIdStr, selfEp, remoteEps);
 				}

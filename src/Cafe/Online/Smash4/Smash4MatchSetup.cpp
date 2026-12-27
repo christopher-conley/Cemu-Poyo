@@ -5,8 +5,10 @@
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/nametag_filter.h"
+#include "wiiunet/smash4/crossplay_digest.h"
 #include "wiiunet/smash4/session_seed.h"
 #endif
 
@@ -80,9 +82,13 @@ namespace Smash4Online::Detail
 				if (ForGloryOnline::CoreBackend::GetPeerHandshakeAppBlob(static_cast<int>(slot), peerBlob) &&
 				    !peerBlob.empty())
 				{
+					const uint8_t* innerData = nullptr;
+					size_t innerLen = 0u;
+					Rollback::UnwrapHandshakeSetupKeyBlob(peerBlob.data(), peerBlob.size(), innerData, innerLen);
 					smash4_online::DecodedHandshakeAppBlob dec{};
-					if (smash4_online::decode_handshake_app_blob(
-					        peerBlob.data(), peerBlob.size(), dec, allowCustomSize) &&
+					if (innerData != nullptr && innerLen > 0u &&
+					    smash4_online::decode_handshake_app_blob(
+					        innerData, innerLen, dec, allowCustomSize) &&
 					    dec.has_custom_mii &&
 					    dec.custom_mii.mii_class == static_cast<uint8_t>(p.fighterId - 1u))
 					{
@@ -356,6 +362,80 @@ namespace Smash4Online::Detail
 			setup, gcSlotMask, manifestSha256,
 			style, damageRatio, itemFrequency, scoreDisplay, damageGauge, pauseEnabled, hcPol, effItemMask);
 	}
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+	namespace
+	{
+		struct LocalCrossplayDigestCache
+		{
+			std::mutex mtx;
+			std::array<Rollback::DesyncDigestV2Summary, 16> ring{};
+		};
+
+		LocalCrossplayDigestCache& CrossplayDigestCache() noexcept
+		{
+			static LocalCrossplayDigestCache s_cache{};
+			return s_cache;
+		}
+
+		bool ReadGuestMemSafeForDigest(uint32_t va, size_t len, uint8_t* dst) noexcept
+		{
+			if (!dst || len == 0u || va < 0x10000000u || !memory_isAddressRangeAccessible(va, static_cast<uint32_t>(len)))
+				return false;
+			std::memcpy(dst, memory_getPointerFromVirtualOffset(va), len);
+			return true;
+		}
+	} // namespace
+
+	bool BuildLocalHandshakeSetupKeyBlob(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask, std::vector<uint8_t>& out) noexcept
+	{
+		const uint64_t setupKey = ComputeMatchSetupKey(setup, gcSlotMask);
+		std::vector<uint8_t> innerMiiBlob;
+		if (localSlot >= 0 && localSlot < 8)
+		{
+			const auto& lp = setup.players[static_cast<size_t>(localSlot)];
+			if (IsMiiUiFighterId(lp.fighterId))
+			{
+				smash4_online::CustomMiiSyncRecord rec{};
+				if (ResolveEffectiveMiiForPlayer(lp, setup.allowCustomMiiSize, rec))
+					(void)smash4_online::encode_handshake_app_blob(nullptr, &rec, innerMiiBlob, setup.allowCustomMiiSize);
+			}
+		}
+		return Rollback::EncodeHandshakeSetupKeyBlob(
+			setupKey,
+			setup.stageId,
+			setup.stageForm,
+			setup.matchSeed,
+			innerMiiBlob.empty() ? nullptr : innerMiiBlob.data(),
+			innerMiiBlob.size(),
+			out);
+	}
+
+	void ResetLocalCrossplayDigestCache() noexcept
+	{
+		auto& cache = CrossplayDigestCache();
+		std::lock_guard lk(cache.mtx);
+		cache.ring.fill(Rollback::DesyncDigestV2Summary{});
+	}
+
+	bool LookupLocalCrossplayDigest(int32_t frame, Rollback::DesyncDigestV2Summary& out) noexcept
+	{
+		out = Rollback::DesyncDigestV2Summary{};
+		if (frame < 0)
+			return false;
+		auto& cache = CrossplayDigestCache();
+		std::lock_guard lk(cache.mtx);
+		for (const auto& entry : cache.ring)
+		{
+			if (entry.valid && entry.frame == frame)
+			{
+				out = entry;
+				return true;
+			}
+		}
+		return false;
+	}
+#endif
 
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
 	                       bool teamAttack, bool pauseEnabled, uint8_t style, uint8_t damageRatio,
@@ -1770,6 +1850,26 @@ namespace Smash4Online
 	{
 		std::string desc;
 		const uint32_t chk = SnapshotGameplayState(desc);
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (simFrame >= 0 && (simFrame % 30) == 0 && IsForGloryMode())
+		{
+			const auto xv2 = wiiunet::smash4::compute_crossplay_digest_v2(
+				[](uint32_t va, size_t len, uint8_t* dst) noexcept -> bool {
+					return ReadGuestMemSafeForDigest(va, len, dst);
+				},
+				0ull);
+			Rollback::DesyncDigestV2Summary sum{};
+			sum.frame = simFrame;
+			sum.rngCrc = xv2.rng_crc;
+			sum.globalCrc = xv2.global_crc;
+			sum.f0Crc = xv2.fighters_crc[0];
+			sum.f1Crc = xv2.fighters_crc[1];
+			sum.valid = true;
+			auto& cache = CrossplayDigestCache();
+			std::lock_guard lk(cache.mtx);
+			cache.ring[static_cast<size_t>((simFrame / 30) & 15)] = sum;
+		}
+#endif
 		bool shouldLog = false;
 		{
 			std::lock_guard lk(g_gpTraceMtx);

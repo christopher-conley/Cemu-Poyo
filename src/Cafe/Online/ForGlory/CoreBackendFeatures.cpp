@@ -1823,11 +1823,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_stage.stepStartSteady = std::chrono::steady_clock::now();
 	}
 
-	void StageSetupOnGameDesyncRestart(uint16_t stageId)
+	void StageSetupOnGameDesyncRestart(uint16_t stageId, uint8_t stageForm)
 	{
 		std::lock_guard lk(Detail::g_mtx);
 		Detail::g_stage.active = true;
 		Detail::g_stage.decidedStage = stageId;
+		(void)stageForm;
 	}
 
 	BrawlOnlineCore::StageSetupView StageSetupCurrent()
@@ -2003,7 +2004,7 @@ namespace ForGloryOnline::CoreBackend
 			rep.game = std::max<uint32_t>(1u, gameNumber);
 			rep.stageId = stageId;
 			rep.frames = simFrames;
-			rep.cancelled = (desyncRecoveryCount >= 3u);
+			rep.cancelled = true;
 			ForGloryOnline::CoreBackend::RankedOnGameResult(rep);
 			return;
 		}
@@ -3638,6 +3639,24 @@ namespace ForGloryOnline::CoreBackend
 		putOptCounter("shaderSyncStalls", payload.shaderSyncStalls, 1000000000u);
 		putOptCounter("shaderAsyncSkips", payload.shaderAsyncSkips, 1000000000u);
 		putOptCounter("shaderMaxCompileUs", payload.shaderMaxCompileUs, 60000000u);
+
+		// Optional desync attribution diagnostics (Locked Contract A: canonical snake_case keys)
+		if (payload.desyncFrame.has_value())
+			o["desync_frame"] = picojson::value(static_cast<double>(std::min<uint32_t>(*payload.desyncFrame, 10000000u)));
+		else
+			o["desync_frame"] = picojson::value();
+		if (payload.stageId.has_value())
+			o["stage_id"] = picojson::value(static_cast<double>(*payload.stageId));
+		else
+			o["stage_id"] = picojson::value();
+		if (payload.stageForm.has_value())
+			o["stage_form"] = picojson::value(static_cast<double>(std::min<uint8_t>(*payload.stageForm, 1u)));
+		else
+			o["stage_form"] = picojson::value();
+		if (payload.digestMismatchMask.has_value())
+			o["digest_mismatch_mask"] = picojson::value(static_cast<double>(std::min<uint32_t>(*payload.digestMismatchMask, 0xFFFFu)));
+		else
+			o["digest_mismatch_mask"] = picojson::value();
 
 		const std::string json = picojson::value(o).serialize();
 		if (json.size() > kMatchTelemetryMaxJsonBytes)

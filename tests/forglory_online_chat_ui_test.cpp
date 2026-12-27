@@ -18,6 +18,7 @@
 //   9. Esc during refocusFrames immediately cancels refocus and releases typing.
 
 #include "Cafe/Online/ForGlory/ForGloryOnlineChatUi.h"
+#include "Cafe/Online/Smash4/Smash4ClipboardSanitizer.h"
 #include "imgui/imgui_extension.h"
 
 #include <imgui.h>
@@ -650,6 +651,8 @@ namespace
 			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.38f * tc.w, 0.92f * tc.h, 0.62f * tc.w, 0.97f * tc.h));
 			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.87f * tc.h, tc.w, 0.935f * tc.h));
 			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.933f * tc.h, tc.w, 0.9585f * tc.h));
+			// Slot 4 native bottom-right corner magnifying-glass icon extends down to ~0.99*H at [0.950*W..0.995*W].
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.950f * tc.w, 0.933f * tc.h, 0.995f * tc.w, 0.992f * tc.h));
 			const float cssCollapsedW = cx1 - cx0;
 
 			// 2. Expanded CSS default window must also avoid Go Back, top banner, portrait grid, and P1 card.
@@ -707,6 +710,72 @@ namespace
 		}
 		std::printf("[PASS] TestCssAnchorAvoidsGoBackAndMatchesCleanInMatchPill\n");
 	}
+
+	void TestClipboardSanitizerMatrixAndEnsureClipboard()
+	{
+		using Smash4Online::ClipboardPromptKind;
+		using Smash4Online::CodePromptKind;
+		using Smash4Online::SanitizeClipboardForPrompt;
+
+		// 1. EnsureClipboardInstalled must be safe without an active ImGui context, and wire callbacks once active.
+		CHAT_CHECK(ImGui::GetCurrentContext() == nullptr);
+		ForGloryOnline::OnlineChatUi::EnsureClipboardInstalled();
+		{
+			Harness h;
+			ImGuiIO& io = ImGui::GetIO();
+			io.GetClipboardTextFn = nullptr;
+			io.SetClipboardTextFn = nullptr;
+			ForGloryOnline::OnlineChatUi::EnsureClipboardInstalled();
+			CHAT_CHECK(io.GetClipboardTextFn != nullptr);
+			CHAT_CHECK(io.SetClipboardTextFn != nullptr);
+			const auto prevGet = io.GetClipboardTextFn;
+			const auto prevSet = io.SetClipboardTextFn;
+			ForGloryOnline::OnlineChatUi::EnsureClipboardInstalled();
+			CHAT_CHECK(io.GetClipboardTextFn == prevGet);
+			CHAT_CHECK(io.SetClipboardTextFn == prevSet);
+		}
+
+		// 2. DirectConnectCode: whitespace, multiline, optional "4g:" prefix, single '#', fullwidth ASCII, clamp.
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "  abcd#123  ", true) == "ABCD#123");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "\r\n  \t \n  abcd#123 \r\nEFGH#999", true) == "ABCD#123");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "  4g: ab cd#123  ", true) == "ABCD#123");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "4G:ABCD#123", true) == "ABCD#123");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "  4g:   ", true).empty());
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "ab##cd#12#3", true) == "AB#CD123");
+		// Fullwidth UTF-8: U+3000 + U+FF41..U+FF44, U+FF03, U+FF11..U+FF13 (fullwidth "abcd#123")
+		const std::string fwDirect =
+			"\xE3\x80\x80\xEF\xBD\x81\xEF\xBD\x82\xEF\xBD\x83\xEF\xBD\x84"
+			"\xEF\xBC\x83\xEF\xBC\x91\xEF\xBC\x92\xEF\xBC\x93";
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, fwDirect, true) == "ABCD#123");
+		// Control chars (<0x20) and DEL/non-ASCII (>=0x7F) dropped; emoji-only first line does not fall through to line 2.
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, std::string("a\x01\x1F" "b#1\x7F" "2", 8), true) == "AB#12");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "\xF0\x9F\x94\xA5\nABCD#123", true).empty());
+		// Max length clamping (10 for direct append/paste, 12 for SetKeypadText).
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "ABCDE#1234567", true) == "ABCDE#1234");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "ABCDE#1234567", false) == "ABCDE#123456");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::DirectConnectCode, "   \r\n\t  ", true).empty());
+
+		// 3. JoinRoomCode: A-Z excluding I/O and 2-9, max 6 chars, fullwidth folding.
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::JoinRoomCode, "  i o 0 1 a q t d x 7 9  \nZZZZZZ", true) == "AQTDX7");
+		const std::string fwRoom = "\xEF\xBD\x81\xEF\xBD\x91\xEF\xBD\x94\xEF\xBD\x84\xEF\xBD\x98\xEF\xBC\x97";
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::JoinRoomCode, fwRoom, true) == "AQTDX7");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::JoinRoomCode, "IO01#!", true).empty());
+
+		// 4. RulesetCode: consonants only (no A/E/I/O/U/Y or digits), max 6 chars.
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::RulesetCode, "  a e i o u y 1 2 n q r b t w z \nBCDFGH", true) == "NQRBTW");
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::RulesetCode, "AEIOUY12345#", true).empty());
+
+		// 5. Non-keypad prompts return empty; forward-declared CodePromptKind overload matches ClipboardPromptKind.
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::None, "ABCD#123", true).empty());
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::WithFriendsMenu, "ABCD#123", true).empty());
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::RoomRulesModal, "ABCD#123", true).empty());
+		CHAT_CHECK(SanitizeClipboardForPrompt(ClipboardPromptKind::RankedPingPopup, "ABCD#123", true).empty());
+		CHAT_CHECK(SanitizeClipboardForPrompt(static_cast<CodePromptKind>(2u), "4g: abcd#123", true) == "ABCD#123");
+		CHAT_CHECK(SanitizeClipboardForPrompt(static_cast<CodePromptKind>(3u), "aqtdx7", true) == "AQTDX7");
+		CHAT_CHECK(SanitizeClipboardForPrompt(static_cast<CodePromptKind>(6u), "nqrbtw", true) == "NQRBTW");
+
+		std::printf("[PASS] TestClipboardSanitizerMatrixAndEnsureClipboard\n");
+	}
 } // namespace
 
 int main()
@@ -722,6 +791,7 @@ int main()
 	TestCollapsedTitleBarFontScalingAcrossFontSwap();
 	TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat();
 	TestCssAnchorAvoidsGoBackAndMatchesCleanInMatchPill();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (11/11)\n");
+	TestClipboardSanitizerMatrixAndEnsureClipboard();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (12/12)\n");
 	return 0;
 }

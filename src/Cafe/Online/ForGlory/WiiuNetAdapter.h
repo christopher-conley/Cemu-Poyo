@@ -26,8 +26,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -143,6 +145,250 @@ namespace Rollback
 	// Returns "127.0.0.1" when cfg.bindHost is wildcard (""/"0.0.0.0"/"*") and either
 	// FORGLORY_LOOPBACK_BIND is enabled or every configured relay/peer endpoint is loopback.
 	std::string ResolveEffectiveBindHost(const WiiuNetConfig& cfg);
+
+	// -------------------------------------------------------------------------
+	// P0-3: Post-S4CP / Post-S4SS / DesyncReplay Handshake Setup-Key Envelope
+	// Carried inside wiiunet::HandshakeConfig::local_app_blob (<= 256 B) so
+	// mismatched stageId, stageForm, seed, rules, or character picks abort
+	// cleanly during perform_handshake BEFORE Frame 0.
+	// Layout (24-byte header + optional inner S4M2/S4AB payload):
+	//   [0..3]   "S4SK"
+	//   [4]      version = 1
+	//   [5]      flags (bit 0 = hasInnerBlob)
+	//   [6]      stageId
+	//   [7]      stageForm (0=Normal, 1=Omega)
+	//   [8..15]  setupKey (BE64 from ComputeMatchSetupKey)
+	//   [16..23] matchSeed (BE64)
+	//   [24..]   optional inner appBlob bytes (e.g. S4M2 / S4AB)
+	// -------------------------------------------------------------------------
+	inline constexpr std::array<uint8_t, 4> kHandshakeSetupKeyMagic = { 'S', '4', 'S', 'K' };
+	inline constexpr uint8_t kHandshakeSetupKeyVersion = 1u;
+	inline constexpr uint8_t kHandshakeSetupKeyFlagHasInner = 0x01u;
+	inline constexpr size_t kHandshakeSetupKeyHeaderBytes = 24u;
+
+	struct HandshakeSetupKeyEnvelope
+	{
+		uint64_t setupKey = 0u;
+		uint64_t matchSeed = 0u;
+		uint8_t stageId = 0u;
+		uint8_t stageForm = 0u;
+		uint8_t flags = 0u;
+		const uint8_t* innerData = nullptr;
+		size_t innerLen = 0u;
+	};
+
+	inline bool EncodeHandshakeSetupKeyBlob(
+		uint64_t setupKey,
+		uint8_t stageId,
+		uint8_t stageForm,
+		uint64_t matchSeed,
+		const uint8_t* innerData,
+		size_t innerLen,
+		std::vector<uint8_t>& out) noexcept
+	{
+		out.clear();
+		if (innerData == nullptr)
+			innerLen = 0u;
+		const size_t total = kHandshakeSetupKeyHeaderBytes + innerLen;
+		if (total > wiiunet::kMaxHandshakeAppBlobBytes)
+			return false;
+		out.resize(total, 0u);
+		out[0] = kHandshakeSetupKeyMagic[0];
+		out[1] = kHandshakeSetupKeyMagic[1];
+		out[2] = kHandshakeSetupKeyMagic[2];
+		out[3] = kHandshakeSetupKeyMagic[3];
+		out[4] = kHandshakeSetupKeyVersion;
+		out[5] = (innerLen > 0u) ? kHandshakeSetupKeyFlagHasInner : 0u;
+		out[6] = stageId;
+		out[7] = (stageForm != 0u) ? 1u : 0u;
+		auto putBe64 = [&](size_t off, uint64_t v) noexcept {
+			for (size_t i = 0u; i < 8u; ++i)
+				out[off + i] = static_cast<uint8_t>((v >> (56u - i * 8u)) & 0xFFu);
+		};
+		putBe64(8u, setupKey);
+		putBe64(16u, matchSeed);
+		if (innerLen > 0u)
+			std::memcpy(out.data() + kHandshakeSetupKeyHeaderBytes, innerData, innerLen);
+		return true;
+	}
+
+	inline bool TryDecodeHandshakeSetupKeyBlob(
+		const uint8_t* data,
+		size_t len,
+		HandshakeSetupKeyEnvelope& out) noexcept
+	{
+		out = HandshakeSetupKeyEnvelope{};
+		if (data == nullptr || len < kHandshakeSetupKeyHeaderBytes || len > wiiunet::kMaxHandshakeAppBlobBytes)
+			return false;
+		if (data[0] != kHandshakeSetupKeyMagic[0] ||
+		    data[1] != kHandshakeSetupKeyMagic[1] ||
+		    data[2] != kHandshakeSetupKeyMagic[2] ||
+		    data[3] != kHandshakeSetupKeyMagic[3] ||
+		    data[4] != kHandshakeSetupKeyVersion)
+			return false;
+		auto getBe64 = [&](size_t off) noexcept -> uint64_t {
+			uint64_t v = 0u;
+			for (size_t i = 0u; i < 8u; ++i)
+				v = (v << 8u) | static_cast<uint64_t>(data[off + i]);
+			return v;
+		};
+		out.flags = data[5];
+		out.stageId = data[6];
+		out.stageForm = data[7];
+		out.setupKey = getBe64(8u);
+		out.matchSeed = getBe64(16u);
+		if (len > kHandshakeSetupKeyHeaderBytes)
+		{
+			out.innerData = data + kHandshakeSetupKeyHeaderBytes;
+			out.innerLen = len - kHandshakeSetupKeyHeaderBytes;
+		}
+		return true;
+	}
+
+	inline void UnwrapHandshakeSetupKeyBlob(
+		const uint8_t* data,
+		size_t len,
+		const uint8_t*& innerDataOut,
+		size_t& innerLenOut) noexcept
+	{
+		HandshakeSetupKeyEnvelope env{};
+		if (TryDecodeHandshakeSetupKeyBlob(data, len, env))
+		{
+			innerDataOut = env.innerData;
+			innerLenOut = env.innerLen;
+			return;
+		}
+		innerDataOut = data;
+		innerLenOut = (data != nullptr) ? len : 0u;
+	}
+
+	// Post-handshake setup-key verifier: returns error string on mismatch when BOTH
+	// local and peer emitted an S4SK envelope; returns std::nullopt on exact match
+	// or backward-compatible legacy peer without S4SK.
+	inline std::optional<std::string> VerifyHandshakeSetupKeyBlobs(
+		int localSlot,
+		int numPlayers,
+		const wiiunet::AppBlob& localBlob,
+		const std::array<wiiunet::AppBlob, wiiunet::kMaxPlayers>& peerBlobs,
+		int* mismatchSlotOut = nullptr)
+	{
+		if (mismatchSlotOut)
+			*mismatchSlotOut = -1;
+		HandshakeSetupKeyEnvelope localEnv{};
+		if (!TryDecodeHandshakeSetupKeyBlob(localBlob.data.data(), localBlob.size(), localEnv))
+			return std::nullopt;
+		const int n = std::clamp(numPlayers, 1, wiiunet::kMaxPlayers);
+		for (int s = 0; s < n; ++s)
+		{
+			if (s == localSlot)
+				continue;
+			const auto& pb = peerBlobs[static_cast<size_t>(s)];
+			HandshakeSetupKeyEnvelope peerEnv{};
+			if (!TryDecodeHandshakeSetupKeyBlob(pb.data.data(), pb.size(), peerEnv))
+				continue; // Backward-compatible with older clients / 4glory-jit without S4SK
+			if (peerEnv.setupKey != localEnv.setupKey ||
+			    peerEnv.stageId != localEnv.stageId ||
+			    peerEnv.stageForm != localEnv.stageForm)
+			{
+				if (mismatchSlotOut)
+					*mismatchSlotOut = s;
+				char msg[256]{};
+				std::snprintf(
+					msg, sizeof(msg),
+					"Match setup mismatch with P%d (local stage=%u form=%u key=0x%016llx != peer stage=%u form=%u key=0x%016llx)",
+					s + 1,
+					static_cast<unsigned>(localEnv.stageId),
+					static_cast<unsigned>(localEnv.stageForm),
+					static_cast<unsigned long long>(localEnv.setupKey),
+					static_cast<unsigned>(peerEnv.stageId),
+					static_cast<unsigned>(peerEnv.stageForm),
+					static_cast<unsigned long long>(peerEnv.setupKey));
+				return std::string(msg);
+			}
+		}
+		return std::nullopt;
+	}
+
+	// -------------------------------------------------------------------------
+	// P0-5: CrossplayDigestV2 sub-digest exchange & mismatch attribution mask
+	// (bit0=rng, bit1=glob, bit2=f0, bit3=f1)
+	// -------------------------------------------------------------------------
+	inline constexpr uint8_t kSetupActionDesyncDigestV2 = 0x54u;
+	inline constexpr size_t kDesyncDigestV2WireBytes = 22u;
+
+	struct DesyncDigestV2Summary
+	{
+		int32_t frame = -1;
+		uint32_t rngCrc = 0u;
+		uint32_t globalCrc = 0u;
+		uint32_t f0Crc = 0u;
+		uint32_t f1Crc = 0u;
+		bool valid = false;
+	};
+
+	inline bool EncodeDesyncDigestV2Wire(const DesyncDigestV2Summary& d,
+	                                     std::array<uint8_t, kDesyncDigestV2WireBytes>& out) noexcept
+	{
+		if (!d.valid || d.frame < 0)
+			return false;
+		out[0] = 'D';
+		out[1] = '2';
+		auto putBe32 = [&](size_t off, uint32_t v) noexcept {
+			out[off + 0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+			out[off + 1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+			out[off + 2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+			out[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+		};
+		putBe32(2u, static_cast<uint32_t>(d.frame));
+		putBe32(6u, d.rngCrc);
+		putBe32(10u, d.globalCrc);
+		putBe32(14u, d.f0Crc);
+		putBe32(18u, d.f1Crc);
+		return true;
+	}
+
+	inline bool DecodeDesyncDigestV2Wire(const uint8_t* data, size_t len, DesyncDigestV2Summary& out) noexcept
+	{
+		out = DesyncDigestV2Summary{};
+		if (data == nullptr || len < kDesyncDigestV2WireBytes || data[0] != 'D' || data[1] != '2')
+			return false;
+		auto getBe32 = [&](size_t off) noexcept -> uint32_t {
+			return (static_cast<uint32_t>(data[off + 0]) << 24u) |
+			       (static_cast<uint32_t>(data[off + 1]) << 16u) |
+			       (static_cast<uint32_t>(data[off + 2]) << 8u) |
+			       static_cast<uint32_t>(data[off + 3]);
+		};
+		const uint32_t rawFrame = getBe32(2u);
+		if (rawFrame > 10000000u)
+			return false;
+		out.frame = static_cast<int32_t>(rawFrame);
+		out.rngCrc = getBe32(6u);
+		out.globalCrc = getBe32(10u);
+		out.f0Crc = getBe32(14u);
+		out.f1Crc = getBe32(18u);
+		out.valid = true;
+		return true;
+	}
+
+	inline constexpr uint32_t ComputeCrossplayDigestMismatchMask(
+		const DesyncDigestV2Summary& localDigest,
+		const DesyncDigestV2Summary& remoteDigest) noexcept
+	{
+		uint32_t mask = 0u;
+		if (localDigest.rngCrc != remoteDigest.rngCrc)
+			mask |= (1u << 0u);
+		if (localDigest.globalCrc != remoteDigest.globalCrc)
+			mask |= (1u << 1u);
+		if (localDigest.f0Crc != remoteDigest.f0Crc)
+			mask |= (1u << 2u);
+		if (localDigest.f1Crc != remoteDigest.f1Crc)
+			mask |= (1u << 3u);
+		return mask;
+	}
+
+	void ResetLastWiiuNetDesyncDiagnostics() noexcept;
+	bool GetLastWiiuNetDesyncFrame(int32_t& frameOut) noexcept;
+	bool GetLastWiiuNetRemoteDesyncDigest(DesyncDigestV2Summary& out) noexcept;
 
 	// Local pre-wire GC Trigger Fix policy (hard-locked OFF on Vanilla; updated by ForGlorySmash4Extensions).
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept;

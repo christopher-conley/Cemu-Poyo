@@ -4,6 +4,8 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/LatteSmash4SyncPipelinePolicy.h"
+#include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteSmash4TangentFallback.h"
 
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
@@ -203,32 +205,43 @@ bool VulkanRenderer::IsAsyncPipelineAllowed(uint32 numIndices)
 	if (IsTracingToolEnabled())
 		return false;
 	CachedFBOVk* currentFBO = m_state.activeFBO;
+	if (!currentFBO)
+		return false;
+
+	const uint32_t vgtStrmoutEn = LatteGPUState.contextRegister[mmVGT_STRMOUT_EN];
+	const bool hasDepthBuffer = currentFBO->hasDepthBuffer();
+	const bool zEnable = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE();
+	const auto fboExtend = currentFBO->GetExtend();
+	const uint32_t numColorBuffers = currentFBO->calculateNumColorBuffers();
+	const bool isSmash4 = LatteSmash4TangentFallback::IsSmash4TitleId(CafeSystem::GetForegroundTitleId());
+	const bool forceSyncWindow = isSmash4 && OnlinePlugin::ShouldForceSyncPipelineCompile();
+
+	// Unconditionally forbid async skip on GPU StreamOut (checked above game-specific guards)
+	// and compile Smash 4 persistent one-shot offscreen color RTT bakes synchronously while
+	// keeping TV (1280x720 / 1920x1080), DRC (854x480), and 3D gameplay passes async.
+	if (LatteSmash4SyncPipelinePolicy::IsSmash4SyncPipelineRequired(
+		    vgtStrmoutEn,
+		    isSmash4,
+		    numColorBuffers,
+		    static_cast<uint32_t>(fboExtend.width),
+		    static_cast<uint32_t>(fboExtend.height),
+		    hasDepthBuffer,
+		    zEnable,
+		    numIndices,
+		    forceSyncWindow))
+		return false;
 
 	if (CafeSystem::GetForegroundTitleCompatibility() == CafeSystem::TitleCompatibility::TekkenTagTournament2)
 	{
 		// stricter rules for Tekken Tag Tournament 2 which uses on-GPU texture compression and streamout for persistent vertex data
-		if (LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0)
-			return false;
-		if (numIndices <= 6 && currentFBO->hasDepthBuffer() && !LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_Z_ENABLE())
+		if (numIndices <= 6 && hasDepthBuffer && !zEnable)
 			return false;
 	}
-
-	auto fboExtend = currentFBO->GetExtend();
 
 	if (fboExtend.width == 1600 && fboExtend.height == 1600)
 		return false; // Splatoon ink mechanics use 1600x1600 R8 and R8G8 framebuffers, this resolution is rare enough that we can just blacklist it globally
 
-	// One-shot offscreen Mii face-mask (FFLInitCharModelGPUStep, up to 1024x1024) and
-	// Battle % HUD 3D bust (MiiHudBust 0x029C7188) color RTTs must compile synchronously
-	// during the bounded Mii bake window so cold caches never bake headless HUDs or glitched faces.
-	// Strictly excludes TV (1280x720 / 1920x1080), DRC (854x480), and depth-only shadow maps.
-	if (currentFBO->calculateNumColorBuffers() > 0 &&
-	    fboExtend.width <= 1024 && fboExtend.height <= 1024 &&
-	    !(fboExtend.width == 854 && fboExtend.height == 480) &&
-	    OnlinePlugin::ShouldForceSyncPipelineCompile())
-		return false;
-
-	if (currentFBO->hasDepthBuffer())
+	if (hasDepthBuffer)
 		return true; // aggressive filter but seems to work well so far
 
 	// small index count (3,4,5,6) is often associated with full-viewport quads (which are considered essential due to often being used to generate persistent textures)
@@ -1524,10 +1537,12 @@ bool VulkanRenderer::draw_execute_precheck(uint32 instanceCount, uint32& count, 
 		if (count < 3)
 			return true;
 	}
+	if (m_state.drawSequenceSkip)
+		return true;
 	// prepare streamout
 	m_streamoutState.verticesPerInstance = count;
 	LatteStreamout_PrepareDrawcall(count, instanceCount);
-	return m_state.drawSequenceSkip;
+	return false;
 }
 
 void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
@@ -1605,7 +1620,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
-		// invalid/uninitialized pipeline
+		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
+		LatteStreamout_AbortDrawcall();
 		m_state.activeVertexDS = nullptr;
 		m_state.drawSequenceSkip = true;
 		return;
@@ -1777,7 +1793,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
-		// invalid/uninitialized pipeline
+		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
+		LatteStreamout_AbortDrawcall();
 		m_state.drawSequenceSkip = true;
 		return;
 	}

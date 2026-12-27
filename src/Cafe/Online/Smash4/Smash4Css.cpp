@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
+#include "Cafe/Online/Smash4/Smash4OverlayUi.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -626,10 +627,24 @@ namespace Smash4Online::Detail
 			else if (rm.joining)
 				roomRuleTitle = "Joining...";
 
+			std::string headerVisLine(visStr);
+			if (rm.inRoom)
+			{
+				uint8_t roomCap = rm.maxPlayers;
+				if (roomCap < 2u)
+				{
+					int openCnt = 0;
+					for (int i = 0; i < 4 && i < static_cast<int>(rm.slots.size()); ++i)
+						if (IsRoomSlotOpen(rm, i)) ++openCnt;
+					roomCap = static_cast<uint8_t>(std::clamp(openCnt, 2, 4));
+				}
+				headerVisLine += " | " + std::to_string(roomCap) + "P";
+			}
+
 			publishedHeaderLine1 = roomRuleTitle;
 			publishedHeaderLine2 = roomCpActive
 				? ("Pick Fighter (" + std::to_string(roomCpSecs) + "s)")
-				: std::string(visStr);
+				: headerVisLine;
 
 			std::string subLabel;
 			if (!transientErr.empty())
@@ -2046,6 +2061,45 @@ namespace Smash4Online::Detail
 	}
 
 	// ---- Layer C Phase 2: Native 4-Panel Room CSS click handlers & per-slot text/team hooks ----
+	namespace
+	{
+		void ToggleEmptyRoomSlotFromClick(const BrawlOnlineCore::RoomSnapshot& rm, int panelIdx, int rslot, const char* source)
+		{
+			const bool curOpen = IsRoomSlotOpen(rm, rslot);
+			int openCount = 0;
+			for (int i = 0; i < 4 && i < static_cast<int>(rm.slots.size()); ++i)
+				if (IsRoomSlotOpen(rm, i)) ++openCount;
+			if ((!curOpen || openCount > 2) && RoomSetSlot(rslot, !curOpen))
+			{
+				const auto updatedRm = GetEffectiveRoomSnapshot();
+				uint8_t cap = updatedRm.maxPlayers;
+				if (cap < 2u || cap > 4u)
+				{
+					int updatedOpen = 0;
+					for (int i = 0; i < 4 && i < static_cast<int>(updatedRm.slots.size()); ++i)
+						if (IsRoomSlotOpen(updatedRm, i)) ++updatedOpen;
+					cap = static_cast<uint8_t>(std::clamp(updatedOpen, 2, 4));
+				}
+				SetRoomRulesToast("Room slots: " + std::to_string(cap) + "P", 2);
+				{
+					std::lock_guard lk(g_mtx);
+					g_panelTexts.fill({});
+					g_cssLastPanelHidePromptMask = 0xFFu;
+					g_cssLastPanelClosedMask = 0xFFu;
+					g_cssMsbtRefreshPending = true;
+				}
+				UpdateOnlineCssMsbtOverrides();
+				g_pendingCssSfx.store(1u, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room panel {} (slot {}) {} clicked -> open={}, cap={}P",
+					panelIdx + 1, rslot, source, !curOpen ? 1 : 0, cap);
+			}
+			else
+			{
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+			}
+		}
+	} // namespace
+
 	PoyoBridge::GuestHookAction HookCssPanelNameClick(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// "name" widget onClick(widgetThis, cursorObj) at 0x028BB95C, slot = *(int8_t*)(widgetThis + 0x18).
@@ -2094,27 +2148,7 @@ namespace Smash4Online::Detail
 			}
 			else if (rm.isHost && !sl.occupied && rm.roomStatus == 0)
 			{
-				const bool curOpen = IsRoomSlotOpen(rm, rslot);
-				int openCount = 0;
-				for (int i = 0; i < static_cast<int>(rm.slots.size()); ++i)
-					if (IsRoomSlotOpen(rm, i)) ++openCount;
-				if (!curOpen || openCount > 2)
-				{
-					RoomSetSlot(rslot, !curOpen);
-					{
-						std::lock_guard lk(g_mtx);
-						g_panelTexts[rslot].clear();
-						g_cssLastPanelHidePromptMask = 0xFFu;
-						g_cssLastPanelClosedMask = 0xFFu;
-					}
-					g_pendingCssSfx.store(1u, std::memory_order_release);
-					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room panel {} (slot {}) name clicked -> open={}",
-						panelIdx + 1, rslot, !curOpen ? 1 : 0);
-				}
-				else
-				{
-					g_pendingCssSfx.store(3u, std::memory_order_release);
-				}
+				ToggleEmptyRoomSlotFromClick(rm, panelIdx, rslot, "name");
 			}
 		}
 		return PoyoBridge::GuestHookAction::Return;
@@ -2211,25 +2245,7 @@ namespace Smash4Online::Detail
 			}
 			else if (rslot != localSlot && rm.isHost && !sl.occupied && rm.roomStatus == 0)
 			{
-				const bool curOpen = IsRoomSlotOpen(rm, rslot);
-				int openCount = 0;
-				for (int i = 0; i < static_cast<int>(rm.slots.size()); ++i)
-					if (IsRoomSlotOpen(rm, i)) ++openCount;
-				if (!curOpen || openCount > 2)
-				{
-					RoomSetSlot(rslot, !curOpen);
-					{
-						std::lock_guard lk(g_mtx);
-						g_panelTexts[rslot].clear();
-						g_cssLastPanelHidePromptMask = 0xFFu;
-						g_cssLastPanelClosedMask = 0xFFu;
-					}
-					g_pendingCssSfx.store(1u, std::memory_order_release);
-				}
-				else
-				{
-					g_pendingCssSfx.store(3u, std::memory_order_release);
-				}
+				ToggleEmptyRoomSlotFromClick(rm, panelIdx, rslot, "panel");
 			}
 		}
 		return PoyoBridge::GuestHookAction::Return;
@@ -3724,8 +3740,9 @@ namespace Smash4Online::Detail
 							if (g_hasLumenMcSetVisible && panelObjs[slotIdx] >= 0x10000000u &&
 							    memory_isAddressRangeAccessible(panelObjs[slotIdx] + 0x34u, 8))
 							{
-								const bool showName = (slotIdx < static_cast<int>(room.slots.size()) && room.slots[slotIdx].occupied);
-								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObjs[slotIdx] + 0x34u, showName ? 1u : 0u);
+								// Keep nameplate MovieClip visible for all 4 Room slots so unoccupied
+								// slots show "OPEN" / dimmed "CLOSED" and hosts can click P3/P4 to toggle capacity.
+								PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObjs[slotIdx] + 0x34u, 1u);
 							}
 							ctx.gpr[3] = savedR3;
 							ctx.gpr[4] = savedR4;
@@ -3795,22 +3812,23 @@ namespace Smash4Online::Detail
 						const bool hidePrompt = (curHideMask & bit) != 0u;
 						const uint16_t wins = (occ ? room.slots[slotIdx].wins : 0u);
 
-						if ((settlePass || ((curOccMask ^ prevOccMask) & bit) != 0u) &&
+						if ((ShouldRefreshRoomPanelSlot(settlePass, prevOccMask, curOccMask, slotIdx) ||
+						     ShouldRefreshRoomPanelSlot(settlePass, prevClosedMask, curClosedMask, slotIdx)) &&
 						    panelObjs[slotIdx] >= 0x10000000u && memory_isAddressRangeAccessible(panelObjs[slotIdx] + 0x34u, 8u))
 						{
-							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObjs[slotIdx] + 0x34u, occ ? 1u : 0u);
+							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, panelObjs[slotIdx] + 0x34u, 1u);
 						}
-						if ((settlePass || ((curClosedMask ^ prevClosedMask) & bit) != 0u) &&
+						if (ShouldRefreshRoomPanelSlot(settlePass, prevClosedMask, curClosedMask, slotIdx) &&
 						    panelObjs[slotIdx] >= 0x10000000u)
 						{
 							ApplyPanelClosedDimmingNative(ctx, panelObjs[slotIdx], isClosed);
 						}
-						if ((settlePass || ((curHideMask ^ prevHideMask) & bit) != 0u) &&
+						if (ShouldRefreshRoomPanelSlot(settlePass, prevHideMask, curHideMask, slotIdx) &&
 						    nothingWidgets[slotIdx] >= 0x10000000u)
 						{
 							SetPanelNothingCtrVisibleNative(ctx, nothingWidgets[slotIdx], !hidePrompt);
 						}
-						if ((settlePass || ((curWinMask ^ prevWinMask) & bit) != 0u || wins != lastWins[slotIdx]) &&
+						if ((ShouldRefreshRoomPanelSlot(settlePass, prevWinMask, curWinMask, slotIdx) || wins != lastWins[slotIdx]) &&
 						    winWidgets[slotIdx] >= 0x10000000u && memory_isAddressRangeAccessible(winWidgets[slotIdx] + 0x24u, 8u))
 						{
 							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, winWidgets[slotIdx] + 0x24u, (wins > 0u) ? 1u : 0u);

@@ -2029,15 +2029,91 @@ namespace Smash4Online
 		return inRoom || hasActiveHandover || inMatchNet || inMatchWithPlayers;
 	}
 
-	// Free-Play Rooms (bestOf == 0, no active StageSetup) return cleanly to Room CSS on desync
-	// instead of entering an unsynced Game-2 StageSelectScene; Ranked and Bo3/Bo5 sets replay stage.
+	// Minimum simulation frame (>120f) and single-retry cap for mid-match desync recovery.
+	// Deterministic early / Frame-0 / zero-rollback desyncs never auto-replay; Free-Play Rooms
+	// (bestOf == 0) always return cleanly to Room CSS even if stageSetupActive is still true.
+	inline constexpr uint64_t kDesyncReplayMinSimFrame = 121u;
+	inline constexpr uint32_t kMaxMidMatchDesyncRetries = 1u;
+
 	inline constexpr bool ShouldReplayStageOnDesync(
 		bool isDesyncAbort, bool rankedNow, bool inRoomNow,
-		uint8_t roomBestOf, bool stageSetupActive, uint32_t desyncRecoveryCount) noexcept
+		uint8_t roomBestOf, bool stageSetupActive, uint32_t desyncRecoveryCount,
+		uint64_t simFrame = UINT64_MAX, uint64_t rollbacksTriggered = 1u) noexcept
 	{
+		(void)stageSetupActive;
+		const bool eligibleMode = rankedNow || (inRoomNow && roomBestOf >= 3u);
+		const bool isMidMatchWithRollbacks =
+			(simFrame >= kDesyncReplayMinSimFrame) && (rollbacksTriggered > 0u);
 		return isDesyncAbort &&
-		       (rankedNow || (inRoomNow && (roomBestOf >= 3u || stageSetupActive))) &&
-		       (desyncRecoveryCount < 3u);
+		       eligibleMode &&
+		       isMidMatchWithRollbacks &&
+		       (desyncRecoveryCount <= kMaxMidMatchDesyncRetries);
+	}
+
+	// Resimulation-safe abort banner countdown stepper (P0-1): decrements strictly on live
+	// frames (!isResimulating) so rollback resimulation bursts never burn down a 90-frame
+	// desync/disconnect banner in 14..34 live frames.
+	inline constexpr bool StepAbortBannerCountdown(int& countdownFrames, bool isResimulating) noexcept
+	{
+		if (isResimulating)
+			return false;
+		if (countdownFrames > 0)
+			--countdownFrames;
+		return countdownFrames <= 0;
+	}
+
+	// Deterministic fresh matchSeed for the single allowed mid-match DesyncReplay retry.
+	inline constexpr uint64_t NextDesyncReplaySeed(uint64_t prevSeed, uint32_t retryIndex) noexcept
+	{
+		uint64_t z = prevSeed + 0x9E3779B97F4A7C15ULL * (static_cast<uint64_t>(retryIndex) + 1ULL);
+		z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+		z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+		return z ^ (z >> 31u);
+	}
+
+	// Derives a fresh numeric session_id matchId string for DesyncReplay transport reconfiguration
+	// without mutating the canonical handover matchId used for post-match telemetry.
+	inline std::string BuildDesyncReplaySessionMatchId(std::string_view baseMatchId, uint32_t retryIndex)
+	{
+		uint64_t baseNum = 0u;
+		bool hasDigits = false;
+		for (char c : baseMatchId)
+		{
+			if (c < '0' || c > '9')
+			{
+				hasDigits = false;
+				break;
+			}
+			hasDigits = true;
+			baseNum = baseNum * 10u + static_cast<uint64_t>(c - '0');
+			if (baseNum > 0xFFFFFFFFULL)
+				baseNum &= 0xFFFFFFFFULL;
+		}
+		if (!hasDigits || baseNum == 0u)
+		{
+			uint64_t h = 14695981039346656037ULL;
+			for (unsigned char c : baseMatchId)
+			{
+				h ^= c;
+				h *= 1099511628211ULL;
+			}
+			baseNum = (h & 0x7FFFFFFFULL) | 1ULL;
+		}
+		uint32_t nextId = static_cast<uint32_t>((baseNum ^ (0x51A7B3D1u * (retryIndex + 1u))) & 0xFFFFFFFFu);
+		if (nextId == 0u || nextId == static_cast<uint32_t>(baseNum & 0xFFFFFFFFu))
+			nextId = static_cast<uint32_t>((baseNum + 1u) & 0xFFFFFFFFu);
+		if (nextId == 0u)
+			nextId = 1u;
+		return std::to_string(nextId);
+	}
+
+	// Advances active game number for OnSimStart engage without inflating g1 -> g2 -> g3
+	// on DesyncReplay retries (P0-1).
+	inline constexpr uint32_t ResolveNextActiveGameNumber(uint32_t currentGameNumber, bool isDesyncReplayRetry) noexcept
+	{
+		if (isDesyncReplayRetry && currentGameNumber > 0u)
+			return currentGameNumber;
+		return currentGameNumber + 1u;
 	}
 
 	// 1v1 Room S4MS negotiation: if a Room Guest was launched before picking a fighter and all
@@ -3072,7 +3148,7 @@ namespace Smash4Online
 		}
 		if (!hasExplicitRulesetHandicap && modAllows)
 		{
-			const uint16_t req = (modMaxPct > 0u) ? modMaxPct : kMaxDirectHandicapPct;
+			const uint16_t req = (modMaxPct > 0u) ? modMaxPct : kMaxRoomCustomHandicapPct;
 			return ResolveEffectiveHandicapPolicy(
 				BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, req);
 		}
@@ -5307,12 +5383,12 @@ namespace Smash4Online
 		}
 		const uint8_t clampedLive = ClampHandicapIdxForPolicy(liveSlotHcIdx, hcPol);
 		const uint8_t clampedRem = ClampHandicapIdxForPolicy(rememberedHcIdx, hcPol);
-		const bool holdingOrNoFighter = coinHeld || (liveFid == 0xFFu);
 		const bool fighterOrCoinTransition = (liveFid != prevFid) || (coinHeld != prevCoinHeld);
-		if (clampedLive == 0u && clampedRem > 0u && (holdingOrNoFighter || fighterOrCoinTransition))
+		if (clampedLive == 0u && clampedRem > 0u && fighterOrCoinTransition)
 		{
 			// Retail CSS coin pickup/drop or fighter swap zeroed entry92[0]; preserve the player's
-			// remembered handicap seamlessly (the dial can only be edited when coin is placed on a fighter).
+			// remembered handicap seamlessly while allowing intentional dial edits to 0% on any
+			// steady frame (whether the coin is placed on a fighter or held in hand, #199).
 			res.effectiveIdx = clampedRem;
 			res.nextRememberedIdx = clampedRem;
 			res.writeToGuestSlot = true;
@@ -5324,6 +5400,24 @@ namespace Smash4Online
 		res.writeToGuestSlot = (clampedLive != liveSlotHcIdx);
 		res.writeGlobalCache = true;
 		return res;
+	}
+
+	// Returns true when a 4-slot Room CSS Lumen bitmask cache requires pushing an update for
+	// `slotIdx`. A sentinel prevMask of 0xFFu ALWAYS forces every slot to refresh (both 0->1 and
+	// 1->0 transitions; testing `(cur ^ prev) & bit` alone silently skipped bits whose new value
+	// was 1, leaving stale "PRESS START TO READY" prompts on newly CLOSED slots).
+	inline constexpr bool ShouldRefreshRoomPanelSlot(
+		bool settlePass,
+		uint8_t prevMask,
+		uint8_t curMask,
+		int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 4)
+			return false;
+		if (settlePass || prevMask == 0xFFu)
+			return true;
+		const uint8_t bit = static_cast<uint8_t>(1u << slotIdx);
+		return ((curMask ^ prevMask) & bit) != 0u;
 	}
 
 	// Shutdown / reset state on emulator exit.

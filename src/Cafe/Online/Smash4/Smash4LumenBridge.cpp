@@ -483,6 +483,8 @@ namespace Smash4Online::Detail
 	}
 
 
+	void ArmSceneLoadSyncCompileWindow(const char* sceneName, size_t len) noexcept;
+
 	void UpdateSceneNameFromGuestArg(uint32_t strPtr) noexcept
 	{
 		if (strPtr < 0x02000000u || !memory_isAddressRangeAccessible(strPtr, 4))
@@ -501,6 +503,7 @@ namespace Smash4Online::Detail
 		}
 		if (len < 4)
 			return;
+		ArmSceneLoadSyncCompileWindow(buf, len);
 		std::lock_guard lk(g_mtx);
 		g_currentScene.assign(buf, len);
 	}

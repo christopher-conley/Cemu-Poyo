@@ -252,7 +252,7 @@ namespace ForGloryOnline::CoreBackend
 	std::vector<BrawlOnlineCore::StageSetupAction> StageSetupGetActions();
 	void StageSetupOnGameResult(uint8_t winnerPort, uint16_t stageId);
 	void StageSetupOnGameNotCounted();
-	void StageSetupOnGameDesyncRestart(uint16_t stageId);
+	void StageSetupOnGameDesyncRestart(uint16_t stageId, uint8_t stageForm = 0u);
 	BrawlOnlineCore::StageSetupView StageSetupCurrent();
 
 	void RankedOnSessionStart(const BrawlOnlineCore::MatchHandover& handover);
@@ -354,6 +354,12 @@ namespace ForGloryOnline::CoreBackend
 		std::optional<uint64_t> shaderSyncStalls;
 		std::optional<uint64_t> shaderAsyncSkips;
 		std::optional<uint64_t> shaderMaxCompileUs;
+
+		// Optional desync diagnostics (Locked Contract A; omitted/null when unavailable)
+		std::optional<uint32_t> desyncFrame;
+		std::optional<uint16_t> stageId;
+		std::optional<uint8_t> stageForm;
+		std::optional<uint32_t> digestMismatchMask;
 	};
 
 	std::string GetConfiguredRegion();

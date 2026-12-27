@@ -157,13 +157,17 @@ void padscoreExport_WPADProbe(PPCInterpreter_t* hCPU)
 		return;
 	}
 
+	const bool netMatchLaunchOrActive =
+		Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+		OnlinePlugin::IsMatchActiveForSlot(0xFFu);
 	if (Rollback::ShouldSuppressLiveKpadInRollback(
 	        Rollback::IsSessionRunning(),
 	        Rollback::IsNetConnected(),
 	        OnlinePlugin::IsGameplayRollbackEligible(),
 	        Rollback::IsGCMode(),
 	        /*isVirtualRollbackPro=*/false,
-	        /*hasRollbackInput=*/false))
+	        /*hasRollbackInput=*/false,
+	        netMatchLaunchOrActive))
 	{
 		if (type)
 			*type = 253;
@@ -864,13 +868,17 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		return 1;
 	}
 
+	const bool netMatchLaunchOrActive =
+		Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+		OnlinePlugin::IsMatchActiveForSlot(0xFFu);
 	if (Rollback::ShouldSuppressLiveKpadInRollback(
 	        Rollback::IsSessionRunning(),
 	        Rollback::IsNetConnected(),
 	        OnlinePlugin::IsGameplayRollbackEligible(),
 	        Rollback::IsGCMode(),
 	        isVirtual,
-	        hasRbInput))
+	        hasRbInput,
+	        netMatchLaunchOrActive))
 	{
 		if (errResult)
 			*errResult = KPAD_ERROR::NO_CONTROLLER;
@@ -895,7 +903,8 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	        OnlinePlugin::IsGameplayRollbackEligible(),
 	        Rollback::IsGCMode(),
 	        isVirtual,
-	        hasRbInput))
+	        hasRbInput,
+	        netMatchLaunchOrActive))
 	{
 		uint64 currentTime = coreinit::OSGetTime();
 		uint64 timeDif = currentTime - g_kpadLastRead[channel];

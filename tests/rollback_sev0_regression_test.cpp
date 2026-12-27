@@ -11,7 +11,10 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
 
+#include "picojson.h"
+#include "smash4_online/mii_sync.h"
 #include "smash4_online/spectate_stream.h"
 #include "wiiunet/loop_watch.h"
 #include "wiiunet/transport.h"
@@ -1052,6 +1055,350 @@ namespace
 		std::filesystem::remove_all(tmpDir, ec);
 		std::printf("[OK] TestPeerChatDisabledDrainUnderDetailG_mtxNoDeadlock\n");
 	}
+
+	// =========================================================================
+	// Test 10 [0.3.18 P0-1]: Free-Play Room DesyncReplay gating, early/rb==0
+	// rejection, 1-retry cap, fresh seed/session_id, game_number preservation,
+	// and resimulation-safe abort banner countdown.
+	// =========================================================================
+	void TestV0318P01DesyncReplayGatingAndResimCountdown()
+	{
+		using namespace Smash4Online;
+
+		// 1. Free-Play Room (bestOf==0) MUST NEVER replay on desync even with stageSetupActive==true!
+		SEV0_CHECK(!ShouldReplayStageOnDesync(true, false, true, 0u, false, 0u, 500u, 4u));
+		SEV0_CHECK(!ShouldReplayStageOnDesync(true, false, true, 0u, true, 0u, 500u, 4u));
+		SEV0_CHECK(!ShouldReplayStageOnDesync(true, false, true, 0u, true, 1u, 1000u, 10u));
+		REACHED("p0_1_free_play_room_never_replays_desync");
+
+		// 2. Deterministic early/Frame-0 desyncs (simFrame <= 120) or zero-rollback desyncs NEVER auto-replay!
+		for (uint64_t earlyFrame : { 0ull, 14ull, 30ull, 65ull, 91ull, 120ull })
+		{
+			SEV0_CHECK(!ShouldReplayStageOnDesync(true, true, false, 0u, true, 1u, earlyFrame, 5u));
+			SEV0_CHECK(!ShouldReplayStageOnDesync(true, false, true, 3u, true, 1u, earlyFrame, 5u));
+		}
+		SEV0_CHECK(!ShouldReplayStageOnDesync(true, true, false, 0u, true, 1u, 600u, 0u));
+		SEV0_CHECK(!ShouldReplayStageOnDesync(true, false, true, 5u, true, 1u, 600u, 0u));
+		REACHED("p0_1_early_or_zero_rb_desync_never_replays");
+
+		// 3. Genuine mid-match Ranked / Bo3+ Room desync (>120f && rollbacks > 0) caps strictly at 1 retry!
+		SEV0_CHECK(ShouldReplayStageOnDesync(true, true, false, 0u, false, 1u, 121u, 1u));
+		SEV0_CHECK(ShouldReplayStageOnDesync(true, false, true, 3u, false, 1u, 300u, 3u));
+		SEV0_CHECK(!ShouldReplayStageOnDesync(true, true, false, 0u, false, 2u, 300u, 3u));
+		SEV0_CHECK(!ShouldReplayStageOnDesync(true, false, true, 3u, false, 2u, 300u, 3u));
+		REACHED("p0_1_midmatch_desync_capped_at_one_retry");
+
+		// 4. Fresh deterministic matchSeed & session_id for retry + g_activeGameNumber not inflated!
+		const uint64_t seed0 = 0x1122334455667788ULL;
+		const uint64_t seed1 = NextDesyncReplaySeed(seed0, 1u);
+		SEV0_CHECK(seed1 != seed0);
+		SEV0_CHECK(seed1 == NextDesyncReplaySeed(seed0, 1u));
+		const std::string sid1 = BuildDesyncReplaySessionMatchId("1648318415", 1u);
+		SEV0_CHECK(!sid1.empty() && sid1 != "1648318415");
+		SEV0_CHECK(sid1 == BuildDesyncReplaySessionMatchId("1648318415", 1u));
+		SEV0_CHECK(ResolveNextActiveGameNumber(0u, false) == 1u);
+		SEV0_CHECK(ResolveNextActiveGameNumber(1u, true) == 1u);  // DesyncReplay keeps g1 (no 3x inflation!)
+		SEV0_CHECK(ResolveNextActiveGameNumber(3u, true) == 3u);  // Game 3 retry keeps g3
+		SEV0_CHECK(ResolveNextActiveGameNumber(1u, false) == 2u); // Normal next game advances g1 -> g2
+		REACHED("p0_1_retry_seed_session_and_game_num_invariant");
+
+		// 5. Resimulation-safe abort banner countdown: 200 resim frames MUST NOT decrement countdown!
+		int desyncBanner = 90;
+		int discBanner = 90;
+		for (int i = 0; i < 200; ++i)
+		{
+			SEV0_CHECK(!StepAbortBannerCountdown(desyncBanner, /*isResimulating=*/true));
+			SEV0_CHECK(!StepAbortBannerCountdown(discBanner, /*isResimulating=*/true));
+		}
+		SEV0_CHECK(desyncBanner == 90);
+		SEV0_CHECK(discBanner == 90);
+		for (int i = 0; i < 89; ++i)
+		{
+			SEV0_CHECK(!StepAbortBannerCountdown(desyncBanner, /*isResimulating=*/false));
+			SEV0_CHECK(!StepAbortBannerCountdown(discBanner, /*isResimulating=*/false));
+		}
+		SEV0_CHECK(desyncBanner == 1 && discBanner == 1);
+		// One final resim frame at 1 remaining must STILL not fire!
+		SEV0_CHECK(!StepAbortBannerCountdown(desyncBanner, /*isResimulating=*/true));
+		SEV0_CHECK(desyncBanner == 1);
+		// 90th live frame fires cleanly!
+		SEV0_CHECK(StepAbortBannerCountdown(desyncBanner, /*isResimulating=*/false));
+		SEV0_CHECK(StepAbortBannerCountdown(discBanner, /*isResimulating=*/false));
+		SEV0_CHECK(desyncBanner == 0 && discBanner == 0);
+		REACHED("p0_1_resim_countdown_gate_verified");
+
+		std::printf("[OK] TestV0318P01DesyncReplayGatingAndResimCountdown\n");
+	}
+
+	// =========================================================================
+	// Test 11 [0.3.18 P0-1 + P0-5]: Free-Play Room Telemetry Handover Order,
+	// Contract A desync diagnostics JSON serialization, and live 2P loopback
+	// CrossplayDigestV2 sub-digest mismatch mask exchange.
+	// =========================================================================
+	void TestV0318P01AndP05TelemetryHandoverAndDesyncDiag()
+	{
+		using namespace ForGloryOnline::CoreBackend;
+
+		// 1. Free-Play Room completed match MUST emit numeric matchId + real region (not direct-<hex>:g1 + auto).
+		{
+			MatchTelemetryPayload p{};
+			p.matchId = BuildMatchTelemetryMatchId("1648318415", 1u, 0xCAFEBABE12345678ULL);
+			p.mode = "with_friends";
+			p.modHash = "b2da7140";
+			p.region = SanitizeMatchTelemetryRegion("na-east");
+			p.clientVersion = "0.3.18";
+			p.route = "direct";
+			p.endReason = "complete";
+			p.stageId = 30u;
+			p.stageForm = 0u;
+			const std::string json = BuildMatchTelemetryJson(p);
+			picojson::value parsed;
+			const std::string err = picojson::parse(parsed, json);
+			SEV0_CHECK(err.empty() && parsed.is<picojson::object>());
+			const auto& obj = parsed.get<picojson::object>();
+			SEV0_CHECK(obj.at("matchId").get<std::string>() == "1648318415:g1");
+			SEV0_CHECK(obj.at("region").get<std::string>() == "na-east");
+			SEV0_CHECK(obj.at("desync_frame").is<picojson::null>());
+			SEV0_CHECK(static_cast<uint16_t>(obj.at("stage_id").get<double>()) == 30u);
+			SEV0_CHECK(static_cast<uint8_t>(obj.at("stage_form").get<double>()) == 0u);
+			SEV0_CHECK(obj.at("digest_mismatch_mask").is<picojson::null>());
+			REACHED("p0_1_free_play_telemetry_numeric_match_id_and_region");
+		}
+
+		// 2. Desynced match emits Contract A optional fields: desync_frame, stage_id, stage_form, digest_mismatch_mask.
+		{
+			MatchTelemetryPayload p{};
+			p.matchId = BuildMatchTelemetryMatchId("1648318420", 2u, 0xDEADBEEF00000001ULL);
+			p.mode = "ranked";
+			p.modHash = "b2da7140";
+			p.region = "na-east";
+			p.clientVersion = "0.3.18";
+			p.route = "direct";
+			p.endReason = "desync";
+			p.desyncFrame = 30u;
+			p.stageId = 43u;
+			p.stageForm = 1u;
+			p.digestMismatchMask = 0x05u; // bit0=rng | bit2=f0
+			const std::string json = BuildMatchTelemetryJson(p);
+			picojson::value parsed;
+			const std::string err = picojson::parse(parsed, json);
+			SEV0_CHECK(err.empty() && parsed.is<picojson::object>());
+			const auto& obj = parsed.get<picojson::object>();
+			SEV0_CHECK(static_cast<uint32_t>(obj.at("desync_frame").get<double>()) == 30u);
+			SEV0_CHECK(static_cast<uint16_t>(obj.at("stage_id").get<double>()) == 43u);
+			SEV0_CHECK(static_cast<uint8_t>(obj.at("stage_form").get<double>()) == 1u);
+			SEV0_CHECK(static_cast<uint32_t>(obj.at("digest_mismatch_mask").get<double>()) == 0x05u);
+			REACHED("p0_5_contract_a_desync_json_verified");
+		}
+
+		// 3. Exhaustive 16-state CrossplayDigestV2 sub-digest mismatch mask + live loopback exchange.
+		for (uint32_t expectedMask = 0u; expectedMask < 16u; ++expectedMask)
+		{
+			Rollback::DesyncDigestV2Summary a{};
+			a.frame = 30;
+			a.rngCrc = 0x11111111u;
+			a.globalCrc = 0x22222222u;
+			a.f0Crc = 0x33333333u;
+			a.f1Crc = 0x44444444u;
+			a.valid = true;
+			Rollback::DesyncDigestV2Summary b = a;
+			if (expectedMask & 1u) b.rngCrc ^= 1u;
+			if (expectedMask & 2u) b.globalCrc ^= 1u;
+			if (expectedMask & 4u) b.f0Crc ^= 1u;
+			if (expectedMask & 8u) b.f1Crc ^= 1u;
+			SEV0_CHECK(Rollback::ComputeCrossplayDigestMismatchMask(a, b) == expectedMask);
+		}
+		{
+			Rollback::WiiuNetAdapter a0;
+			Rollback::WiiuNetAdapter a1;
+			SEV0_CHECK(PairTwoLoopbackAdapters(a0, a1, 0x51000318u, /*delay=*/1, /*maxRollback=*/8));
+			Rollback::ResetLastWiiuNetDesyncDiagnostics();
+
+			Rollback::DesyncDigestV2Summary p0Dig{};
+			p0Dig.frame = 0;
+			p0Dig.rngCrc = 0xAAAA0001u;
+			p0Dig.globalCrc = 0xBBBB0002u;
+			p0Dig.f0Crc = 0xCCCC0003u;
+			p0Dig.f1Crc = 0xDDDD0004u;
+			p0Dig.valid = true;
+
+			Rollback::DesyncDigestV2Summary p1Dig = p0Dig;
+			p1Dig.globalCrc ^= 0xFFu; // bit1=glob
+			p1Dig.f1Crc ^= 0x55u;     // bit3=f1 -> mask = 0x0A
+
+			std::array<uint8_t, Rollback::kDesyncDigestV2WireBytes> wire{};
+			SEV0_CHECK(Rollback::EncodeDesyncDigestV2Wire(p1Dig, wire));
+			SEV0_CHECK(a1.SendGameSetupAction(
+				Rollback::kSetupActionDesyncDigestV2, 0xFFu,
+				std::span<const uint8_t>(wire.data(), wire.size()),
+				0u, Rollback::WiiuNetAdapter::NowUs()));
+
+			Rollback::DesyncDigestV2Summary rxDig{};
+			bool received = false;
+			for (int i = 0; i < 40 && !received; ++i)
+			{
+				a0.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				received = Rollback::GetLastWiiuNetRemoteDesyncDigest(rxDig);
+				if (!received)
+					std::this_thread::sleep_for(std::chrono::milliseconds(2)); // POLL-INTERVAL: loopback UDP drain
+			}
+			SEV0_CHECK(received && rxDig.valid && rxDig.frame == 0);
+			SEV0_CHECK(Rollback::ComputeCrossplayDigestMismatchMask(p0Dig, rxDig) == 0x0Au);
+			// Ensure kSetupActionDesyncDigestV2 was intercepted and did NOT pollute general m_rxSetupActions!
+			std::vector<Rollback::ReceivedSetupAction> leftover;
+			SEV0_CHECK(a0.DrainReceivedSetupActions(leftover) == 0u);
+			a0.Shutdown();
+			a1.Shutdown();
+			REACHED("p0_5_live_loopback_desync_digest_mask_verified");
+		}
+
+		// 4. Backward-compatible StageSetupOnGameDesyncRestart(stageId, stageForm = 0u) (Locked Contract D).
+		StageSetupOnGameDesyncRestart(43u);
+		StageSetupOnGameDesyncRestart(43u, 1u);
+		REACHED("p0_3_desync_restart_default_arg_verified");
+
+		std::printf("[OK] TestV0318P01AndP05TelemetryHandoverAndDesyncDiag\n");
+	}
+
+	// =========================================================================
+	// Test 12 [0.3.18 P0-3]: Post-S4CP / Post-S4SS / DesyncReplay Setup-Key
+	// Barrier in WiiuNetAdapter perform_handshake (local_app_blob).
+	// =========================================================================
+	void TestV0318P03PostS4cpPostS4ssSetupKeyBarrier()
+	{
+		using namespace Smash4Online;
+
+		auto makeSetup = [](uint8_t stageId, uint8_t stageForm, uint64_t seed) {
+			MatchSetup s{};
+			s.stageId = stageId;
+			s.stageForm = stageForm;
+			s.stockCount = 2u;
+			s.timeMinutes = 6u;
+			s.matchSeed = seed;
+			s.players[0].active = true;
+			s.players[0].fighterId = 4u; // Mario
+			s.players[1].active = true;
+			s.players[1].fighterId = 13u; // Fox
+			return s;
+		};
+
+		const std::array<uint8_t, 32> man = { 0xB2u, 0xDAu, 0x71u, 0x40u };
+		const EffectiveHandicapPolicy noHc{};
+		const MatchSetup sBfNormal = makeSetup(1u, 0u, 0xABCD0001ULL);
+		const MatchSetup sDl64Normal = makeSetup(48u, 0u, 0xABCD0001ULL);
+		const MatchSetup sBfOmega = makeSetup(1u, 1u, 0xABCD0001ULL);
+
+		const uint64_t keyBfNormal = ComputeMatchSetupKeyPure(sBfNormal, 0x03u, man, 1u, 10u, 0u, false, true, false, noHc);
+		const uint64_t keyDl64Normal = ComputeMatchSetupKeyPure(sDl64Normal, 0x03u, man, 1u, 10u, 0u, false, true, false, noHc);
+		const uint64_t keyBfOmega = ComputeMatchSetupKeyPure(sBfOmega, 0x03u, man, 1u, 10u, 0u, false, true, false, noHc);
+		SEV0_CHECK(keyBfNormal != keyDl64Normal);
+		SEV0_CHECK(keyBfNormal != keyBfOmega);
+
+		// Verify S4SK envelope wraps an inner S4M2 Mii blob losslessly within 256 B limit!
+		smash4_online::CustomMiiSyncRecord miiRec{};
+		SEV0_CHECK(smash4_online::build_default_custom_mii_sync_record(0u, miiRec));
+		std::vector<uint8_t> innerMii;
+		SEV0_CHECK(smash4_online::encode_handshake_app_blob(nullptr, &miiRec, innerMii, false));
+		std::vector<uint8_t> wrapped;
+		SEV0_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(
+			keyBfNormal, 1u, 0u, sBfNormal.matchSeed, innerMii.data(), innerMii.size(), wrapped));
+		SEV0_CHECK(wrapped.size() == Rollback::kHandshakeSetupKeyHeaderBytes + innerMii.size());
+		SEV0_CHECK(wrapped.size() <= wiiunet::kMaxHandshakeAppBlobBytes);
+		const uint8_t* unwrappedPtr = nullptr;
+		size_t unwrappedLen = 0u;
+		Rollback::UnwrapHandshakeSetupKeyBlob(wrapped.data(), wrapped.size(), unwrappedPtr, unwrappedLen);
+		SEV0_CHECK(unwrappedLen == innerMii.size());
+		smash4_online::DecodedHandshakeAppBlob decMii{};
+		SEV0_CHECK(smash4_online::decode_handshake_app_blob(unwrappedPtr, unwrappedLen, decMii, false));
+		SEV0_CHECK(decMii.has_custom_mii && decMii.custom_mii.mii_class == 0u);
+		REACHED("p0_3_s4sk_mii_envelope_roundtrip");
+
+		auto runHandshakePair = [](const std::vector<uint8_t>& blob0,
+		                           const std::vector<uint8_t>& blob1,
+		                           uint32_t sid,
+		                           std::string& err0Out,
+		                           std::string& err1Out) -> std::pair<bool, bool> {
+			Rollback::WiiuNetAdapter a0;
+			Rollback::WiiuNetAdapter a1;
+			Rollback::WiiuNetConfig c0{};
+			c0.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			c0.sessionId = sid;
+			c0.localSlot = 0;
+			c0.numPlayers = 2;
+			c0.localDelay = 1;
+			c0.maxRollback = 8;
+			c0.gcMode = true;
+			c0.enableEarlyInputs = false;
+			c0.bindHost = "127.0.0.1";
+			c0.handshakeTimeoutMs = 3000u;
+			if (!blob0.empty())
+				(void)c0.localAppBlob.assign(blob0.data(), blob0.size());
+
+			Rollback::WiiuNetConfig c1 = c0;
+			c1.localSlot = 1;
+			c1.localAppBlob.clear();
+			if (!blob1.empty())
+				(void)c1.localAppBlob.assign(blob1.data(), blob1.size());
+
+			if (!a0.OpenSocket(c0, err0Out) || !a1.OpenSocket(c1, err1Out))
+				return { false, false };
+			wiiunet::PeerEndpoint ep0{ 0, "127.0.0.1", a0.BoundPort() };
+			wiiunet::PeerEndpoint ep1{ 1, "127.0.0.1", a1.BoundPort() };
+			if (!a0.SetPeer(ep1, err0Out) || !a1.SetPeer(ep0, err1Out))
+				return { false, false };
+
+			bool ok0 = false;
+			bool ok1 = false;
+			std::thread t0([&]() { ok0 = a0.CompleteHandshake(err0Out, true); });
+			std::thread t1([&]() { ok1 = a1.CompleteHandshake(err1Out, true); });
+			t0.join();
+			t1.join();
+			a0.Shutdown();
+			a1.Shutdown();
+			return { ok0, ok1 };
+		};
+
+		std::vector<uint8_t> bBfNormal;
+		std::vector<uint8_t> bDl64Normal;
+		std::vector<uint8_t> bBfOmega;
+		SEV0_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(keyBfNormal, 1u, 0u, sBfNormal.matchSeed, nullptr, 0u, bBfNormal));
+		SEV0_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(keyDl64Normal, 48u, 0u, sDl64Normal.matchSeed, nullptr, 0u, bDl64Normal));
+		SEV0_CHECK(Rollback::EncodeHandshakeSetupKeyBlob(keyBfOmega, 1u, 1u, sBfOmega.matchSeed, nullptr, 0u, bBfOmega));
+
+		// Case 1: Matching setup key (with Mii on P0 and plain on P1) -> handshake PASSES!
+		{
+			std::string e0, e1;
+			const auto [ok0, ok1] = runHandshakePair(wrapped, bBfNormal, 0x51000321u, e0, e1);
+			SEV0_CHECK(ok0 && ok1);
+			REACHED("p0_3_matching_setup_key_passes_handshake");
+		}
+		// Case 2: Mismatched stageId (BF=1 vs DL64=48, report-186/187) -> BOTH peers abort in handshake BEFORE Frame 0!
+		{
+			std::string e0, e1;
+			const auto [ok0, ok1] = runHandshakePair(bBfNormal, bDl64Normal, 0x51000322u, e0, e1);
+			SEV0_CHECK(!ok0 && !ok1);
+			SEV0_CHECK(e0.find("mismatch") != std::string::npos);
+			SEV0_CHECK(e1.find("mismatch") != std::string::npos);
+			REACHED("p0_3_stage_id_mismatch_aborts_before_frame0");
+		}
+		// Case 3: Mismatched stageForm (Normal=0 vs Omega=1, report-188) -> BOTH peers abort in handshake BEFORE Frame 0!
+		{
+			std::string e0, e1;
+			const auto [ok0, ok1] = runHandshakePair(bBfNormal, bBfOmega, 0x51000323u, e0, e1);
+			SEV0_CHECK(!ok0 && !ok1);
+			SEV0_CHECK(e0.find("form=0") != std::string::npos && e0.find("form=1") != std::string::npos);
+			REACHED("p0_3_stage_form_mismatch_aborts_before_frame0");
+		}
+		// Case 4: Legacy peer without S4SK (empty blob / raw S4M2) -> backward-compatible handshake PASSES!
+		{
+			std::string e0, e1;
+			const auto [ok0, ok1] = runHandshakePair(bBfNormal, innerMii, 0x51000324u, e0, e1);
+			SEV0_CHECK(ok0 && ok1);
+			REACHED("p0_3_legacy_peer_without_s4sk_compat");
+		}
+
+		std::printf("[OK] TestV0318P03PostS4cpPostS4ssSetupKeyBarrier\n");
+	}
 }
 
 int main()
@@ -1065,6 +1412,9 @@ int main()
 	TestMidMatchQosUnmarkAndSpectateLedbat();
 	TestMmUdpSocketAsyncNonBlockingDnsBackoff();
 	TestPeerChatDisabledDrainUnderDetailG_mtxNoDeadlock();
+	TestV0318P01DesyncReplayGatingAndResimCountdown();
+	TestV0318P01AndP05TelemetryHandoverAndDesyncDiag();
+	TestV0318P03PostS4cpPostS4ssSetupKeyBarrier();
 
 	// Deep-path reachability gate: ensure every critical fix path actually executed!
 	static constexpr const char* kRequiredTags[] = {
@@ -1094,6 +1444,20 @@ int main()
 		"mm_dns_fast_paths",
 		"mm_dns_nonblocking_backoff",
 		"g89_chat_disabled_under_g_mtx_no_deadlock",
+		"p0_1_free_play_room_never_replays_desync",
+		"p0_1_early_or_zero_rb_desync_never_replays",
+		"p0_1_midmatch_desync_capped_at_one_retry",
+		"p0_1_retry_seed_session_and_game_num_invariant",
+		"p0_1_resim_countdown_gate_verified",
+		"p0_1_free_play_telemetry_numeric_match_id_and_region",
+		"p0_5_contract_a_desync_json_verified",
+		"p0_5_live_loopback_desync_digest_mask_verified",
+		"p0_3_desync_restart_default_arg_verified",
+		"p0_3_s4sk_mii_envelope_roundtrip",
+		"p0_3_matching_setup_key_passes_handshake",
+		"p0_3_stage_id_mismatch_aborts_before_frame0",
+		"p0_3_stage_form_mismatch_aborts_before_frame0",
+		"p0_3_legacy_peer_without_s4sk_compat",
 	};
 	for (const char* tag : kRequiredTags)
 	{

@@ -9,26 +9,49 @@
 
 namespace Rollback
 {
+	// Lock-free pre-Frame-0 launch isolation gate armed for online matches from the instant
+	// State::LaunchingMatch begins until DisengageGameplayMatchRollback / CSS return.
+	// Guarantees identical HPAD/KPAD/VPAD topology and suppresses live USB subframe rings
+	// across mixed controller setups BEFORE Rollback::IsNetConnected() flips wall-clock true.
+	inline std::atomic<bool>& PreFrameZeroRollbackIsolationStorage() noexcept
+	{
+		static std::atomic<bool> s_active{ false };
+		return s_active;
+	}
+
+	inline void SetPreFrameZeroRollbackIsolationActive(bool active) noexcept
+	{
+		PreFrameZeroRollbackIsolationStorage().store(active, std::memory_order_release);
+	}
+
+	inline bool IsPreFrameZeroRollbackIsolationActive() noexcept
+	{
+		return PreFrameZeroRollbackIsolationStorage().load(std::memory_order_acquire);
+	}
+
 	// Resolves fallback GameCube adapter port states when no rollback GC frame input
 	// or headless script is active in GameCubeAdapterDevice::SampleEffectivePorts.
 	// Returns true when live host USB polling must be short-circuited.
 	//
-	// During networked rollback pre-Frame-0 launch (once CompleteHandshake sets
-	// IsNetConnected()=true and before StepSession() delivers Frame 0), keep every
-	// active GC slot connected and neutral so guest PadManager never observes an
-	// HPAD unplug blackout.
+	// During networked rollback pre-Frame-0 launch (from State::LaunchingMatch entry,
+	// without waiting for CompleteHandshake to flip IsNetConnected()=true, and before
+	// StepSession() delivers Frame 0), keep every active GC slot connected and neutral
+	// so guest PadManager never observes an HPAD unplug blackout or wall-clock race.
 	inline bool FillPreFrameZeroRollbackGcPorts(
 		bool isSessionRunning,
 		bool isNetConnected,
 		bool isGameplayRollbackEligible,
 		uint8_t netActiveSlotMask,
 		uint8_t gcModeSlotMask,
-		std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts) noexcept
+		std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts,
+		bool isNetMatchLaunching = false) noexcept
 	{
-		if (!isSessionRunning && !(isNetConnected && isGameplayRollbackEligible))
+		const bool netRollbackActive =
+			isNetConnected || isNetMatchLaunching || IsPreFrameZeroRollbackIsolationActive();
+		if (!isSessionRunning && !(netRollbackActive && isGameplayRollbackEligible))
 			return false;
 
-		if (isNetConnected)
+		if (netRollbackActive)
 		{
 			const uint8_t activeGcMask = static_cast<uint8_t>(netActiveSlotMask & gcModeSlotMask);
 			for (size_t p = 0; p < GameCube::kNumPorts; ++p)
@@ -50,30 +73,42 @@ namespace Rollback
 		bool isGameplayRollbackEligible,
 		bool isGcMode,
 		bool isVirtualRollbackPro,
-		bool hasRollbackInput) noexcept
+		bool hasRollbackInput,
+		bool isNetMatchLaunching = false) noexcept
 	{
 		if (isVirtualRollbackPro || hasRollbackInput)
 			return false;
-		if (!isNetConnected || !isGcMode)
+		const bool netRollbackActive =
+			isNetConnected || isNetMatchLaunching || IsPreFrameZeroRollbackIsolationActive();
+		if (!netRollbackActive || !isGcMode)
 			return false;
 		return isSessionRunning || isGameplayRollbackEligible;
 	}
 
-	// Returns true when a non-GC VPAD channel must deliver connected-neutral input
-	// instead of polling live host hardware during the networked rollback / pre-Frame-0
-	// window (before StepSession delivers Frame 0 or when a non-GC slot has no rollback
-	// frame yet). Prevents unsynchronized live host VPAD buttons/sticks from leaking in
-	// non-GC and mixed GC+VPAD/Pro matches without causing a disconnect blackout.
+	// Returns true when a VPAD channel must deliver connected-neutral input instead
+	// of polling live host hardware during the networked rollback / pre-Frame-0 launch
+	// window (before StepSession delivers Frame 0 or before IsNetConnected() flips true).
+	// Prevents unsynchronized live host VPAD buttons/sticks from leaking in non-GC,
+	// mixed GC+VPAD/Pro, and pre-connect GC matches without causing a disconnect blackout.
 	inline bool ShouldNeutralizeLiveVpadInRollback(
 		bool isSessionRunning,
 		bool isNetConnected,
 		bool isGameplayRollbackEligible,
 		bool isSlotGc,
-		bool hasRollbackInput) noexcept
+		bool hasRollbackInput,
+		bool isNetMatchLaunching = false) noexcept
 	{
-		if (hasRollbackInput || isSlotGc)
+		if (hasRollbackInput)
 			return false;
-		if (!isNetConnected)
+		const bool preFrameZeroLaunching =
+			isNetMatchLaunching || IsPreFrameZeroRollbackIsolationActive();
+		const bool netRollbackActive = isNetConnected || preFrameZeroLaunching;
+		if (!netRollbackActive)
+			return false;
+		// Once IsNetConnected()==true, GC slots are already suppressed via NO_CONTROLLER
+		// in vpad.cpp; during pre-connect LaunchingMatch (!isNetConnected), neutralize
+		// GC slots too so host GamePad input cannot leak before handshake finishes.
+		if (isSlotGc && isNetConnected)
 			return false;
 		return isSessionRunning || isGameplayRollbackEligible;
 	}
@@ -88,11 +123,14 @@ namespace Rollback
 		bool isGameplayRollbackEligible,
 		bool isGcMode,
 		bool isVirtualRollbackPro,
-		bool hasRollbackInput) noexcept
+		bool hasRollbackInput,
+		bool isNetMatchLaunching = false) noexcept
 	{
 		if (hasRollbackInput || isVirtualRollbackPro || isGcMode)
 			return false;
-		if (!isNetConnected)
+		const bool netRollbackActive =
+			isNetConnected || isNetMatchLaunching || IsPreFrameZeroRollbackIsolationActive();
+		if (!netRollbackActive)
 			return false;
 		return isSessionRunning || isGameplayRollbackEligible;
 	}

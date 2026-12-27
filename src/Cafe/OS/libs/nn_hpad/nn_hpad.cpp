@@ -10,6 +10,7 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #endif
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "input/InputManager.h"
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 #include "input/api/GameCube/GameCubeControllerProvider.h"
@@ -177,14 +178,24 @@ namespace nn::hpad
 
 		bool IsAdapter0Active() noexcept
 		{
+			const bool rollbackTopologyActive =
+				Rollback::IsNetConnected() ||
+				Rollback::IsSessionRunning() ||
+				Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+				OnlinePlugin::IsMatchActiveForSlot(0xFFu);
 			return nsyshid::GameCubeAdapterDevice::IsEmulationEnabled() ||
-			       ((Rollback::IsNetConnected() || Rollback::IsSessionRunning()) &&
+			       (rollbackTopologyActive &&
 			        ((Rollback::GetNetActiveSlotMask() & Rollback::GetGCModeSlotMask() & 0x0Fu) != 0u));
 		}
 
 		bool IsAdapter1RollbackActive() noexcept
 		{
-			return (Rollback::IsNetConnected() || Rollback::IsSessionRunning()) &&
+			const bool rollbackTopologyActive =
+				Rollback::IsNetConnected() ||
+				Rollback::IsSessionRunning() ||
+				Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+				OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+			return rollbackTopologyActive &&
 			       ((Rollback::GetNetActiveSlotMask() & Rollback::GetGCModeSlotMask() & 0xF0u) != 0u);
 		}
 

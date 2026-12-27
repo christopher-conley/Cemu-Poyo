@@ -239,16 +239,6 @@ namespace
 #endif
 	}
 
-	void EnsureClipboardInstalled()
-	{
-		ImGuiIO& io = ImGui::GetIO();
-		if (io.GetClipboardTextFn != &Win32GetClipboardText)
-		{
-			io.GetClipboardTextFn = &Win32GetClipboardText;
-			io.SetClipboardTextFn = &Win32SetClipboardText;
-		}
-	}
-
 	// ---- Hotkey state ----
 	std::mutex g_keyMtx;
 	std::string g_keyLabel = "T";
@@ -438,9 +428,10 @@ namespace
 		g.size = { std::min(22.0f * fontPx, f.safeW * 0.32f), std::min(12.0f * fontPx, f.safeH * 0.35f) };
 		if (ShouldAnchorCssBottomRight(f))
 		{
-			const float cssBottomPad = std::round(3.0f * f.scale);
+			const float cssRightPad = std::max(pad, std::round(f.safeW * 0.055f));
+			const float cssBottomPad = std::round(2.0f * f.scale);
 			g.pos = {
-				std::round(f.safeX + f.safeW - pad - g.size.x),
+				std::round(f.safeX + f.safeW - cssRightPad - g.size.x),
 				std::round(f.safeY + f.safeH - cssBottomPad - g.size.y)
 			};
 		}
@@ -1621,6 +1612,18 @@ void GetLastRenderedRect(bool& outVisible, bool& outCollapsed,
 	outY1 = g_lastRect.y1;
 }
 
+void EnsureClipboardInstalled() noexcept
+{
+	if (!ImGui::GetCurrentContext())
+		return;
+	ImGuiIO& io = ImGui::GetIO();
+	if (io.GetClipboardTextFn != &Win32GetClipboardText)
+	{
+		io.GetClipboardTextFn = &Win32GetClipboardText;
+		io.SetClipboardTextFn = &Win32SetClipboardText;
+	}
+}
+
 void Display(const FrameInput& f)
 {
 	EnsureClipboardInstalled();
@@ -1835,7 +1838,7 @@ void Display(const FrameInput& f)
 		const ImGuiStyle& style = ImGui::GetStyle();
 		const float pad = std::round(8.0f * f.scale);
 		const float framePadX = std::round(6.0f * f.scale);
-		const float framePadY = std::round(4.0f * f.scale);
+		const float framePadY = anchorCssBottomRight ? std::round(2.0f * f.scale) : std::round(4.0f * f.scale);
 		const float titleTextW = chatFont
 			? chatFont->CalcTextSizeA(effFontPx, FLT_MAX, 0.0f, title.c_str()).x
 			: ImGui::CalcTextSize(title.c_str()).x;
@@ -1844,11 +1847,16 @@ void Display(const FrameInput& f)
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
 		const float pillH = effFontPx + 2.0f * framePadY;
-		const float cssBottomPad = std::round(3.0f * f.scale);
+		// Reserve 5.5% right margin on CSS so collapsed "> Chat (T)" stays completely left of
+		// Slot 4's native bottom-right corner icon (~0.952*W..0.988*W) and cleanly below Slot 4's nameplate.
+		const float cssRightPad = std::max(pad, std::round(f.safeW * 0.055f));
+		const float cssBottomPad = std::round(2.0f * f.scale);
 		const bool sitBesidePing = (!f.onStageSelect && !anchorCssBottomRight && f.topLeftBoxRightPx > 0.0f);
-		const float pillX = (f.onStageSelect || anchorCssBottomRight)
+		const float pillX = f.onStageSelect
 			? std::round(std::max(f.safeX, f.safeX + f.safeW - pad - w))
-			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + pad));
+			: (anchorCssBottomRight
+				? std::round(std::max(f.safeX, f.safeX + f.safeW - cssRightPad - w))
+				: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + pad)));
 		const float pillY = anchorCssBottomRight
 			? std::round(std::max(f.safeY, f.safeY + f.safeH - cssBottomPad - pillH))
 			: (sitBesidePing
@@ -1902,7 +1910,7 @@ void Display(const FrameInput& f)
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round((collapsed ? 4.0f : 6.0f) * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(8.0f * f.scale), std::round(6.0f * f.scale)));
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(6.0f * f.scale), std::round(4.0f * f.scale)));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(6.0f * f.scale), (collapsed && anchorCssBottomRight) ? std::round(2.0f * f.scale) : std::round(4.0f * f.scale)));
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(8.0f * f.scale), std::round(4.0f * f.scale)));
 
 	const ImGuiWindowFlags flags =

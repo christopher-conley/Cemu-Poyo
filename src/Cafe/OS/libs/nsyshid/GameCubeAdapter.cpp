@@ -577,7 +577,12 @@ namespace nsyshid
 
 	bool GameCubeAdapterDevice::IsLiveSubframeRingAllowed()
 	{
-		if (Rollback::IsSessionRunning() || (Rollback::IsNetConnected() && OnlinePlugin::IsGameplayRollbackEligible()))
+		const bool netMatchLaunchOrActive =
+			Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+			OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+		if (Rollback::IsSessionRunning() ||
+		    ((Rollback::IsNetConnected() || netMatchLaunchOrActive) &&
+		     OnlinePlugin::IsGameplayRollbackEligible()))
 			return false;
 		if (GetScriptTable().hasAny)
 			return false;
@@ -834,13 +839,17 @@ namespace nsyshid
 		//    across pre-Frame-0 launch (after CompleteHandshake sets IsNetConnected()=true and before
 		//    StepSession() delivers Frame 0) so guest PadManager never sees an HPAD unplug blackout.
 		//    Outside active lockstep (e.g. free-running Online menus/CSS/SSS), allow live GC controllers!
+		const bool netMatchLaunchOrActive =
+			Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+			OnlinePlugin::IsMatchActiveForSlot(0xFFu);
 		if (Rollback::FillPreFrameZeroRollbackGcPorts(
 		        Rollback::IsSessionRunning(),
 		        Rollback::IsNetConnected(),
 		        OnlinePlugin::IsGameplayRollbackEligible(),
 		        Rollback::GetNetActiveSlotMask(),
 		        Rollback::GetGCModeSlotMask(),
-		        outPorts))
+		        outPorts,
+		        netMatchLaunchOrActive))
 		{
 			return;
 		}

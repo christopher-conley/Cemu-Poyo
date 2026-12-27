@@ -37,6 +37,11 @@
 #include <unordered_set>
 #include <vector>
 
+namespace Rollback
+{
+	struct DesyncDigestV2Summary;
+}
+
 namespace Smash4Online::Detail
 {
 	using namespace Smash4Online::Addresses;
@@ -784,6 +789,11 @@ namespace Smash4Online::Detail
 	uint8_t PickTeamColorCostume(uint8_t teamId, uint8_t baseCostume, uint8_t maxCostumes) noexcept;
 	void ResolveColorClashes(MatchSetup& setup, bool enforceTeamColors = false) noexcept;
 	uint64_t ComputeMatchSetupKey(const MatchSetup& setup, uint8_t gcSlotMask) noexcept;
+#if defined(ENABLE_4GLORY_PLUGIN)
+	bool BuildLocalHandshakeSetupKeyBlob(const MatchSetup& setup, int localSlot, uint8_t gcSlotMask, std::vector<uint8_t>& out) noexcept;
+	void ResetLocalCrossplayDigestCache() noexcept;
+	bool LookupLocalCrossplayDigest(int32_t frame, Rollback::DesyncDigestV2Summary& out) noexcept;
+#endif
 	void WriteCssRuleBlock(bool writeTeamBattle, bool teamBattle, uint8_t stockCount, uint8_t timeMinutes,
 	                       bool teamAttack, bool pauseEnabled, uint8_t style = 1u, uint8_t damageRatio = 10u,
 	                       bool scoreDisplay = false, bool damageGauge = true, uint8_t handicapMode = 0u) noexcept;
