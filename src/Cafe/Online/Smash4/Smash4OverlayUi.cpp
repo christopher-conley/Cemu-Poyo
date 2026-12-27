@@ -131,6 +131,12 @@ namespace
 		const float h = std::ceil(badgeFontSize * 1.32f);
 		if (iconFont && Smash4Theme::ButtonIconCodepoint(label) != 0)
 			return std::ceil(h * 1.04f);
+		if (std::strcmp(label, "START") == 0)
+		{
+			const float capSz = std::max(8.5f, std::round(badgeFontSize * 0.74f));
+			const float tw = font->CalcTextSizeA(capSz, FLT_MAX, 0.0f, label).x;
+			return std::ceil(std::max(h * 1.65f, tw + badgeFontSize * 0.70f));
+		}
 		if (std::strlen(label) == 1)
 			return h;
 		const float tw = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, label).x;
@@ -168,6 +174,73 @@ namespace
 					return w;
 				}
 			}
+		}
+
+		// Molded GameCube START/PAUSE button cap (neutral brushed mid-silver-grey by default when bgCol == 0,
+		// or deep physically-depressed Smash Crimson when actively held/highlighted).
+		if (std::strcmp(label, "START") == 0)
+		{
+			const float capSz = std::max(8.5f, std::round(size * 0.74f));
+			const ImVec2 tsz = font->CalcTextSizeA(capSz, FLT_MAX, 0.0f, label);
+			const float w = CalcButtonBadgeWidth(font, nullptr, size, label);
+			const float bx = std::round(pos.x);
+			const float by = std::round(pos.y);
+			const float rad = h * 0.5f;
+			const bool defaultGcSilver = (bgCol == 0u);
+			const bool pressedCrimson = (!defaultGcSilver && bgCol == Pal().accentRed);
+
+			// Recessed dark socket rim around physical GameCube START cap
+			dl->AddRectFilled(ImVec2(bx - 1.5f, by - 1.0f), ImVec2(bx + w + 1.5f, by + h + 1.5f),
+				IM_COL32(6, 8, 12, 238), rad + 1.5f);
+
+			if (defaultGcSilver)
+			{
+				const ImU32 bodyShadow = IM_COL32(118, 126, 142, 255);
+				const ImU32 bodyFace = IM_COL32(178, 186, 200, 255);
+				const ImU32 topSpecular = IM_COL32(226, 232, 242, 165);
+				const ImU32 rimCol = IM_COL32(72, 78, 90, 210);
+				const ImU32 inkCol = IM_COL32(14, 18, 24, 255);
+
+				dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + w, by + h), bodyShadow, rad);
+				dl->AddRectFilled(ImVec2(bx + 1.0f, by + 0.5f),
+					ImVec2(bx + w - 1.0f, by + std::max(3.0f, h - 2.5f)), bodyFace, std::max(1.0f, rad - 1.0f));
+				const float specH = std::max(2.5f, std::round(h * 0.36f));
+				dl->AddRectFilled(ImVec2(bx + 2.5f, by + 1.0f),
+					ImVec2(bx + w - 2.5f, by + 1.0f + specH), topSpecular, specH * 0.5f);
+				dl->AddRect(ImVec2(bx, by), ImVec2(bx + w, by + h), rimCol, rad, 0, 1.0f);
+
+				const ImVec2 tp(std::round(bx + (w - tsz.x) * 0.5f), std::round(by + (h - tsz.y) * 0.5f));
+				dl->AddText(font, capSz, tp, inkCol, label);
+			}
+			else if (pressedCrimson)
+			{
+				// Deep depressed crimson face (#8E121A, >9.3:1 WCAG AAA against pure #FFFFFF ink)
+				// with darkened recessed top lip and grounded dark outer bezel (no bright bottom ring).
+				const ImU32 recessTop = IM_COL32(78, 10, 14, 255);
+				const ImU32 pressedFace = IM_COL32(142, 18, 26, 255);
+				const ImU32 pressedRim = IM_COL32(64, 8, 12, 235);
+				dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + w, by + h), recessTop, rad);
+				dl->AddRectFilled(ImVec2(bx + 1.0f, by + 2.0f),
+					ImVec2(bx + w - 1.0f, by + h - 0.5f), pressedFace, std::max(1.0f, rad - 1.0f));
+				dl->AddRect(ImVec2(bx, by), ImVec2(bx + w, by + h), pressedRim, rad, 0, 1.0f);
+
+				const ImVec2 tp(std::round(bx + (w - tsz.x) * 0.5f), std::round(by + (h - tsz.y) * 0.5f + 0.5f));
+				dl->AddText(font, capSz, tp, IM_COL32(255, 255, 255, 255), label);
+			}
+			else
+			{
+				const ImU32 bodyShadow = MixColor(bgCol, IM_COL32(14, 18, 24, 255), 0.34f);
+				const ImU32 bodyFace = MixColor(bgCol, IM_COL32(14, 18, 24, 255), 0.14f);
+				const ImU32 rimCol = MixColor(bgCol, IM_COL32(255, 255, 255, 255), 0.30f);
+				dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + w, by + h), bodyShadow, rad);
+				dl->AddRectFilled(ImVec2(bx + 1.0f, by + 0.5f),
+					ImVec2(bx + w - 1.0f, by + std::max(3.0f, h - 2.0f)), bodyFace, std::max(1.0f, rad - 1.0f));
+				dl->AddRect(ImVec2(bx, by), ImVec2(bx + w, by + h), rimCol, rad, 0, 1.0f);
+
+				const ImVec2 tp(std::round(bx + (w - tsz.x) * 0.5f), std::round(by + (h - tsz.y) * 0.5f));
+				dl->AddText(font, capSz, tp, textCol, label);
+			}
+			return w;
 		}
 
 		const ImVec2 tsz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label);
@@ -1043,55 +1116,94 @@ namespace
 		const ImU32 modeAccent = isRanked ? pal.accentRanked : (isUnranked ? pal.accentUnranked : pal.accentGold);
 		// Pure Wii U red has lower perceived luminance on dark charcoal than emerald; lift text slightly while keeping the pill border pure For Glory red.
 		const ImU32 modeTextCol = isRanked ? MixColor(pal.accentRanked, IM_COL32(255, 196, 196, 255), 0.34f) : modeAccent;
-		const char* cancelBtn = s4.localPadIsGc ? "START" : "+";
+		// Default button hint uses GameCube START label/cap across controller types.
+		// Keep label, width, height, and baselines rock-steady between rest and active hold
+		// (zero horizontal or vertical layout jump when pressing START).
+		const char* cancelBtn = "START";
 		const float holdProg = std::clamp(s4.practiceCancelHoldProgress, 0.0f, 1.0f);
 		const bool showingHoldBar = (holdProg > 0.02f);
-		const char* cancelVerb = showingHoldBar ? "Holding " : "Hold ";
+		const char* cancelVerb = "Hold ";
 		const float sz = v.smallSz * 0.90f;
 		const float modeSz = v.smallSz * 0.92f;
-		const float bSz = sz * 0.92f;
-		const float sepW = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, "  |  ").x;
-		const float wMode = v.big->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x;
-		const float wStatus = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x;
-		const float wHold = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelVerb).x;
-		const float wBtn = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, cancelBtn);
-		const float wTail = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x;
-		const float padX = 16.0f * v.sc;
-		const float pillW = wMode + sepW + wStatus + sepW + wHold + wBtn + wTail + padX * 2.0f;
+		const float bSz = sz * 0.94f;
+		const float divGap = std::round(13.0f * v.sc);
+		const float divThick = std::max(2.0f, std::round(1.5f * v.sc));
+		const float sepW = divGap * 2.0f + divThick;
+		// Optical right-bearing compensation on bold Folk uppercase digits ("1V1") so Divider 1 sits visually centered.
+		const float wMode = std::max(1.0f, std::round(v.big->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x - 3.0f * v.sc));
+		const float wStatus = std::round(v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x);
+		const float wHold = std::round(v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelVerb).x);
+		const float badgeGap = std::round(2.5f * v.sc);
+		const float wBtn = CalcButtonBadgeWidth(v.small, v.icons, bSz, cancelBtn);
+		const float wTail = std::round(v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x);
+		const float padX = std::round(18.0f * v.sc);
+		const float pillW = std::round(wMode + sepW + wStatus + sepW + wHold + badgeGap + wBtn + badgeGap + wTail + padX * 2.0f);
 		const float badgeH = std::ceil(bSz * 1.32f);
-		const float pillH = badgeH + 14.0f * v.sc + (showingHoldBar ? 3.0f * v.sc : 0.0f);
+		const float pillH = std::round(badgeH + 22.0f * v.sc);
 		const float px0 = std::round(v.px(0.50f) - pillW * 0.5f);
 		const float py0 = std::round(v.py(0.032f));
 
+		const ImU32 pillBg = IM_COL32(12, 15, 22, 238);
+		// Keep outer perimeter calm neutral silver during active hold so it never clashes with the
+		// red progress bar (no double red stripe) or the mode label.
+		const ImU32 pillRim = showingHoldBar
+			? IM_COL32(196, 204, 218, 175)
+			: FadeColor(modeAccent, 0.78f);
 		AddTranslucentCard(v.dl, ImVec2(px0, py0), ImVec2(px0 + pillW, py0 + pillH), pillH * 0.5f, v.sc,
-			pal.cardFillSoft, FadeColor(showingHoldBar ? pal.accentRed : modeAccent, showingHoldBar ? 0.90f : 0.72f), 1.3f, 0.75f);
+			pillBg, pillRim, 1.3f, 0.72f);
 
+		const float rowCenterY = py0 + (pillH - 4.0f * v.sc) * 0.5f;
 		float tx = px0 + padX;
-		const float ty = py0 + (pillH - sz) * 0.5f - (showingHoldBar ? 1.0f * v.sc : 0.0f);
-		const float mty = py0 + (pillH - modeSz) * 0.5f - (showingHoldBar ? 1.0f * v.sc : 0.0f);
+		const float ty = std::round(rowCenterY - sz * 0.5f);
+		const float mty = std::round(rowCenterY - modeSz * 0.5f);
+		const float divH = std::round(sz * 0.96f);
+		const float divY0 = std::round(rowCenterY - divH * 0.5f);
+		const ImU32 sepCol = IM_COL32(168, 176, 192, 210);
+
 		AddShadowText(v.dl, v.big, modeSz, ImVec2(tx, mty), modeTextCol, modeLbl.c_str(), nullptr, 220);
 		tx += wMode;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, "  |  ");
+		const float div1X = std::round(tx + divGap);
+		v.dl->AddRectFilled(ImVec2(div1X, divY0), ImVec2(div1X + divThick, divY0 + divH), sepCol);
 		tx += sepW;
 		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pal.textPrimary, statusLbl.c_str());
 		tx += wStatus;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, "  |  ");
+		const float div2X = std::round(tx + divGap);
+		v.dl->AddRectFilled(ImVec2(div2X, divY0), ImVec2(div2X + divThick, divY0 + divH), sepCol);
 		tx += sepW;
-		const ImU32 cancelTxtCol = showingHoldBar ? pal.accentCoral : pal.textSecondary;
-		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), cancelTxtCol, cancelVerb);
-		tx += wHold;
-		tx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(tx, py0 + (pillH - badgeH) * 0.5f - (showingHoldBar ? 1.0f * v.sc : 0.0f)), cancelBtn, pal.accentRed, pal.textPrimary);
-		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), cancelTxtCol, " to cancel");
+		const ImU32 cancelTxtCol = showingHoldBar ? IM_COL32(242, 245, 250, 255) : IM_COL32(226, 232, 242, 255);
+		AddShadowText(v.dl, v.tiny, sz, ImVec2(tx, ty), cancelTxtCol, cancelVerb, nullptr, 220);
+		tx += wHold + badgeGap;
+		const ImU32 startBg = showingHoldBar ? pal.accentRed : 0u;
+		tx += DrawButtonBadge(v.dl, v.small, v.icons, bSz, ImVec2(std::round(tx), std::round(rowCenterY - badgeH * 0.5f)), cancelBtn, startBg, pal.textPrimary);
+		tx += badgeGap;
+		AddShadowText(v.dl, v.tiny, sz, ImVec2(tx, ty), cancelTxtCol, " to cancel", nullptr, 220);
 		if (showingHoldBar)
 		{
-			const float progPad = pillH * 0.45f;
-			const float progW = std::max(8.0f, pillW - progPad * 2.0f);
-			const float barH = std::max(2.0f, 2.5f * v.sc);
-			const float barY0 = py0 + pillH - barH - 2.0f * v.sc;
-			v.dl->AddRectFilled(ImVec2(px0 + progPad, barY0), ImVec2(px0 + progPad + progW, barY0 + barH),
-				IM_COL32(255, 255, 255, 42), barH * 0.5f);
-			v.dl->AddRectFilled(ImVec2(px0 + progPad, barY0), ImVec2(px0 + progPad + progW * holdProg, barY0 + barH),
-				pal.accentRed, barH * 0.5f);
+			// True semicircular rounded-capsule recessed progress meter with balanced bottom clearance
+			auto addCapsule = [&](float x0, float y0, float x1, float y1, ImU32 col)
+			{
+				const float r = std::max(1.0f, (y1 - y0) * 0.5f);
+				const float cy = (y0 + y1) * 0.5f;
+				const float lx = x0 + r;
+				const float rx = std::max(lx, x1 - r);
+				v.dl->AddCircleFilled(ImVec2(lx, cy), r, col, 16);
+				if (rx > lx)
+				{
+					v.dl->AddRectFilled(ImVec2(lx, y0), ImVec2(rx, y1), col);
+					v.dl->AddCircleFilled(ImVec2(rx, cy), r, col, 16);
+				}
+			};
+			const float progPad = std::round(pillH * 0.68f);
+			const float progW = std::max(20.0f, pillW - progPad * 2.0f);
+			const float barH = std::max(4.0f, std::round(4.0f * v.sc));
+			const float barY0 = std::round(py0 + pillH - barH - 5.5f * v.sc);
+			const float fillW = std::max(barH, std::round(progW * holdProg));
+			// Recessed top inner-shadow groove + smooth capsule unfilled track
+			addCapsule(px0 + progPad, barY0 - 0.8f, px0 + progPad + progW, barY0 + barH + 0.6f, IM_COL32(6, 8, 12, 220));
+			addCapsule(px0 + progPad, barY0 + 0.5f, px0 + progPad + progW, barY0 + barH, IM_COL32(44, 50, 62, 255));
+			// Two-tone rounded capsule fill (deep crimson base + subtle upper highlight sheen, >= 3.8:1 vs track)
+			addCapsule(px0 + progPad, barY0, px0 + progPad + fillW, barY0 + barH, IM_COL32(204, 48, 56, 255));
+			addCapsule(px0 + progPad + 0.5f, barY0, px0 + progPad + fillW - 0.5f, barY0 + std::max(2.0f, barH * 0.58f), IM_COL32(244, 88, 94, 255));
 		}
 	}
 
@@ -1441,14 +1553,14 @@ namespace
 		const float bSz = hSz * 0.92f;
 		const float badgeH = std::ceil(bSz * 1.32f);
 		const char* lead = "Hold ";
-		const char* lastBtn = s4.localPadIsGc ? "START" : "+";
+		const char* lastBtn = "START";
 		const char* tail = "to quit";
 		const ImVec2 lsz = v.small->CalcTextSizeA(hSz, FLT_MAX, 0.0f, lead);
 		const ImVec2 tsz = v.tiny->CalcTextSizeA(hSz, FLT_MAX, 0.0f, tail);
 		const float wL = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, "L");
 		const float wR = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, "R");
 		const float wA = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, "A");
-		const float wLast = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, lastBtn);
+		const float wLast = CalcButtonBadgeWidth(v.small, v.icons, bSz, lastBtn);
 		const float bGap = 5.0f * v.sc;
 		const float innerW = lsz.x + wL + bGap + wR + bGap + wA + bGap + wLast + bGap + tsz.x;
 		const float pw = innerW + 28.0f * v.sc;
@@ -1466,7 +1578,7 @@ namespace
 		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(cx, cy), "L", pal.cardRowSel, pal.textPrimary) + bGap;
 		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(cx, cy), "R", pal.cardRowSel, pal.textPrimary) + bGap;
 		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(cx, cy), "A", pal.accentUnranked, pal.textPrimary) + bGap;
-		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(cx, cy), lastBtn, pal.accentRed, pal.textPrimary) + bGap;
+		cx += DrawButtonBadge(v.dl, v.small, v.icons, bSz, ImVec2(cx, cy), lastBtn, 0u, pal.textPrimary) + bGap;
 		v.dl->AddText(v.tiny, hSz, ImVec2(std::round(cx), std::round(py0 + (ph - tsz.y) * 0.5f)), pal.textSecondary, tail);
 	}
 
