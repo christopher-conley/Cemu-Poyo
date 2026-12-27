@@ -43,6 +43,8 @@ namespace ForGloryOnline::CoreBackend
 	// Manifest SHA-256 forwarding for Wave 1 policy & SM4M matchmaking.
 	void SetActiveManifestSha256(const std::array<uint8_t, 32>& sha256) noexcept;
 	std::array<uint8_t, 32> GetActiveManifestSha256() noexcept;
+	// Safe sanitized active mod profile/name for diagnostics ("vanilla", "4xm", custom slug; zero local paths).
+	std::string GetActiveModName() noexcept;
 
 	// Delay policy configuration (auto/fixed 0..6f) & offline input delay ("Match Online Delay", 0..6f).
 	void ConfigureDelayPolicy(const DelayPolicyConfig& policy) noexcept;
@@ -393,6 +395,44 @@ namespace ForGloryOnline::CoreBackend
 		const std::vector<std::pair<std::string, std::string>>& headers)>;
 	void SetMatchTelemetrySinkForTest(MatchTelemetryTestSinkFn sink);
 	bool SubmitMatchTelemetryAsync(const MatchTelemetryPayload& payload);
+
+	// Read-only transport desync snapshot for `<onlineDir>/desync-reports/desync-*.json`.
+	struct TransportDesyncSnapshot
+	{
+		struct RecentInputFrame
+		{
+			int32_t frame = -1;
+			bool hasInputCrc = false;
+			uint32_t inputCrc = 0u;
+			uint8_t numSlots = 0u;
+			std::array<uint16_t, 8> buttons{};
+		};
+
+		bool valid = false;
+		bool hasDesyncInfo = false;
+		int32_t desyncFrame = -1;
+		int32_t confirmedFrame = -1;
+		int32_t peerSlot = -1;
+		int32_t localSlot = 0;
+		int32_t numPlayers = 2;
+		uint64_t localStateHash = 0u;
+		uint64_t remoteStateHash = 0u;
+		uint32_t localGameplayCrc = 0u;
+		uint32_t remoteGameplayCrc = 0u;
+
+		bool hasLocalDigest = false;
+		int32_t localDigestFrame = -1;
+		uint64_t localCombinedXxh64 = 0u;
+		uint32_t localDigestGameplayCrc = 0u;
+		uint32_t localRngCrc = 0u;
+		uint32_t localGlobalCrc = 0u;
+		std::array<uint32_t, 4> localFighterCrcs{};
+		uint8_t localSlotCount = 0u;
+		uint8_t localActiveFighterMask = 0u;
+
+		std::vector<RecentInputFrame> recentInputs;
+	};
+	bool CaptureTransportDesyncSnapshot(int32_t targetFrame, TransportDesyncSnapshot& out) noexcept;
 
 	// Resolve live numeric in-match ping (ms) for HUD display:
 	// - Any finite measured RTT > 0 ms rounds to >= 1 ms (so sub-ms loopback renders "1 ms", never "-- ms").

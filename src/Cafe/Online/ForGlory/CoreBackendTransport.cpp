@@ -1543,6 +1543,96 @@ namespace ForGloryOnline::CoreBackend
 			return m_adapter.FlushMatchEndInputTail(tailFrames);
 		}
 
+		bool WiiuNetCoreTransport::CaptureDesyncSnapshot(int32_t targetFrame, TransportDesyncSnapshot& out) const noexcept
+		{
+			out = TransportDesyncSnapshot{};
+			if (!m_adapter.IsSessionReady())
+				return false;
+			std::lock_guard lk(m_mtx);
+			out.valid = true;
+			out.localSlot = std::clamp(m_cfg.localSlot, 0, wiiunet::kMaxPlayers - 1);
+			out.numPlayers = std::clamp(m_cfg.numPlayers, 2, wiiunet::kMaxPlayers);
+			out.confirmedFrame = m_adapter.ConfirmedFrame();
+
+			const auto& di = m_adapter.Desync();
+			if (di.detected)
+			{
+				out.hasDesyncInfo = true;
+				out.desyncFrame = di.frame;
+				out.peerSlot = di.peer_slot;
+				out.localStateHash = di.local_hash;
+				out.remoteStateHash = di.remote_hash;
+				out.localGameplayCrc = di.local_gameplay_crc;
+				out.remoteGameplayCrc = di.remote_gameplay_crc;
+			}
+
+			int32_t anchorFrame = targetFrame;
+			if (anchorFrame < 0 && di.detected && di.frame >= 0)
+				anchorFrame = di.frame;
+			if (anchorFrame < 0)
+				anchorFrame = out.confirmedFrame;
+
+			auto fillFromRec = [&](const PendingCrossplayChecksum& rec) noexcept {
+				if (!rec.hasDigest)
+					return false;
+				out.hasLocalDigest = true;
+				out.localDigestFrame = rec.frame;
+				out.localCombinedXxh64 = rec.digest.combined_xxh64;
+				out.localDigestGameplayCrc = rec.gameplayCrc;
+				out.localRngCrc = rec.digest.rng_crc;
+				out.localGlobalCrc = rec.digest.global_crc;
+				for (size_t i = 0u; i < 4u; ++i)
+					out.localFighterCrcs[i] = rec.digest.fighters_crc[i];
+				out.localSlotCount = rec.digest.slot_count;
+				out.localActiveFighterMask = rec.digest.active_fighter_mask;
+				return true;
+			};
+
+			if (anchorFrame >= 0)
+			{
+				const auto& sub = m_submittedDigests[static_cast<size_t>(anchorFrame) & 255u];
+				if (sub.frame == anchorFrame && fillFromRec(sub))
+				{
+					// Matched exact submitted digest.
+				}
+				else
+				{
+					const auto& pend = m_pendingChecksums[static_cast<size_t>(anchorFrame) & 255u];
+					if (pend.valid && pend.frame == anchorFrame)
+						(void)fillFromRec(pend);
+				}
+			}
+
+			int32_t inputEndFrame = anchorFrame;
+			if (out.confirmedFrame >= 0 && (inputEndFrame < 0 || inputEndFrame > out.confirmedFrame))
+				inputEndFrame = out.confirmedFrame;
+			if (inputEndFrame >= 0)
+			{
+				const int32_t inputStartFrame = std::max<int32_t>(0, inputEndFrame - 59);
+				out.recentInputs.reserve(static_cast<size_t>(inputEndFrame - inputStartFrame + 1));
+				for (int32_t f = inputStartFrame; f <= inputEndFrame; ++f)
+				{
+					std::array<uint16_t, 8> buttons{};
+					if (!m_adapter.GetConfirmedFrameButtons(f, buttons))
+						continue;
+					TransportDesyncSnapshot::RecentInputFrame rf{};
+					rf.frame = f;
+					rf.numSlots = static_cast<uint8_t>(out.numPlayers);
+					rf.buttons = buttons;
+					std::array<wiiunet::smash4::Smash4Pad, wiiunet::kMaxPlayers> pads{};
+					std::array<uint8_t, wiiunet::kMaxPlayers> flags{};
+					uint32_t inCrc = 0u;
+					if (m_adapter.GetConfirmedFramePads(f, pads, flags, inCrc))
+					{
+						rf.hasInputCrc = true;
+						rf.inputCrc = inCrc;
+					}
+					out.recentInputs.push_back(rf);
+				}
+			}
+			return true;
+		}
+
 		void WiiuNetCoreTransport::Shutdown()
 		{
 			DisconnectHandover();
@@ -1877,5 +1967,10 @@ namespace ForGloryOnline::CoreBackend
 	void ShutdownPreservedTransportSilently() noexcept
 	{
 		Detail::g_transport.DisconnectHandover(/*sendDisconnectBurst=*/false);
+	}
+
+	bool CaptureTransportDesyncSnapshot(int32_t targetFrame, TransportDesyncSnapshot& out) noexcept
+	{
+		return Detail::g_transport.CaptureDesyncSnapshot(targetFrame, out);
 	}
 } // namespace ForGloryOnline::CoreBackend

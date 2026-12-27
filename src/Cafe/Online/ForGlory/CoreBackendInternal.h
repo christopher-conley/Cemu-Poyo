@@ -316,6 +316,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void RequestStop() noexcept override;
 		void SetPostMatchStallTimeoutUs(uint64_t timeoutUs) noexcept override;
 		size_t FlushMatchEndInputTail(uint32_t tailFrames = 8u) noexcept override;
+		bool CaptureDesyncSnapshot(int32_t targetFrame, TransportDesyncSnapshot& out) const noexcept;
 		void Shutdown() override;
 
 	private:

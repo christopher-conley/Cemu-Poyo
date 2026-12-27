@@ -1,5 +1,6 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
@@ -69,6 +70,9 @@ namespace Smash4Online::Detail
 	{
 		g_lifecyclePhase.store(next, std::memory_order_release);
 		g_state.store(MatchLifecyclePhaseToState(next), std::memory_order_release);
+		ForGloryOnline::TerminateDiagnostics::UpdatePhase(MatchLifecyclePhaseToString(next));
+		if ((next == MatchLifecyclePhase::CssInteractive || next == MatchLifecyclePhase::Disabled) && !g_hasActiveHandover)
+			ForGloryOnline::TerminateDiagnostics::UpdateMatchId("", 0u);
 		if (disp != ExitDisposition::None ||
 		    next == MatchLifecyclePhase::CssInteractive ||
 		    next == MatchLifecyclePhase::LaunchingMatch ||

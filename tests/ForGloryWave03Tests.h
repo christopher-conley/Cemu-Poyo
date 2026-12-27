@@ -32,8 +32,12 @@
 
 #if defined(FORGLORY_WAVE03_WITH_CORE_BACKEND)
 #include "Cafe/Online/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
+#include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
+#include <picojson.h>
 #endif
 
 namespace ForGloryWave03Tests
@@ -1029,6 +1033,333 @@ namespace ForGloryWave03Tests
 			W03_CHECK(Smash4Online::ShouldRefreshRoomPanelSlot(false, 0x08u, 0x00u, 3));
 			W03_CHECK(!Smash4Online::ShouldRefreshRoomPanelSlot(false, 0x08u, 0x08u, -1));
 			W03_CHECK(!Smash4Online::ShouldRefreshRoomPanelSlot(false, 0x08u, 0x08u, 4));
+		}
+
+		// Desync JSON sidecar writer tests: formatting, CrossplayDigestV2 mask parity,
+		// zero-PII / mod-agnostic fields, <64 KiB cap, atomic enrichment, and <=10 pruning.
+		{
+			namespace DR = ForGloryOnline::DesyncReport;
+			const std::filesystem::path diagOnlineDir = tmpDir / "desync_online";
+			std::filesystem::remove_all(diagOnlineDir, ec);
+			std::filesystem::create_directories(diagOnlineDir, ec);
+
+			// 1. Verify exact 1:1 CrossplayDigestV2 bitmask decoding parity with WiiuNetAdapter.
+			{
+				Rollback::DesyncDigestV2Summary loc{};
+				loc.valid = true;
+				loc.frame = 720;
+				loc.rngCrc = 0x11111111u;
+				loc.globalCrc = 0x22222222u;
+				loc.f0Crc = 0x33333333u;
+				loc.f1Crc = 0x44444444u;
+
+				Rollback::DesyncDigestV2Summary rem = loc;
+				W03_CHECK(Rollback::ComputeCrossplayDigestMismatchMask(loc, rem) == 0x00u);
+				W03_CHECK(DR::DecodeDigestMismatchFlags(0x00u).empty());
+
+				rem.rngCrc ^= 1u;
+				rem.f0Crc ^= 1u;
+				const uint32_t m05 = Rollback::ComputeCrossplayDigestMismatchMask(loc, rem);
+				W03_CHECK(m05 == 0x05u);
+				const auto f05 = DR::DecodeDigestMismatchFlags(m05);
+				W03_CHECK(f05.size() == 2u && f05[0] == "rng" && f05[1] == "fighter0");
+
+				rem = loc;
+				rem.globalCrc ^= 1u;
+				rem.f1Crc ^= 1u;
+				const uint32_t m0a = Rollback::ComputeCrossplayDigestMismatchMask(loc, rem);
+				W03_CHECK(m0a == 0x0Au);
+				const auto f0a = DR::DecodeDigestMismatchFlags(m0a);
+				W03_CHECK(f0a.size() == 2u && f0a[0] == "global" && f0a[1] == "fighter1");
+
+				const auto f0f = DR::DecodeDigestMismatchFlags(0x0Fu);
+				W03_CHECK(f0f.size() == 4u && f0f[0] == "rng" && f0f[1] == "global" &&
+				          f0f[2] == "fighter0" && f0f[3] == "fighter1");
+			}
+
+			// 2. Verify filename sanitization blocks traversal and illegal characters.
+			W03_CHECK(DR::BuildReportFilename("../../bad:id\\name", 360) == "desync-badidname-f360.json");
+			W03_CHECK(DR::BuildReportFilename("", -5) == "desync-unknown-f0.json");
+
+			// 3. Full payload formatting, round-trip JSON parsing, zero-PII & hostile-float safety.
+			DR::DesyncReportPayload p{};
+			p.cemuBuild = "0512b42a";
+			p.timestampUtc = "2026-12-27T06:00:00Z";
+			p.matchId = "m_ranked_77_g1";
+			p.mode = "ranked_1v1";
+			p.modHash = "vanilla";
+			p.activeModName = "vanilla";
+			p.desyncFrame = 720;
+			p.confirmedFrame = 718;
+			p.stageId = 1u;
+			p.stageForm = 0u;
+			p.seed = 0x123456789ABCDEF0ULL;
+			p.hasDigestMismatchMask = true;
+			p.digestMismatchMask = 0x05u;
+
+			p.localDigest.available = true;
+			p.localDigest.frame = 720;
+			p.localDigest.hasStateHash = true;
+			p.localDigest.stateHash = 0xAAAABBBBCCCCDDDDULL;
+			p.localDigest.hasGameplayCrc = true;
+			p.localDigest.gameplayCrc = 0x11223344u;
+			p.localDigest.hasSubDigests = true;
+			p.localDigest.rngCrc = 0x10000001u;
+			p.localDigest.globalCrc = 0x20000002u;
+			p.localDigest.fighterCrcs = { 0x30000003u, 0x40000004u, 0u, 0u };
+			p.localDigest.slotCount = 2u;
+			p.localDigest.activeFighterMask = 0x03u;
+
+			p.remoteDigest.available = true;
+			p.remoteDigest.frame = 720;
+			p.remoteDigest.peerSlot = 1;
+			p.remoteDigest.hasStateHash = true;
+			p.remoteDigest.stateHash = 0x9999888877776666ULL;
+			p.remoteDigest.hasGameplayCrc = true;
+			p.remoteDigest.gameplayCrc = 0x55667788u;
+			p.remoteDigest.hasSubDigests = true;
+			p.remoteDigest.rngCrc = 0x10000099u;
+			p.remoteDigest.globalCrc = 0x20000002u;
+			p.remoteDigest.fighterCrcs = { 0x30000099u, 0x40000004u, 0u, 0u };
+
+			DR::PlayerSidecarView p0{};
+			p0.slot = 0;
+			p0.isLocal = true;
+			p0.fighterId = 4u;
+			p0.costumeId = 2u;
+			p0.hasStocks = true;
+			p0.stocks = 2;
+			p0.hasPercent = true;
+			p0.percent = 64.5;
+			p.players.push_back(p0);
+
+			DR::PlayerSidecarView p1{};
+			p1.slot = 1;
+			p1.isLocal = false;
+			p1.fighterId = 12u;
+			p1.costumeId = 1u;
+			p1.hasStocks = true;
+			p1.stocks = 1;
+			p1.hasPercent = true;
+			p1.percent = std::numeric_limits<double>::quiet_NaN(); // Hostile float must become null!
+			p.players.push_back(p1);
+
+			p.rollbackStats.rollbacks = 14u;
+			p.rollbackStats.maxDepth = 3u;
+			p.rollbackStats.avgDepthX100 = 150u;
+			p.rollbackStats.stalls = 1u;
+			p.rollbackStats.delayFrames = 2;
+			p.rollbackStats.rttMs = 34;
+			p.rollbackStats.jitterMs = 4;
+			p.rollbackStats.route = "direct-v4";
+			p.rollbackStats.switchedToDirect = true;
+			p.rollbackStats.framesPlayed = 720u;
+
+			for (int32_t f = 661; f <= 720; ++f)
+			{
+				DR::RecentInputFrameView rf{};
+				rf.frame = f;
+				rf.hasInputCrc = true;
+				rf.inputCrc = static_cast<uint32_t>(0xABCD0000u + static_cast<uint32_t>(f));
+				rf.localButtons = static_cast<uint16_t>(f & 0x0FFFu);
+				rf.remoteButtons = static_cast<uint16_t>((f ^ 0x55) & 0x0FFFu);
+				rf.slotCount = 2u;
+				rf.slotButtons[0] = rf.localButtons;
+				rf.slotButtons[1] = rf.remoteButtons;
+				p.recentInputs.push_back(rf);
+			}
+
+			std::filesystem::path writtenPath;
+			W03_CHECK(DR::WriteDesyncReportSidecar(diagOnlineDir, p, &writtenPath));
+			W03_CHECK(writtenPath.parent_path().filename().string() == "desync-reports");
+			W03_CHECK(writtenPath.filename().string() == "desync-m_ranked_77_g1-f720.json");
+			W03_CHECK(std::filesystem::exists(writtenPath, ec));
+
+			std::ifstream ifs(writtenPath, std::ios::binary);
+			std::string rawJson((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+			ifs.close();
+			W03_CHECK(!rawJson.empty() && rawJson.size() < 65536u);
+			// Zero PII field keys may appear in the sidecar.
+			W03_CHECK(rawJson.find("displayName") == std::string::npos);
+			W03_CHECK(rawJson.find("connectCode") == std::string::npos);
+			W03_CHECK(rawJson.find("playKey") == std::string::npos);
+			W03_CHECK(rawJson.find("email") == std::string::npos);
+
+			picojson::value parsed;
+			const std::string parseErr = picojson::parse(parsed, rawJson);
+			W03_CHECK(parseErr.empty() && parsed.is<picojson::object>());
+			const auto& obj = parsed.get<picojson::object>();
+			W03_CHECK(obj.at("schemaVersion").get<double>() == 1.0);
+			W03_CHECK(obj.at("engine").get<std::string>() == "cemu-poyo");
+			W03_CHECK(obj.at("cemuBuild").get<std::string>() == "0512b42a");
+			W03_CHECK(obj.at("matchId").get<std::string>() == "m_ranked_77_g1");
+			W03_CHECK(obj.at("mode").get<std::string>() == "ranked_1v1");
+			W03_CHECK(obj.at("modHash").get<std::string>() == "vanilla");
+			W03_CHECK(obj.at("activeModName").get<std::string>() == "vanilla");
+			W03_CHECK(obj.at("desyncFrame").get<double>() == 720.0);
+			W03_CHECK(obj.at("confirmedFrame").get<double>() == 718.0);
+			W03_CHECK(obj.at("stageId").get<double>() == 1.0);
+			W03_CHECK(obj.at("stageForm").get<double>() == 0.0);
+			W03_CHECK(obj.at("seed").get<std::string>() == "0x123456789abcdef0");
+			W03_CHECK(obj.at("digestMismatchMask").get<double>() == 5.0);
+			W03_CHECK(obj.at("digestMismatchFlags").get<picojson::array>().size() == 2u);
+			W03_CHECK(obj.at("localDigest").get<picojson::object>().at("rngCrc").get<std::string>() == "0x10000001");
+			W03_CHECK(obj.at("remoteDigest").get<picojson::object>().at("rngCrc").get<std::string>() == "0x10000099");
+			const auto& playersArr = obj.at("players").get<picojson::array>();
+			W03_CHECK(playersArr.size() == 2u);
+			W03_CHECK(playersArr[0].get<picojson::object>().at("stocks").get<double>() == 2.0);
+			W03_CHECK(playersArr[0].get<picojson::object>().at("percent").get<double>() == 64.5);
+			W03_CHECK(playersArr[1].get<picojson::object>().at("percent").is<picojson::null>());
+			W03_CHECK(obj.at("recentInputs").get<picojson::array>().size() == 60u);
+
+			// 4. Size cap enforcement: tight cap must trim recentInputs and still yield valid JSON <= cap.
+			{
+				const std::string capped = DR::SerializeDesyncReportJson(p, 2048u);
+				W03_CHECK(!capped.empty() && capped.size() <= 2048u);
+				picojson::value cappedVal;
+				W03_CHECK(picojson::parse(cappedVal, capped).empty() && cappedVal.is<picojson::object>());
+				W03_CHECK(cappedVal.get<picojson::object>().at("recentInputs").get<picojson::array>().size() < 60u);
+			}
+
+			// 5. Auto-pruning to <= 10 newest files (preserving unrelated non-desync files).
+			{
+				const std::filesystem::path pruneOnlineDir = tmpDir / "desync_prune";
+				std::filesystem::remove_all(pruneOnlineDir, ec);
+				const std::filesystem::path repDir = pruneOnlineDir / "desync-reports";
+				std::filesystem::create_directories(repDir, ec);
+				{
+					std::ofstream keepOther(repDir / "notes.txt", std::ios::binary);
+					keepOther << "do-not-delete\n";
+				}
+				const auto baseTime = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(30);
+				for (int i = 0; i < 15; ++i)
+				{
+					DR::DesyncReportPayload pi = p;
+					pi.matchId = "m_prune_" + std::to_string(100 + i);
+					pi.modHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+					pi.activeModName = "custom-mod-v2";
+					pi.desyncFrame = 100 + i;
+					pi.recentInputs.clear();
+					std::filesystem::path wp;
+					W03_CHECK(DR::WriteDesyncReportSidecar(pruneOnlineDir, pi, &wp));
+					std::filesystem::last_write_time(wp, baseTime + std::chrono::seconds(i * 10), ec);
+				}
+				// One final prune check after setting deterministic mtimes.
+				(void)DR::PruneDesyncReportDirectory(repDir, DR::kMaxRetainedFiles);
+
+				size_t desyncCount = 0u;
+				for (const auto& entry : std::filesystem::directory_iterator(repDir, ec))
+				{
+					const std::string fn = entry.path().filename().string();
+					if (fn.rfind("desync-", 0) == 0 && fn.size() > 5u && fn.substr(fn.size() - 5u) == ".json")
+						++desyncCount;
+				}
+				W03_CHECK(desyncCount == 10u);
+				W03_CHECK(std::filesystem::exists(repDir / "notes.txt", ec));
+				for (int i = 0; i < 5; ++i)
+				{
+					const std::string oldName = "desync-m_prune_" + std::to_string(100 + i) + "-f" + std::to_string(100 + i) + ".json";
+					W03_CHECK(!std::filesystem::exists(repDir / oldName, ec));
+				}
+				for (int i = 5; i < 15; ++i)
+				{
+					const std::string newName = "desync-m_prune_" + std::to_string(100 + i) + "-f" + std::to_string(100 + i) + ".json";
+					W03_CHECK(std::filesystem::exists(repDir / newName, ec));
+				}
+				std::filesystem::remove_all(pruneOnlineDir, ec);
+			}
+			std::filesystem::remove_all(diagOnlineDir, ec);
+		}
+
+		// Terminate / 0xc0000409 diagnostic formatter, stack backtrace, and file writer tests
+		// (verifies everything cleanly without aborting the test runner).
+		{
+			namespace TD = ForGloryOnline::TerminateDiagnostics;
+
+			// 1. Basename stripping prevents local user-path leaks.
+			char baseBuf[64]{};
+			TD::StripPathToBasename("C:\\Users\\alice\\AppData\\Local\\Cemu_release.exe", baseBuf, sizeof(baseBuf));
+			W03_CHECK(std::string(baseBuf) == "Cemu_release.exe");
+			TD::StripPathToBasename("/home/bob/builds/Cemu_release", baseBuf, sizeof(baseBuf));
+			W03_CHECK(std::string(baseBuf) == "Cemu_release");
+
+			// 2. Context snapshot updates round-trip lock-free.
+			TD::SetCemuBuild("0512b42a");
+			TD::UpdatePhase("InMatchActive");
+			TD::UpdateScene("MeleeScene", 10u);
+			TD::UpdateMatchId("m_term_test_42", 14u);
+			const TD::ContextSnapshot snap = TD::GetContextSnapshot();
+			W03_CHECK(std::string(snap.cemuBuild) == "0512b42a");
+			W03_CHECK(std::string(snap.onlinePhase) == "InMatchActive");
+			W03_CHECK(std::string(snap.scene) == "MeleeScene");
+			W03_CHECK(std::string(snap.matchId) == "m_term_test_42");
+
+			// 3. Live stack capture on Windows returns real frames with basename-only modules.
+			TD::StackFrame liveFrames[TD::kMaxStackFrames]{};
+			const size_t capturedCount = TD::CaptureStackFrames(liveFrames, 16u, 0u);
+#if defined(_WIN32)
+			W03_CHECK(capturedCount > 0u);
+			for (size_t i = 0u; i < capturedCount; ++i)
+			{
+				const std::string mn(liveFrames[i].moduleName);
+				W03_CHECK(!mn.empty());
+				W03_CHECK(mn.find('\\') == std::string::npos);
+				W03_CHECK(mn.find('/') == std::string::npos);
+				W03_CHECK(mn.find("Users") == std::string::npos);
+			}
+#else
+			(void)capturedCount;
+#endif
+
+			// 4. Formatter + crashdump file writer create terminate_YYYYMMDD_HHMMSS.txt safely.
+			TD::TerminateReportData data{};
+			data.reason = "invalid_parameter";
+			data.exceptionWhat = "std::runtime_error in C:\\Users\\secretuser\\proj\\foo.cpp";
+			data.detail = "expr=ptr != nullptr func=memcpy_s file=foo.cpp:42";
+			data.processId = 1234u;
+			data.threadId = 5678u;
+			data.timestampUtc = "2026-12-27T06:00:00Z";
+			data.cemuBuild = snap.cemuBuild;
+			data.onlinePhase = snap.onlinePhase;
+			data.scene = snap.scene;
+			data.matchId = snap.matchId;
+			TD::StackFrame syntheticFrames[2]{};
+			std::snprintf(syntheticFrames[0].moduleName, sizeof(syntheticFrames[0].moduleName), "C:\\Users\\alice\\Cemu_release.exe");
+			syntheticFrames[0].hasModule = true;
+			syntheticFrames[0].offset = 0x0012ab34ULL;
+			syntheticFrames[0].address = 0x00007FF71234AB34ULL;
+			std::snprintf(syntheticFrames[1].moduleName, sizeof(syntheticFrames[1].moduleName), "ntdll.dll");
+			syntheticFrames[1].hasModule = true;
+			syntheticFrames[1].offset = 0x0009abcdULL;
+			syntheticFrames[1].address = 0x00007FFA0009ABCDULL;
+			data.frames = syntheticFrames;
+			data.frameCount = 2u;
+
+			const std::filesystem::path crashDir = tmpDir / "crashdump_test";
+			std::filesystem::remove_all(crashDir, ec);
+			std::filesystem::path writtenTermPath;
+			std::string formatted;
+			W03_CHECK(TD::WriteTerminateReportFile(crashDir, data, &writtenTermPath, &formatted));
+			W03_CHECK(std::filesystem::exists(writtenTermPath, ec));
+			const std::string termName = writtenTermPath.filename().string();
+			W03_CHECK(termName.rfind("terminate_", 0) == 0);
+			W03_CHECK(termName.size() >= 25u && termName.substr(termName.size() - 4u) == ".txt");
+
+			std::ifstream tifs(writtenTermPath, std::ios::binary);
+			const std::string diskText((std::istreambuf_iterator<char>(tifs)), std::istreambuf_iterator<char>());
+			tifs.close();
+			W03_CHECK(diskText == formatted);
+			W03_CHECK(diskText.find("reason: invalid_parameter\n") != std::string::npos);
+			W03_CHECK(diskText.find("tid: 5678\n") != std::string::npos);
+			W03_CHECK(diskText.find("onlinePhase: InMatchActive\n") != std::string::npos);
+			W03_CHECK(diskText.find("scene: MeleeScene\n") != std::string::npos);
+			W03_CHECK(diskText.find("matchId: m_term_test_42\n") != std::string::npos);
+			W03_CHECK(diskText.find("#00 Cemu_release.exe+0x0012ab34") != std::string::npos);
+			W03_CHECK(diskText.find("#01 ntdll.dll+0x0009abcd") != std::string::npos);
+			W03_CHECK(diskText.find("secretuser") == std::string::npos);
+			W03_CHECK(diskText.find("alice") == std::string::npos);
+			W03_CHECK(diskText.find("<user>") != std::string::npos);
+			std::filesystem::remove_all(crashDir, ec);
 		}
 
 		CoreBackend::Shutdown();

@@ -2,6 +2,10 @@
 #include "Cafe/Online/Smash4/Smash4AudioRollback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanShaderObs.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
+#if __has_include("Common/version.h")
+#include "Common/version.h"
+#endif
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1768,6 +1772,13 @@ namespace Smash4Online
 	{
 		if (!IsGameplayRollbackEnvSet())
 			return;
+#if defined(BUILD_VERSION_STRING)
+		ForGloryOnline::TerminateDiagnostics::InstallHandlers(
+			ActiveSettings::GetUserDataPath("crashdump"), BUILD_VERSION_STRING);
+#else
+		ForGloryOnline::TerminateDiagnostics::InstallHandlers(
+			ActiveSettings::GetUserDataPath("crashdump"), "unknown");
+#endif
 		if (!PoyoBridge::IsEnabled())
 		{
 			cemuLog_log(LogType::Force, "[Smash4Online] Gameplay-only rollback requires Poyo JIT - staying disabled");

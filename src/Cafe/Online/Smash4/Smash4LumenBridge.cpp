@@ -1,6 +1,7 @@
 #include "Cafe/Online/Smash4/Smash4Internal.h"
 #include "Cafe/Online/Smash4/Smash4Theme.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
@@ -504,6 +505,7 @@ namespace Smash4Online::Detail
 		if (len < 4)
 			return;
 		ArmSceneLoadSyncCompileWindow(buf, len);
+		ForGloryOnline::TerminateDiagnostics::UpdateScene(buf, len);
 		std::lock_guard lk(g_mtx);
 		g_currentScene.assign(buf, len);
 	}

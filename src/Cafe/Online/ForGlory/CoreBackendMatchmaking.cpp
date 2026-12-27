@@ -2570,6 +2570,65 @@ namespace ForGloryOnline::CoreBackend
 		return Detail::g_activeManifestSha256;
 	}
 
+	std::string GetActiveModName() noexcept
+	{
+		auto readEnv = [](const char* name) -> std::string {
+#if defined(_WIN32)
+			char* buf = nullptr;
+			size_t len = 0u;
+			if (_dupenv_s(&buf, &len, name) != 0 || !buf)
+				return {};
+			std::string val(buf);
+			std::free(buf);
+			return val;
+#else
+			const char* v = std::getenv(name);
+			return v ? std::string(v) : std::string{};
+#endif
+		};
+		auto sanitizeSlug = [](const std::string& raw) -> std::string {
+			if (raw.empty())
+				return {};
+			std::string out;
+			out.reserve(48u);
+			for (char c : raw)
+			{
+				if (out.size() >= 48u)
+					break;
+				const unsigned char uc = static_cast<unsigned char>(c);
+				if ((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+				    (uc >= '0' && uc <= '9') || c == '-' || c == '_' || c == '.')
+				{
+					out.push_back(c);
+				}
+			}
+			return out;
+		};
+		if (std::string prof = sanitizeSlug(readEnv("FORGLORY_MOD_PROFILE")); !prof.empty())
+			return prof;
+		if (std::string key = sanitizeSlug(readEnv("FORGLORY_MOD_KEY")); !key.empty())
+			return key;
+		std::array<uint8_t, 32> manifest{};
+		{
+			std::lock_guard lk(Detail::g_mtx);
+			manifest = Detail::g_activeManifestSha256;
+		}
+		bool allZero = true;
+		for (uint8_t b : manifest)
+		{
+			if (b != 0u)
+			{
+				allZero = false;
+				break;
+			}
+		}
+		if (allZero)
+			return "vanilla";
+		if (smash4_online::plugins::mod_ruleset_v304::is_canonical_4xm_manifest(manifest))
+			return "4xm";
+		return "custom";
+	}
+
 	void Init(const std::string& onlineDir, const std::string& mmHost, uint16_t mmPort,
 	          const std::string& accountsUrl, BrawlOnlineCore::HostCallbacks callbacks)
 	{
