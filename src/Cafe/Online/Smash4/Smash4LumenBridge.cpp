@@ -9,13 +9,14 @@
 
 namespace Smash4Online::Detail
 {
-	void PlayUiSfx(PoyoBridge::GuestHookContext& ctx, uint32_t seCode) noexcept
+	void PlayUiSfxPitched(PoyoBridge::GuestHookContext& ctx, uint32_t seCode, int32_t pitchCents) noexcept
 	{
 		if (!g_hasUiSfxPlay || !g_hasUiSfxRelease)
 			return;
 		const uint32_t sfxHandleVa = VaSfxHandleScratch();
+		constexpr uint32_t kSoundHandleBytes = 0x30u; // Retail SoundHandle size (48 B)
 		if (!memory_isAddressRangeAccessible(kVaUiSfxGlobalPtr, 4) ||
-		    sfxHandleVa == 0u || !memory_isAddressRangeAccessible(sfxHandleVa, 8))
+		    sfxHandleVa == 0u || !memory_isAddressRangeAccessible(sfxHandleVa, kSoundHandleBytes))
 			return;
 		const uint32_t mgr = ReadBE32(kVaUiSfxGlobalPtr);
 		if (mgr < 0x10000000u)
@@ -23,12 +24,25 @@ namespace Smash4Online::Detail
 		const uint32_t savedR3 = ctx.gpr[3];
 		const uint32_t savedR4 = ctx.gpr[4];
 		const uint32_t savedR5 = ctx.gpr[5];
-		std::memset(memory_getPointerFromVirtualOffset(sfxHandleVa), 0, 8);
+		const double savedF1 = PoyoBridge::ReadGuestFprPs0(ctx, 1u);
+		std::memset(memory_getPointerFromVirtualOffset(sfxHandleVa), 0, kSoundHandleBytes);
 		PoyoBridge::CallGuest(ctx, kVaUiSfxPlay, mgr, sfxHandleVa, seCode);
+		if (pitchCents != 0 && g_hasUiSfxSetPitch)
+		{
+			const uint32_t gprArgs[1] = { sfxHandleVa };
+			const double fprArgs[1] = { static_cast<double>(std::clamp<int32_t>(pitchCents, -9000, 9000)) };
+			(void)PoyoBridge::CallGuestFull(ctx, kVaUiSfxSetPitch, gprArgs, 1u, fprArgs, 1u);
+		}
 		PoyoBridge::CallGuest(ctx, kVaUiSfxRelease, sfxHandleVa, 2u);
+		PoyoBridge::WriteGuestFprPs0(ctx, 1u, savedF1);
 		ctx.gpr[3] = savedR3;
 		ctx.gpr[4] = savedR4;
 		ctx.gpr[5] = savedR5;
+	}
+
+	void PlayUiSfx(PoyoBridge::GuestHookContext& ctx, uint32_t seCode) noexcept
+	{
+		PlayUiSfxPitched(ctx, seCode, 0);
 	}
 
 

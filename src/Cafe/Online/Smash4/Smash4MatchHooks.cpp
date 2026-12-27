@@ -2051,11 +2051,18 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext&, void*) noexcept
+	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		// Prevent PracticeScene's native NEX matchmaking state machine from interfering while queuing online.
+		// Prevent PracticeScene's native NEX matchmaking state machine from interfering while queuing online,
+		// and drain queued Waiting Room Hold-START ascending click / cancel UI SFX inside PracticeScene.
 		if (g_inPracticeQueue.load(std::memory_order_acquire))
+		{
+			uint32_t seCode = 0u;
+			int32_t pitchCents = 0;
+			if (g_practiceCancelSfx.Drain(seCode, pitchCents))
+				PlayUiSfxPitched(ctx, seCode, pitchCents);
 			return PoyoBridge::GuestHookAction::Return;
+		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -2500,6 +2507,8 @@ namespace Smash4Online
 			g_hasUiSfxPlay = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaUiSfxRelease, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x93C10008u }))
 			g_hasUiSfxRelease = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaUiSfxSetPitch, { 0x7C0802A6u, 0x9421FFD8u, 0xDBE10018u, 0x13FFFCA0u }))
+			g_hasUiSfxSetPitch = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaLumenMcGetChild, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x7C9F2378u }))
 			g_hasLumenMcGetChild = true;
 		if (memory_isAddressRangeAccessible(kVaLumenMcSetLabel, 16u))
@@ -2548,7 +2557,7 @@ namespace Smash4Online
 			g_hasStateQueuePush = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaPracticeSceneUpdateMatchState, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }))
 		{
-			PoyoBridge::RegisterGuestHook(kVaPracticeSceneUpdateMatchState, &HookPracticeUpdateMatchState, nullptr, true);
+			PoyoBridge::RegisterGuestHook(kVaPracticeSceneUpdateMatchState, &HookPracticeUpdateMatchState, nullptr, false);
 			g_hasPracticeUpdateMatchState = true;
 		}
 		g_hasPracticeActivateHelpers =

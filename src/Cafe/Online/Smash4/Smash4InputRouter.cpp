@@ -997,6 +997,7 @@ namespace Smash4Online
 			{
 				if (curPhase == MatchLifecyclePhase::ReturningToCss)
 					Rollback::ResetActiveMappedShoulderRouting();
+		Rollback::SetLastLocalMappedVpadHold(0u);
 				// Hard-guard ReturningToCss, MatchEndedPendingExit, and MeleeScene: NEVER mutate
 				// g_activeLocalSource or route CSS/menu inputs (such as START/LRAS held at match end)
 				// into TriggerOnlineCssStart / StartMatchmaking!
@@ -1066,13 +1067,16 @@ namespace Smash4Online
 				if (newFrame)
 				{
 					st.lastTickFrame = frameNow;
+					const int prevMaxHold = g_practiceCancelHoldFrames.load(std::memory_order_acquire);
 					const bool cancelled = EvaluatePracticeCancelStart(
 						(hold & kBtnPlus) != 0u, st.practiceWaitStartRelease, st.practiceCancelHoldFrames);
 					if (cancelled)
 					{
 						st.practiceBlockCssStart = (hold & kBtnPlus) != 0u;
 						g_practiceCancelHoldFrames.store(0, std::memory_order_release);
-						g_pendingCssSfx.store(2u, std::memory_order_release);
+						const auto cue = EvaluatePracticeCancelHoldSfx(prevMaxHold, 0, true);
+						if (cue.shouldPlay)
+							g_practiceCancelSfx.Enqueue(cue.seCode, cue.pitchCents);
 						CancelMatchmaking();
 					}
 					else
@@ -1084,6 +1088,16 @@ namespace Smash4Online
 								maxHold = s.practiceCancelHoldFrames;
 						}
 						g_practiceCancelHoldFrames.store(maxHold, std::memory_order_release);
+						if (maxHold == 0)
+						{
+							g_practiceCancelSfx.Clear();
+						}
+						else
+						{
+							const auto cue = EvaluatePracticeCancelHoldSfx(prevMaxHold, maxHold, false);
+							if (cue.shouldPlay)
+								g_practiceCancelSfx.Enqueue(cue.seCode, cue.pitchCents);
+						}
 					}
 				}
 				if ((hold | trig | release) & kBtnPlus)

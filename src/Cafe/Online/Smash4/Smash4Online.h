@@ -321,6 +321,32 @@ namespace Smash4Online
 		return hasA && hasPlus && hasL && hasR;
 	}
 
+	// Slot-level in-match LRAS check across both native GameCube HPAD and mapped controllers
+	// (Pro / GamePad / XInput / DualSense / Classic / Keyboard) riding 4Glory HPAD crossplay.
+	// Because mapped controllers project 4 shoulders (L, R, ZL, ZR) onto 3 GC shoulders (L, R, Z)
+	// where default ZL/ZR map to GC_Z (and custom binds can remap L/R to Jump/Grab), checking the
+	// raw pre-projection local VPAD hold bitmask guarantees ZL+ZR+A+START, L+R+A+START, and mixed
+	// shoulder chords always trigger LRAS cleanly on the local slot without affecting remote peers.
+	inline constexpr bool IsSlotLrasHeld(bool slotUsesGcTransport,
+	                                     bool isLocalSlot,
+	                                     bool localPadIsPhysicalGc,
+	                                     uint16_t gcButtons,
+	                                     uint8_t gcTriggerL,
+	                                     uint8_t gcTriggerR,
+	                                     uint32_t rollbackVpadButtons,
+	                                     uint32_t rawLocalMappedVpadButtons) noexcept
+	{
+		if (slotUsesGcTransport)
+		{
+			if (IsGcLrasHeld(gcButtons, gcTriggerL, gcTriggerR))
+				return true;
+			if (isLocalSlot && !localPadIsPhysicalGc && IsVpadLrasHeld(rawLocalMappedVpadButtons))
+				return true;
+			return false;
+		}
+		return IsVpadLrasHeld(rollbackVpadButtons);
+	}
+
 	inline constexpr uint32_t kMiiSlotInvalid = 0xFFFFFFFFu;
 	inline constexpr uint32_t kMaxValidMiiSlots = 99u;
 
@@ -3928,6 +3954,59 @@ namespace Smash4Online
 	// brief START taps never cancel matchmaking.
 	inline constexpr int kPracticeCancelHoldThresholdFrames = 36;
 	inline constexpr int kPracticeCancelTapMinFrames = kPracticeCancelHoldThresholdFrames;
+
+	// PracticeScene Hold-START rising click audio cadence:
+	// Plays 5 crisp ascending native resident Smash 4 system clicks (snd_se_system_Counter = 0x25
+	// from snd_se_joucyu.nus3bank, always loaded inside PracticeScene) at hold frames 1, 8, 15, 22, 29
+	// pitched up +150 cents per step via native SoundHandle::SetPitch (0x033F0810), followed by
+	// native snd_se_system_cancel (0x02) on completion at frame 36.
+	inline constexpr uint32_t kPracticeCancelTickSeCode = 0x25u;
+	inline constexpr int kPracticeCancelTickIntervalFrames = 7;
+	inline constexpr int32_t kPracticeCancelTickPitchStepCents = 150;
+
+	struct PracticeCancelHoldSfxCue
+	{
+		bool shouldPlay = false;
+		uint32_t seCode = 0u;
+		int32_t pitchCents = 0;
+	};
+
+	inline constexpr PracticeCancelHoldSfxCue EvaluatePracticeCancelHoldSfx(
+		int prevHoldFrames,
+		int newHoldFrames,
+		bool cancelledNow) noexcept
+	{
+		if (cancelledNow)
+			return PracticeCancelHoldSfxCue{ true, 0x02u, 0 };
+		if (newHoldFrames <= prevHoldFrames || newHoldFrames <= 0 ||
+		    newHoldFrames >= kPracticeCancelHoldThresholdFrames)
+			return PracticeCancelHoldSfxCue{};
+		const int idx = newHoldFrames - 1;
+		if ((idx % kPracticeCancelTickIntervalFrames) != 0)
+			return PracticeCancelHoldSfxCue{};
+		const int step = idx / kPracticeCancelTickIntervalFrames;
+		return PracticeCancelHoldSfxCue{
+			true,
+			kPracticeCancelTickSeCode,
+			static_cast<int32_t>(step * kPracticeCancelTickPitchStepCents),
+		};
+	}
+
+	inline constexpr uint64_t PackPracticeHoldSfx(uint32_t seCode, int32_t pitchCents) noexcept
+	{
+		return (1ULL << 63u) |
+		       (static_cast<uint64_t>(seCode & 0x7FFFFFFFu) << 32u) |
+		       static_cast<uint64_t>(static_cast<uint32_t>(pitchCents));
+	}
+
+	inline constexpr bool UnpackPracticeHoldSfx(uint64_t packed, uint32_t& outSeCode, int32_t& outPitchCents) noexcept
+	{
+		if ((packed & (1ULL << 63u)) == 0u)
+			return false;
+		outSeCode = static_cast<uint32_t>((packed >> 32u) & 0x7FFFFFFFu);
+		outPitchCents = static_cast<int32_t>(static_cast<uint32_t>(packed & 0xFFFFFFFFu));
+		return true;
+	}
 
 	// Input router guard: block CSS/menu routing while returning from a match, pending match exit,
 	// or inside a real MeleeScene outside active rollback - NEVER block PracticeScene waiting room!

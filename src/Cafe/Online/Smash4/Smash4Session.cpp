@@ -5127,36 +5127,45 @@ namespace Smash4Online
 				bool lrasHeldNow = false;
 				if (startNet)
 				{
+					int localSlotNow = 0;
+					{
+						std::lock_guard lk(g_mtx);
+						localSlotNow = std::clamp(g_activeHandover.localSlot, 0, 7);
+					}
 					const uint8_t gcMaskNow = g_gcSlotMask.load(std::memory_order_acquire);
+					const bool localPadIsGc =
+						(GetActiveLocalPadSource() == LocalPadSource::GameCube);
+					const uint32_t rawLocalMappedHold = Rollback::GetLastLocalMappedVpadHold();
 					for (int s = 0; s < 8; ++s)
 					{
 						if (!activeHuman[s])
 							continue;
-						if ((gcMaskNow & (1u << s)) != 0u)
+						const bool usesGc = (gcMaskNow & (1u << s)) != 0u;
+						GameCube::PadStatus gc{};
+						Rollback::PadInput p{};
+						const bool gotInput = usesGc
+							? Rollback::TryGetRollbackGCInput(s, gc)
+							: Rollback::TryGetRollbackInput(s, p);
+						if (gotInput && IsSlotLrasHeld(
+								usesGc,
+								s == localSlotNow,
+								localPadIsGc,
+								gc.buttons,
+								gc.triggerL,
+								gc.triggerR,
+								p.buttons,
+								rawLocalMappedHold))
 						{
-							GameCube::PadStatus gc{};
-							if (Rollback::TryGetRollbackGCInput(s, gc) &&
-							    IsGcLrasHeld(gc.buttons, gc.triggerL, gc.triggerR))
-							{
-								lrasHeldNow = true;
-								break;
-							}
-						}
-						else
-						{
-							Rollback::PadInput p{};
-							if (Rollback::TryGetRollbackInput(s, p) && IsVpadLrasHeld(p.buttons))
-							{
-								lrasHeldNow = true;
-								break;
-							}
+							lrasHeldNow = true;
+							break;
 						}
 					}
 				}
 				else
 				{
 					lrasHeldNow = IsVpadLrasHeld(g_lastPrimaryHoldCanonical.load(std::memory_order_relaxed)) ||
-					              IsVpadLrasHeld(g_lastInMatchVpadHold.load(std::memory_order_relaxed));
+					              IsVpadLrasHeld(g_lastInMatchVpadHold.load(std::memory_order_relaxed)) ||
+					              IsVpadLrasHeld(Rollback::GetLastLocalMappedVpadHold());
 				}
 				std::lock_guard lk(g_mtx);
 				if (startNet && ShouldShowPauseQuitHintForMatch(rankedMode, g_activeSetup.pauseEnabled) && !lrasHeldNow)

@@ -379,6 +379,27 @@ namespace Rollback
 		SetActiveMappedShoulderRouting(MappedShoulderRouting{});
 	}
 
+	// Latest raw pre-projection canonical VPAD button bitmask sampled from a mapped local
+	// host controller (VPAD / Pro / Classic / virtual mapped pad) riding 4Glory HPAD crossplay.
+	// Cleared to 0 whenever a physical WUP-028 GameCube controller is sampled or a net session
+	// resets, so in-match LRAS on mapped controllers can cleanly honor ZL+ZR+A+START,
+	// L+R+A+START, and mixed shoulder chords regardless of 4->3 shoulder projection or custom binds.
+	inline std::atomic<uint32_t>& LastLocalMappedVpadHoldStorage() noexcept
+	{
+		static std::atomic<uint32_t> s_rawVpadHold{ 0u };
+		return s_rawVpadHold;
+	}
+
+	inline uint32_t GetLastLocalMappedVpadHold() noexcept
+	{
+		return LastLocalMappedVpadHoldStorage().load(std::memory_order_acquire);
+	}
+
+	inline void SetLastLocalMappedVpadHold(uint32_t vpadButtons) noexcept
+	{
+		LastLocalMappedVpadHoldStorage().store(vpadButtons, std::memory_order_release);
+	}
+
 	inline constexpr uint16_t ApplyMappedShouldersToGcButtons(
 		bool lDown,
 		bool rDown,

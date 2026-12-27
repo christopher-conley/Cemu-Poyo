@@ -377,6 +377,7 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_localSourceExplicitlyChosen{ false };
 	std::atomic<uint32_t> g_lastPrimaryHoldCanonical{ 0u };
 	std::atomic<uint32_t> g_pendingCssSfx{ 0u };
+	PracticeCancelSfxCueQueue g_practiceCancelSfx{};
 	int g_roomRulesTab = 0; // 0=RULES, 1=MORE RULES, 2=MATCH SETUP, 3=STAGE SWITCH, 4=ITEMS, 5=LOCAL
 	int g_roomStageSwitchCursor = 0;
 	std::string g_roomRulesToast;
@@ -770,6 +771,7 @@ namespace Smash4Online::Detail
 	SssPageSyncCrdt g_sssPageSyncCrdt{};
 	bool g_hasLumenSetTextUtf16BySlot = false;
 	bool g_hasUiSfxPlay = false;
+	bool g_hasUiSfxSetPitch = false;
 	bool g_hasUiSfxRelease = false;
 	bool g_hasLumenMcGetChild = false;
 	bool g_hasLumenMcSetLabel = false;

@@ -101,13 +101,16 @@ namespace nsyshid
 	}
 
 	// Samples a resolved Cemu EmulatedController (VPAD, Pro, Classic, or Wiimote/Nunchuk)
-	// into a native 8-bit GameCube::PadStatus.
+	// into a native 8-bit GameCube::PadStatus. Optionally emits the raw pre-projection
+	// canonical VPAD hold bitmask (A/B/X/Y/D-pad/L/R/ZL/ZR/PLUS/MINUS) for VPAD/Pro/Classic
+	// controllers so local-slot LRAS checks honor ZL+ZR+A+START regardless of shoulder remapping.
 	inline bool SampleMappedEmulatedController(EmulatedController& ctrl,
 	                                           bool inputConfigWindowHasFocus,
 	                                           Rollback::MappedShoulderRouting routing,
 	                                           bool gcTriggerFixEffective,
 	                                           uint8_t gcTriggerFixThreshold,
-	                                           GameCube::PadStatus& outPad)
+	                                           GameCube::PadStatus& outPad,
+	                                           uint32_t* outRawVpadButtons = nullptr)
 	{
 		// Refresh underlying host controller state (Keyboard/SDL/XInput/DirectInput/DSU/Wiimote)
 		// when Input Settings is not open. During rollback matches guest VPADRead/KPADRead are
@@ -115,27 +118,49 @@ namespace nsyshid
 		if (!inputConfigWindowHasFocus)
 			ctrl.controllers_update_states();
 
+		if (outRawVpadButtons)
+			*outRawVpadButtons = 0u;
+
 		uint16_t btns = 0;
 
 		if (ctrl.type() == EmulatedController::Type::VPAD)
 		{
 			auto* vpad = static_cast<VPADController*>(&ctrl);
-			if (vpad->is_mapping_down(VPADController::kButtonId_A)) btns |= GameCube::BTN_A;
-			if (vpad->is_mapping_down(VPADController::kButtonId_B)) btns |= GameCube::BTN_B;
-			if (vpad->is_mapping_down(VPADController::kButtonId_X)) btns |= GameCube::BTN_X;
-			if (vpad->is_mapping_down(VPADController::kButtonId_Y)) btns |= GameCube::BTN_Y;
-			if (vpad->is_mapping_down(VPADController::kButtonId_Left)) btns |= GameCube::BTN_LEFT;
-			if (vpad->is_mapping_down(VPADController::kButtonId_Right)) btns |= GameCube::BTN_RIGHT;
-			if (vpad->is_mapping_down(VPADController::kButtonId_Down)) btns |= GameCube::BTN_DOWN;
-			if (vpad->is_mapping_down(VPADController::kButtonId_Up)) btns |= GameCube::BTN_UP;
-			if (vpad->is_mapping_down(VPADController::kButtonId_Plus)) btns |= GameCube::BTN_START;
+			const bool aDown = vpad->is_mapping_down(VPADController::kButtonId_A);
+			const bool bDown = vpad->is_mapping_down(VPADController::kButtonId_B);
+			const bool xDown = vpad->is_mapping_down(VPADController::kButtonId_X);
+			const bool yDown = vpad->is_mapping_down(VPADController::kButtonId_Y);
+			const bool leftDown = vpad->is_mapping_down(VPADController::kButtonId_Left);
+			const bool rightDown = vpad->is_mapping_down(VPADController::kButtonId_Right);
+			const bool downDown = vpad->is_mapping_down(VPADController::kButtonId_Down);
+			const bool upDown = vpad->is_mapping_down(VPADController::kButtonId_Up);
+			const bool plusDown = vpad->is_mapping_down(VPADController::kButtonId_Plus);
+			const bool minusDown = vpad->is_mapping_down(VPADController::kButtonId_Minus);
+			const bool lDown = vpad->is_mapping_down(VPADController::kButtonId_L);
+			const bool rDown = vpad->is_mapping_down(VPADController::kButtonId_R);
+			const bool zlDown = vpad->is_mapping_down(VPADController::kButtonId_ZL);
+			const bool zrDown = vpad->is_mapping_down(VPADController::kButtonId_ZR);
+
+			uint32_t rawVpad = 0u;
+			if (aDown)     { btns |= GameCube::BTN_A;     rawVpad |= 0x8000u; }
+			if (bDown)     { btns |= GameCube::BTN_B;     rawVpad |= 0x4000u; }
+			if (xDown)     { btns |= GameCube::BTN_X;     rawVpad |= 0x2000u; }
+			if (yDown)     { btns |= GameCube::BTN_Y;     rawVpad |= 0x1000u; }
+			if (leftDown)  { btns |= GameCube::BTN_LEFT;  rawVpad |= 0x0800u; }
+			if (rightDown) { btns |= GameCube::BTN_RIGHT; rawVpad |= 0x0400u; }
+			if (upDown)    { btns |= GameCube::BTN_UP;    rawVpad |= 0x0200u; }
+			if (downDown)  { btns |= GameCube::BTN_DOWN;  rawVpad |= 0x0100u; }
+			if (zlDown)    rawVpad |= 0x0080u;
+			if (zrDown)    rawVpad |= 0x0040u;
+			if (lDown)     rawVpad |= 0x0020u;
+			if (rDown)     rawVpad |= 0x0010u;
+			if (plusDown)  { btns |= GameCube::BTN_START; rawVpad |= 0x0008u; }
+			if (minusDown) rawVpad |= 0x0004u;
+			if (outRawVpadButtons)
+				*outRawVpadButtons = rawVpad;
+
 			btns |= Rollback::ApplyMappedShouldersToGcButtons(
-				vpad->is_mapping_down(VPADController::kButtonId_L),
-				vpad->is_mapping_down(VPADController::kButtonId_R),
-				vpad->is_mapping_down(VPADController::kButtonId_ZL),
-				vpad->is_mapping_down(VPADController::kButtonId_ZR),
-				vpad->is_mapping_down(VPADController::kButtonId_Minus),
-				routing);
+				lDown, rDown, zlDown, zrDown, minusDown, routing);
 
 			const glm::vec2 stick = vpad->get_axis();
 			const glm::vec2 cstick = vpad->get_rotation();
@@ -146,22 +171,41 @@ namespace nsyshid
 		if (ctrl.type() == EmulatedController::Type::Pro)
 		{
 			auto* pro = static_cast<ProController*>(&ctrl);
-			if (pro->is_mapping_down(ProController::kButtonId_A)) btns |= GameCube::BTN_A;
-			if (pro->is_mapping_down(ProController::kButtonId_B)) btns |= GameCube::BTN_B;
-			if (pro->is_mapping_down(ProController::kButtonId_X)) btns |= GameCube::BTN_X;
-			if (pro->is_mapping_down(ProController::kButtonId_Y)) btns |= GameCube::BTN_Y;
-			if (pro->is_mapping_down(ProController::kButtonId_Left)) btns |= GameCube::BTN_LEFT;
-			if (pro->is_mapping_down(ProController::kButtonId_Right)) btns |= GameCube::BTN_RIGHT;
-			if (pro->is_mapping_down(ProController::kButtonId_Down)) btns |= GameCube::BTN_DOWN;
-			if (pro->is_mapping_down(ProController::kButtonId_Up)) btns |= GameCube::BTN_UP;
-			if (pro->is_mapping_down(ProController::kButtonId_Plus)) btns |= GameCube::BTN_START;
+			const bool aDown = pro->is_mapping_down(ProController::kButtonId_A);
+			const bool bDown = pro->is_mapping_down(ProController::kButtonId_B);
+			const bool xDown = pro->is_mapping_down(ProController::kButtonId_X);
+			const bool yDown = pro->is_mapping_down(ProController::kButtonId_Y);
+			const bool leftDown = pro->is_mapping_down(ProController::kButtonId_Left);
+			const bool rightDown = pro->is_mapping_down(ProController::kButtonId_Right);
+			const bool downDown = pro->is_mapping_down(ProController::kButtonId_Down);
+			const bool upDown = pro->is_mapping_down(ProController::kButtonId_Up);
+			const bool plusDown = pro->is_mapping_down(ProController::kButtonId_Plus);
+			const bool minusDown = pro->is_mapping_down(ProController::kButtonId_Minus);
+			const bool lDown = pro->is_mapping_down(ProController::kButtonId_L);
+			const bool rDown = pro->is_mapping_down(ProController::kButtonId_R);
+			const bool zlDown = pro->is_mapping_down(ProController::kButtonId_ZL);
+			const bool zrDown = pro->is_mapping_down(ProController::kButtonId_ZR);
+
+			uint32_t rawVpad = 0u;
+			if (aDown)     { btns |= GameCube::BTN_A;     rawVpad |= 0x8000u; }
+			if (bDown)     { btns |= GameCube::BTN_B;     rawVpad |= 0x4000u; }
+			if (xDown)     { btns |= GameCube::BTN_X;     rawVpad |= 0x2000u; }
+			if (yDown)     { btns |= GameCube::BTN_Y;     rawVpad |= 0x1000u; }
+			if (leftDown)  { btns |= GameCube::BTN_LEFT;  rawVpad |= 0x0800u; }
+			if (rightDown) { btns |= GameCube::BTN_RIGHT; rawVpad |= 0x0400u; }
+			if (upDown)    { btns |= GameCube::BTN_UP;    rawVpad |= 0x0200u; }
+			if (downDown)  { btns |= GameCube::BTN_DOWN;  rawVpad |= 0x0100u; }
+			if (zlDown)    rawVpad |= 0x0080u;
+			if (zrDown)    rawVpad |= 0x0040u;
+			if (lDown)     rawVpad |= 0x0020u;
+			if (rDown)     rawVpad |= 0x0010u;
+			if (plusDown)  { btns |= GameCube::BTN_START; rawVpad |= 0x0008u; }
+			if (minusDown) rawVpad |= 0x0004u;
+			if (outRawVpadButtons)
+				*outRawVpadButtons = rawVpad;
+
 			btns |= Rollback::ApplyMappedShouldersToGcButtons(
-				pro->is_mapping_down(ProController::kButtonId_L),
-				pro->is_mapping_down(ProController::kButtonId_R),
-				pro->is_mapping_down(ProController::kButtonId_ZL),
-				pro->is_mapping_down(ProController::kButtonId_ZR),
-				pro->is_mapping_down(ProController::kButtonId_Minus),
-				routing);
+				lDown, rDown, zlDown, zrDown, minusDown, routing);
 
 			const glm::vec2 stick = pro->get_axis();
 			const glm::vec2 cstick = pro->get_rotation();
@@ -172,22 +216,41 @@ namespace nsyshid
 		if (ctrl.type() == EmulatedController::Type::Classic)
 		{
 			auto* cl = static_cast<ClassicController*>(&ctrl);
-			if (cl->is_mapping_down(ClassicController::kButtonId_A)) btns |= GameCube::BTN_A;
-			if (cl->is_mapping_down(ClassicController::kButtonId_B)) btns |= GameCube::BTN_B;
-			if (cl->is_mapping_down(ClassicController::kButtonId_X)) btns |= GameCube::BTN_X;
-			if (cl->is_mapping_down(ClassicController::kButtonId_Y)) btns |= GameCube::BTN_Y;
-			if (cl->is_mapping_down(ClassicController::kButtonId_Left)) btns |= GameCube::BTN_LEFT;
-			if (cl->is_mapping_down(ClassicController::kButtonId_Right)) btns |= GameCube::BTN_RIGHT;
-			if (cl->is_mapping_down(ClassicController::kButtonId_Down)) btns |= GameCube::BTN_DOWN;
-			if (cl->is_mapping_down(ClassicController::kButtonId_Up)) btns |= GameCube::BTN_UP;
-			if (cl->is_mapping_down(ClassicController::kButtonId_Plus)) btns |= GameCube::BTN_START;
+			const bool aDown = cl->is_mapping_down(ClassicController::kButtonId_A);
+			const bool bDown = cl->is_mapping_down(ClassicController::kButtonId_B);
+			const bool xDown = cl->is_mapping_down(ClassicController::kButtonId_X);
+			const bool yDown = cl->is_mapping_down(ClassicController::kButtonId_Y);
+			const bool leftDown = cl->is_mapping_down(ClassicController::kButtonId_Left);
+			const bool rightDown = cl->is_mapping_down(ClassicController::kButtonId_Right);
+			const bool downDown = cl->is_mapping_down(ClassicController::kButtonId_Down);
+			const bool upDown = cl->is_mapping_down(ClassicController::kButtonId_Up);
+			const bool plusDown = cl->is_mapping_down(ClassicController::kButtonId_Plus);
+			const bool minusDown = cl->is_mapping_down(ClassicController::kButtonId_Minus);
+			const bool lDown = cl->is_mapping_down(ClassicController::kButtonId_L);
+			const bool rDown = cl->is_mapping_down(ClassicController::kButtonId_R);
+			const bool zlDown = cl->is_mapping_down(ClassicController::kButtonId_ZL);
+			const bool zrDown = cl->is_mapping_down(ClassicController::kButtonId_ZR);
+
+			uint32_t rawVpad = 0u;
+			if (aDown)     { btns |= GameCube::BTN_A;     rawVpad |= 0x8000u; }
+			if (bDown)     { btns |= GameCube::BTN_B;     rawVpad |= 0x4000u; }
+			if (xDown)     { btns |= GameCube::BTN_X;     rawVpad |= 0x2000u; }
+			if (yDown)     { btns |= GameCube::BTN_Y;     rawVpad |= 0x1000u; }
+			if (leftDown)  { btns |= GameCube::BTN_LEFT;  rawVpad |= 0x0800u; }
+			if (rightDown) { btns |= GameCube::BTN_RIGHT; rawVpad |= 0x0400u; }
+			if (upDown)    { btns |= GameCube::BTN_UP;    rawVpad |= 0x0200u; }
+			if (downDown)  { btns |= GameCube::BTN_DOWN;  rawVpad |= 0x0100u; }
+			if (zlDown)    rawVpad |= 0x0080u;
+			if (zrDown)    rawVpad |= 0x0040u;
+			if (lDown)     rawVpad |= 0x0020u;
+			if (rDown)     rawVpad |= 0x0010u;
+			if (plusDown)  { btns |= GameCube::BTN_START; rawVpad |= 0x0008u; }
+			if (minusDown) rawVpad |= 0x0004u;
+			if (outRawVpadButtons)
+				*outRawVpadButtons = rawVpad;
+
 			btns |= Rollback::ApplyMappedShouldersToGcButtons(
-				cl->is_mapping_down(ClassicController::kButtonId_L),
-				cl->is_mapping_down(ClassicController::kButtonId_R),
-				cl->is_mapping_down(ClassicController::kButtonId_ZL),
-				cl->is_mapping_down(ClassicController::kButtonId_ZR),
-				cl->is_mapping_down(ClassicController::kButtonId_Minus),
-				routing);
+				lDown, rDown, zlDown, zrDown, minusDown, routing);
 
 			const glm::vec2 stick = cl->get_axis();
 			const glm::vec2 cstick = cl->get_rotation();

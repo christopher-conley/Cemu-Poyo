@@ -443,6 +443,30 @@ namespace Smash4Online::Detail
 	extern std::atomic<bool> g_localSourceExplicitlyChosen;
 	extern std::atomic<uint32_t> g_lastPrimaryHoldCanonical;
 	extern std::atomic<uint32_t> g_pendingCssSfx;
+	struct PracticeCancelSfxCueQueue
+	{
+		std::atomic<uint64_t> packed{ 0u };
+
+		void Enqueue(uint32_t seCode, int32_t pitchCents) noexcept
+		{
+			packed.store(PackPracticeHoldSfx(seCode, pitchCents), std::memory_order_release);
+		}
+
+		void Clear() noexcept
+		{
+			packed.store(0u, std::memory_order_release);
+		}
+
+		bool Drain(uint32_t& outSeCode, int32_t& outPitchCents) noexcept
+		{
+			const uint64_t raw = packed.exchange(0u, std::memory_order_acq_rel);
+			if (raw == 0u)
+				return false;
+			UnpackPracticeHoldSfx(raw, outSeCode, outPitchCents);
+			return outSeCode != 0u;
+		}
+	};
+	extern PracticeCancelSfxCueQueue g_practiceCancelSfx;
 	extern int g_roomRulesTab;
 	extern int g_roomStageSwitchCursor;
 	extern std::string g_roomRulesToast;
@@ -772,6 +796,7 @@ namespace Smash4Online::Detail
 	extern SssPageSyncCrdt g_sssPageSyncCrdt;
 	extern bool g_hasLumenSetTextUtf16BySlot;
 	extern bool g_hasUiSfxPlay;
+	extern bool g_hasUiSfxSetPitch;
 	extern bool g_hasUiSfxRelease;
 	extern bool g_hasLumenMcGetChild;
 	extern bool g_hasLumenMcSetLabel;
@@ -877,6 +902,7 @@ namespace Smash4Online::Detail
 	                                      bool localNeedsRoomCharPick = false, bool* needRoomCharPickOut = nullptr) noexcept;
 
 	// ---- Smash4LumenBridge.cpp ----
+	void PlayUiSfxPitched(PoyoBridge::GuestHookContext& ctx, uint32_t seCode, int32_t pitchCents) noexcept;
 	void PlayUiSfx(PoyoBridge::GuestHookContext& ctx, uint32_t seCode) noexcept;
 	void WriteRawUtf16Be(uint32_t dstVa, std::string_view utf8, size_t maxChars) noexcept;
 	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind,

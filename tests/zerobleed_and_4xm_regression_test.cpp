@@ -971,6 +971,49 @@ namespace
 			CHECK(ComputePracticeCancelHoldProgress(0) == 0.0f &&
 			      ComputePracticeCancelHoldProgress(kPracticeCancelHoldThresholdFrames) == 1.0f,
 				"Hold progress bounds [0.0, 1.0]");
+
+			// 12d. Waiting Room Hold-START ascending click SFX progression + cancel SE 0x02 + pack/unpack:
+			std::vector<int> tickFrames;
+			std::vector<int32_t> tickPitches;
+			for (int f = 1; f < kPracticeCancelHoldThresholdFrames; ++f)
+			{
+				const auto cue = EvaluatePracticeCancelHoldSfx(f - 1, f, false);
+				if (cue.shouldPlay)
+				{
+					CHECK(cue.seCode == kPracticeCancelTickSeCode,
+						"Hold-START rising ticks use resident native snd_se_system_Counter (0x25)");
+					tickFrames.push_back(f);
+					tickPitches.push_back(cue.pitchCents);
+				}
+			}
+			CHECK(tickFrames.size() == 5u, "36-frame hold emits exactly 5 ascending click ticks");
+			CHECK(tickFrames[0] == 1 && tickFrames[1] == 8 && tickFrames[2] == 15 &&
+			      tickFrames[3] == 22 && tickFrames[4] == 29,
+				"Hold-START ticks fire on frames 1, 8, 15, 22, 29");
+			for (size_t i = 1; i < tickPitches.size(); ++i)
+				CHECK(tickPitches[i] > tickPitches[i - 1], "Hold-START click pitch strictly ascends per tick");
+			CHECK(tickPitches.front() == 0 && tickPitches.back() == 600,
+				"Hold-START pitch spans 0..+600 cents (+6 semitones)");
+			// Release / non-advancing hold emits zero clicks.
+			CHECK(!EvaluatePracticeCancelHoldSfx(10, 0, false).shouldPlay, "Release emits zero hold ticks");
+			CHECK(!EvaluatePracticeCancelHoldSfx(8, 8, false).shouldPlay, "Duplicate frame emits zero hold ticks");
+			// Completion at frame 36 emits native snd_se_system_cancel (0x02) at neutral pitch.
+			const auto doneCue = EvaluatePracticeCancelHoldSfx(35, 0, true);
+			CHECK(doneCue.shouldPlay && doneCue.seCode == 0x02u && doneCue.pitchCents == 0,
+				"Hold-START completion plays native cancel SE 0x02 at 0 cents");
+			// Lock-free atomic pack/unpack round-trip (positive, zero, negative pitches).
+			for (int32_t p : { -450, 0, 150, 600 })
+			{
+				const uint64_t packed = PackPracticeHoldSfx(kPracticeCancelTickSeCode, p);
+				uint32_t outSe = 0u;
+				int32_t outPitch = 9999;
+				CHECK(UnpackPracticeHoldSfx(packed, outSe, outPitch) &&
+				      outSe == kPracticeCancelTickSeCode && outPitch == p,
+					"Pack/UnpackPracticeHoldSfx preserves seCode and signed pitchCents losslessly");
+			}
+			uint32_t dummySe = 0u;
+			int32_t dummyPitch = 0;
+			CHECK(!UnpackPracticeHoldSfx(0u, dummySe, dummyPitch), "Zero packed value unpacks as empty");
 		}
 	}
 } // namespace

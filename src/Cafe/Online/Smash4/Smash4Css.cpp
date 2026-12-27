@@ -3018,6 +3018,14 @@ namespace Smash4Online::Detail
 
 		if (const uint32_t sfx = g_pendingCssSfx.exchange(0u, std::memory_order_acq_rel); sfx != 0u)
 			PlayUiSfx(ctx, sfx);
+		// Fallback drain if PracticeScene exited before draining the completion cancel SE (0x02),
+		// while discarding any stale mid-hold tick cue so CSS never plays leftover waiting-room clicks.
+		{
+			uint32_t seCode = 0u;
+			int32_t pitchCents = 0;
+			if (g_practiceCancelSfx.Drain(seCode, pitchCents) && seCode == 0x02u)
+				PlayUiSfx(ctx, seCode);
+		}
 
 		DrainAndPollNativePopup(ctx);
 		if (g_nativePopupOpen.load(std::memory_order_acquire))

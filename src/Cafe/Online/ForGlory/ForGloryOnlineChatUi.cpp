@@ -2042,47 +2042,9 @@ void Display(const FrameInput& f)
 	if (existingWin != nullptr)
 		existingWin->FontWindowScale = 1.0f;
 
-	// On Online CSS (Vanilla & 4xM), Smash 4's native "(B) Go Back (Hold)" button starts at
-	// y = 0.0306 * safeH (22px at 720p, 33px at 1080p, 66px at 4K). Keep the collapsed top-left
-	// "> Chat (T)" pill cleanly inside the top sky strip strictly above "(B) Go Back (Hold)"
-	// (0.0px overlap at every resolution & Windows DPI) while leaving expanded Chat & in-match
-	// sizing untouched.
-	const bool compactCssTopStrip = collapsed && f.onCss && !f.onStageSelect && !f.inMatch &&
-	                                f.topOffsetPx <= 0.0f && f.topLeftBoxRightPx <= 0.0f;
-	float pillFontPx = effFontPx;
-	float pillFramePadX = std::round(6.0f * f.scale);
-	float pillFramePadY = std::round(4.0f * f.scale);
-	float pillTopPad = std::round(8.0f * f.scale);
-	if (compactCssTopStrip)
-	{
-		pillTopPad = std::max(1.0f, std::floor(f.safeH * 0.0028f));
-		const float cssMaxBottom = f.safeY + std::floor(f.safeH * 0.0285f);
-		const float maxPillH = std::max(13.0f, cssMaxBottom - (f.safeY + pillTopPad));
-		const float minPadY = (maxPillH >= 16.0f) ? 2.0f : 1.0f;
-		if (pillFontPx + 2.0f * pillFramePadY > maxPillH)
-		{
-			const float spare = maxPillH - pillFontPx;
-			if (spare >= 2.0f * minPadY)
-			{
-				pillFramePadY = std::floor(spare * 0.5f);
-			}
-			else
-			{
-				pillFramePadY = minPadY;
-				pillFontPx = std::max(10.0f, std::floor(maxPillH - 2.0f * pillFramePadY));
-			}
-			pillFramePadX = std::min(pillFramePadX, std::max(4.0f, std::round(pillFontPx * 0.40f)));
-		}
-		if (chatFont && chatFont->FontSize > 0.0f && pillFontPx < effFontPx - 0.1f)
-		{
-			const float ioScale = std::max(0.01f, ImGui::GetIO().FontGlobalScale);
-			const float compactScale = std::clamp(pillFontPx / (chatFont->FontSize * ioScale), 0.30f, 3.0f);
-			ImGui::PopFont();
-			chatFont->Scale = compactScale;
-			ImGui::PushFont(chatFont);
-			pillFontPx = std::max(1.0f, ioScale * chatFont->FontSize * chatFont->Scale);
-		}
-	}
+	const float pillFontPx = effFontPx;
+	const float pillFramePadX = std::round(6.0f * f.scale);
+	const float pillFramePadY = std::round(4.0f * f.scale);
 
 	ImGui::SetNextWindowCollapsed(collapsed, ImGuiCond_Always);
 	if (collapsed)
@@ -2092,8 +2054,8 @@ void Display(const FrameInput& f)
 		const float titleTextW = chatFont
 			? chatFont->CalcTextSizeA(pillFontPx, FLT_MAX, 0.0f, title.c_str()).x
 			: ImGui::CalcTextSize(title.c_str()).x;
-		const float rawW = 3.0f * pillFramePadX + pillFontPx + style.ItemInnerSpacing.x +
-		                   titleTextW + 4.0f * std::min(f.scale, compactCssTopStrip ? 1.0f : f.scale);
+		const float rawW = 2.0f * pillFramePadX + pillFontPx + style.ItemInnerSpacing.x +
+		                   titleTextW + 2.0f * f.scale;
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
 		const float pillH = pillFontPx + 2.0f * pillFramePadY;
@@ -2103,7 +2065,7 @@ void Display(const FrameInput& f)
 			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + pad));
 		const float pillY = sitBesidePing
 			? std::round(f.safeY + pad)
-			: std::round(f.safeY + (compactCssTopStrip ? pillTopPad : pad) + topClrNow);
+			: std::round(f.safeY + pad + topClrNow);
 		const float fitW = sitBesidePing
 			? std::min(w, std::max(40.0f, (f.safeX + f.safeW - pad) - pillX))
 			: w;
@@ -2127,20 +2089,19 @@ void Display(const FrameInput& f)
 			ImVec2(std::max(10.0f * fontPx, f.safeW), std::max(6.0f * fontPx, f.safeH)));
 	}
 
-	// During active matches (even when userCollapsed == false), cleanly fade out an empty or
-	// idle (>kFadeAfterMs) chat panel or whenever GAME!/match-end banner is active so an empty
-	// dark box never obstructs combat or GAME!; snaps right back on T press or incoming message.
-	const bool inMatchNoMessages = f.lines.empty() && (f.lastMessageMs == 0u);
-	const bool inMatchIdleTimedOut = (f.lastMessageMs > 0u) && (now >= f.lastMessageMs) &&
-	                                 ((now - f.lastMessageMs) >= kFadeAfterMs);
-	const bool matchIdleHide = f.inMatch && !collapsed && !s.wasTyping && !s.focusInput &&
-	                           !s.hovered && !s.interacting && !s.peek &&
-	                           !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
-	                           (f.matchEnding || inMatchNoMessages || inMatchIdleTimedOut);
-	g_lastRect.alpha = matchIdleHide ? 0.0f : 1.0f;
-	if (matchIdleHide)
-		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
-	ImGui::SetNextWindowBgAlpha(matchIdleHide ? 0.0f : (f.inMatch ? 0.55f : 0.85f));
+	// Exact BrawlOnline in-match idle fade (OnlineChatUI.cpp): dim an open idle chat window to
+	// kFadedAlpha (0.35f) after kFadeAfterMs (8s) without new messages, keeping it hoverable and
+	// interactive (no Alpha=0.0f / NoInputs hiding and no special-casing during GAME!).
+	const bool inMatchIdle = (f.lastMessageMs == 0u) ||
+	                         (now >= f.lastMessageMs && (now - f.lastMessageMs) >= kFadeAfterMs);
+	const bool faded = f.inMatch && !collapsed && !s.wasTyping && !s.focusInput &&
+	                   !s.hovered && !s.interacting && !s.peek &&
+	                   !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
+	                   inMatchIdle;
+	g_lastRect.alpha = faded ? kFadedAlpha : 1.0f;
+	if (faded)
+		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, kFadedAlpha);
+	ImGui::SetNextWindowBgAlpha(f.inMatch ? 0.55f : 0.85f);
 
 	// Crisp BrawlOnline dark charcoal ImGui styling scoped strictly to the Chat window.
 	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.067f, 0.071f, 0.090f, 1.0f));
@@ -2161,17 +2122,13 @@ void Display(const FrameInput& f)
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round((collapsed ? 4.0f : 6.0f) * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(8.0f * f.scale), std::round(6.0f * f.scale)));
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-		compactCssTopStrip
-			? ImVec2(pillFramePadX, pillFramePadY)
-			: ImVec2(std::round(6.0f * f.scale), std::round(4.0f * f.scale)));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pillFramePadX, pillFramePadY));
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(8.0f * f.scale), std::round(4.0f * f.scale)));
 
 	const ImGuiWindowFlags flags =
 		ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
 		ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoNav |
-		(collapsed ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags_None) |
-		(matchIdleHide ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None);
+		(collapsed ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags_None);
 
 	bool typing = false;
 	const bool open = ImGui::Begin(fmt::format("{}{}", title, kWindowId).c_str(), nullptr, flags);
@@ -2372,7 +2329,7 @@ void Display(const FrameInput& f)
 	ImGui::End();
 	ImGui::PopStyleVar(6);
 	ImGui::PopStyleColor(9);
-	if (matchIdleHide)
+	if (faded)
 		ImGui::PopStyleVar();
 	ImGui::PopFont();
 	if (fontScaleRestore.font)

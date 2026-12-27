@@ -237,6 +237,7 @@ namespace nsyshid
 				if (v & (0x0010u | 0x0040u)) btns |= GameCube::BTN_Z;
 				if (v & 0x0008u) btns |= GameCube::BTN_START;
 				if (v & 0x0004u) btns |= GameCube::BTN_UP;
+				Rollback::SetLastLocalMappedVpadHold(0u);
 				FinalizeMappedGcPadForLocalHost(outPad, btns, sx, sy, 0.0f, 0.0f);
 				return;
 			}
@@ -261,10 +262,12 @@ namespace nsyshid
 				if (v & 0x0400u) btns |= GameCube::BTN_RIGHT;
 				if (v & 0x0100u) btns |= GameCube::BTN_DOWN;
 				if (v & 0x0200u) btns |= GameCube::BTN_UP;
+				Rollback::SetLastLocalMappedVpadHold(0u);
 				FinalizeMappedGcPadForLocalHost(outPad, btns, in.lx, in.ly, 0.0f, 0.0f);
 				return;
 			}
 
+			Rollback::SetLastLocalMappedVpadHold(v);
 			uint16_t btns = 0u;
 			if (v & 0x8000u) btns |= GameCube::BTN_A;
 			if (v & 0x4000u) btns |= GameCube::BTN_B;
@@ -328,13 +331,18 @@ namespace nsyshid
 			const bool trigFix = false;
 			const uint8_t trigThresh = 0u;
 #endif
-			return SampleMappedEmulatedController(
+			uint32_t rawVpadButtons = 0u;
+			const bool ok = SampleMappedEmulatedController(
 				*ctrl,
 				WindowSystem::InputConfigWindowHasFocus(),
 				Rollback::GetActiveMappedShoulderRouting(),
 				trigFix,
 				trigThresh,
-				outPad);
+				outPad,
+				&rawVpadButtons);
+			if (ok)
+				Rollback::SetLastLocalMappedVpadHold(rawVpadButtons);
+			return ok;
 		}
 	} // namespace
 
@@ -723,6 +731,8 @@ namespace nsyshid
 				}
 				if (vkind == RollbackHarness::VirtualDeviceKind::Wup028Raw)
 				{
+					if (chan == 0u)
+						Rollback::SetLastLocalMappedVpadHold(0u);
 					NormalizeLocalPhysicalPad(vgc, vorig);
 					outPad = vgc;
 					return true;
@@ -734,6 +744,8 @@ namespace nsyshid
 					ProjectVirtualMappedPadToGc(vkind, vpad, outPad);
 					return true;
 				}
+				if (chan == 0u)
+					Rollback::SetLastLocalMappedVpadHold(0u);
 				outPad = vgc;
 				return true;
 			}
@@ -762,6 +774,8 @@ namespace nsyshid
 						GameCube::PadStatus raw = prov->input(adapterIndex, port);
 						if (!raw.IsConnected())
 							return false;
+						if (chan == 0u)
+							Rollback::SetLastLocalMappedVpadHold(0u);
 						const GameCube::PadStatus orig = prov->origin(adapterIndex, port).value_or(GameCube::PadStatus::Neutral());
 						NormalizeLocalPhysicalPad(raw, orig);
 						outPad = raw;

@@ -401,7 +401,7 @@ namespace
 			std::numeric_limits<float>::quiet_NaN(), -1.0f, 100);
 		CHAT_CHECK(std::isfinite(pxNan) && pxNan >= 12.0f && pxNan <= 18.0f);
 
-		// Fresh profile starts collapsed as compact top-left pill cleanly ABOVE (B) Go Back on CSS.
+		// Fresh profile starts collapsed as BrawlOnline top-left pill (8px margin, standard height).
 		Harness h;
 		h.StepFrame();
 		h.StepFrame();
@@ -410,8 +410,8 @@ namespace
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
 		CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f);
-		CHAT_CHECK(y0 >= 2.0f && y0 <= 4.0f);
-		CHAT_CHECK(x1 > x0 && y1 > y0 && y1 <= 1080.0f * 0.0306f - 1.0f);
+		CHAT_CHECK(y0 >= 7.0f && y0 <= 9.0f);
+		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 48.0f);
 
 		// Explicit expand opens cleanly at TOP-LEFT (never jumping to bottom-right).
 		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
@@ -424,15 +424,15 @@ namespace
 		CHAT_CHECK(x1 > x0 + 100.0f && x1 < 1920.0f * 0.45f);
 		CHAT_CHECK(y1 > y0 + 50.0f && y1 < 1080.0f * 0.45f);
 
-		// Explicit collapse on CSS folds cleanly back to compact top-left pill above (B) Go Back.
+		// Explicit collapse on CSS folds cleanly back to BrawlOnline top-left pill.
 		ForGloryOnline::OnlineChatUi::SetForceOpen(false);
 		h.StepFrame();
 		h.StepFrame();
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
 		CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f);
-		CHAT_CHECK(y0 >= 2.0f && y0 <= 4.0f);
-		CHAT_CHECK(x1 > x0 && y1 > y0 && y1 <= 1080.0f * 0.0306f - 1.0f);
+		CHAT_CHECK(y0 >= 7.0f && y0 <= 9.0f);
+		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 48.0f);
 
 		// Locked 2026-12-23 top-left vertical stack: minimal Ping sits at top-left, and collapsed
 		// "> Chat (T)" sits cleanly BELOW Ping left-aligned (zero overlap!).
@@ -691,22 +691,14 @@ namespace
 			h.frame.topOffsetPx = 0.0f;
 
 			const float padEdge = std::round(8.0f * tc.scale);
-			const float expectedCollapsedY = tc.onCss
-				? (tc.safeY + std::max(1.0f, std::floor(tc.safeH * 0.0028f)))
-				: (tc.safeY + padEdge);
-			// Smash 4 native "(B) Go Back (Hold)" bounding box on Vanilla & 4xM CSS:
-			// x = [3.1% .. 12.5%], y = [3.06% .. 10.8%] (22px..78px at 720p, 33px..117px at 1080p).
-			const float backX0 = tc.safeX + tc.safeW * 0.031f;
-			const float backY0 = tc.safeY + tc.safeH * 0.0306f;
-			const float backX1 = tc.safeX + tc.safeW * 0.125f;
-			const float backY1 = tc.safeY + tc.safeH * 0.108f;
+			const float expectedCollapsedY = tc.safeY + padEdge;
 			// Bottom-right Cemu OSD region must NEVER be touched by default chat.
 			const float osdX0 = tc.safeX + tc.safeW * 0.65f;
 			const float osdY0 = tc.safeY + tc.safeH * 0.70f;
 			const float osdX1 = tc.safeX + tc.safeW;
 			const float osdY1 = tc.safeY + tc.safeH;
 
-			// 1. Fresh launch starts collapsed as compact TOP-LEFT pill (0.0px overlap with B Go Back!).
+			// 1. Fresh launch starts collapsed as a standard BrawlOnline TOP-LEFT pill (no CSS squishing).
 			h.StepFrame();
 			h.StepFrame();
 			bool vis = false, collapsed = false;
@@ -715,11 +707,6 @@ namespace
 			CHAT_CHECK(vis && collapsed);
 			CHAT_CHECK(std::fabs(cx0 - (tc.safeX + padEdge)) <= 1.0f);
 			CHAT_CHECK(std::fabs(cy0 - expectedCollapsedY) <= 1.0f);
-			if (tc.onCss)
-			{
-				CHAT_CHECK(cy1 <= backY0 - 1.0f);
-				CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, backX0, backY0, backX1, backY1));
-			}
 			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, osdX0, osdY0, osdX1, osdY1));
 
 			// 2. Click expand triangle from top-left pill -> MUST expand cleanly in place at TOP-LEFT!
@@ -737,7 +724,7 @@ namespace
 			CHAT_CHECK(ey1 <= tc.safeY + tc.safeH * 0.45f);
 			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, osdX0, osdY0, osdX1, osdY1));
 
-			// 3. Collapse (now 0 unread) and verify clean CSS pill clears (B) Go Back, then re-expand.
+			// 3. Collapse (now 0 unread) and re-expand: standard BrawlOnline pill size preserved.
 			for (int i = 0; i < 30; ++i)
 				h.StepFrame();
 			h.ClickAt(h.CollapseButtonCenter(win));
@@ -746,8 +733,7 @@ namespace
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, cx0, cy0, cx1, cy1);
 			CHAT_CHECK(vis && collapsed);
 			const float cleanCssCollapsedW = cx1 - cx0;
-			if (tc.onCss)
-				CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, backX0, backY0, backX1, backY1));
+			const float cleanCssCollapsedH = cy1 - cy0;
 			for (int i = 0; i < 30; ++i)
 				h.StepFrame();
 			h.ClickAt(h.CollapseButtonCenter(win));
@@ -792,7 +778,7 @@ namespace
 			CHAT_CHECK(std::fabs(ex0 - (tc.safeX + padEdge)) <= 1.0f);
 			CHAT_CHECK(std::fabs(ey0 - (tc.safeY + padEdge)) <= 1.0f);
 
-			// Collapsed pill width: compact on HiDPI 720p CSS (to clear B Go Back), exact parity otherwise.
+			// Collapsed pill size matches BrawlOnline parity identically between CSS and in-match.
 			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
 			h.frame.onCss = false;
 			h.frame.inMatch = true;
@@ -804,7 +790,9 @@ namespace
 			CHAT_CHECK(std::fabs(mx0 - (tc.safeX + padEdge)) <= 1.0f);
 			CHAT_CHECK(my0 >= pingY1 + std::round(7.0f * tc.scale));
 			const float matchCollapsedW = mx1 - mx0;
-			CHAT_CHECK(cleanCssCollapsedW >= 60.0f && cleanCssCollapsedW <= matchCollapsedW + 1.0f);
+			const float matchCollapsedH = my1 - my0;
+			CHAT_CHECK(std::fabs(cleanCssCollapsedW - matchCollapsedW) <= 1.0f);
+			CHAT_CHECK(std::fabs(cleanCssCollapsedH - matchCollapsedH) <= 1.0f);
 		}
 		std::printf("[PASS] TestExpandedChatStaysTopLeftAcrossModesAndResolutions\n");
 	}
@@ -980,8 +968,8 @@ namespace
 			bool vis = false, collapsed = false;
 			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
-			CHAT_CHECK(vis && collapsed && x0 >= 7.0f && x0 <= 9.0f && y0 >= 2.0f && y0 <= 4.0f &&
-			           y1 <= 1080.0f * 0.0306f - 1.0f);
+			CHAT_CHECK(vis && collapsed && x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f &&
+			           (y1 - y0) < 48.0f);
 
 			h->ClickAt(h->CollapseButtonCenter(win));
 			h->StepFrame();
@@ -1034,8 +1022,8 @@ namespace
 			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 			CHAT_CHECK(vis && collapsed);
-			CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 2.0f && y0 <= 4.0f &&
-			           y1 <= 1080.0f * 0.0306f - 1.0f);
+			CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f &&
+			           (y1 - y0) < 48.0f);
 			h.ClickAt(h.CollapseButtonCenter(h.ChatWindow()));
 			h.StepFrame();
 			h.StepFrame();
@@ -1063,8 +1051,8 @@ namespace
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 			CHAT_CHECK(vis && collapsed == expectCollapsed);
 			if (expectCollapsed)
-				CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 2.0f && y0 <= 4.0f &&
-				           y1 <= 1080.0f * 0.0306f - 1.0f);
+				CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f &&
+				           (y1 - y0) < 48.0f);
 			else
 				CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f);
 			if (expectCollapsed)
@@ -1266,7 +1254,7 @@ namespace
 			CHAT_CHECK(!ShouldDisplayMenuBarCode(f));
 		}
 
-		// 2. In-match empty/idle/GAME! fade-out even when userCollapsed == false (P0 + P1-1):
+		// 2. BrawlOnline in-match idle fade (0.35f after 8s, hoverable, zero GAME! special-casing):
 		{
 			Harness h;
 			h.frame.lines.clear();
@@ -1286,43 +1274,59 @@ namespace
 			CHAT_CHECK(!win->Collapsed);
 			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() > 0.99f);
 
-			// Enter match with ZERO messages -> fades cleanly out (alpha == 0.0f) so combat is 100% unobstructed!
+			// Move pointer well outside the chat box so hover doesn't keep it bright.
+			ImGui::GetIO().AddMousePosEvent(1100.0f, 650.0f);
+			h.StepFrame();
+
+			// Enter match with no recent messages -> dims to BrawlOnline FADED_ALPHA (0.35f), NOT 0.0f!
 			h.frame.onCss = false;
 			h.frame.inMatch = true;
 			h.StepFrame();
 			h.StepFrame();
 			CHAT_CHECK(!win->Collapsed);
-			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() < 0.01f);
+			CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() - 0.35f) < 0.02f);
+
+			// Hovering the faded chat window restores full opacity (1.0f) because NoInputs is NOT set!
+			bool vis = false, coll = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, coll, x0, y0, x1, y1);
+			ImGui::GetIO().AddMousePosEvent((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() > 0.99f);
+			ImGui::GetIO().AddMousePosEvent(1100.0f, 650.0f);
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() - 0.35f) < 0.02f);
 
 			// Pressing T (Activate) immediately snaps chat back to full opacity (1.0f)!
 			ForGloryOnline::OnlineChatUi::Activate();
 			h.StepFrame();
 			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() > 0.99f);
-			// Esc exits typing -> empty match chat fades cleanly back out!
+			// Esc exits typing -> idle match chat fades back to 0.35f!
 			ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
 			h.StepFrame();
 			ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
 			h.StepFrame();
 			h.StepFrame();
-			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() < 0.01f);
+			CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() - 0.35f) < 0.02f);
 
-			// Incoming message with recent timestamp -> visible (1.0f); once idle >= kFadeAfterMs -> fades out (0.0f)!
+			// Stale message (>8s old) -> stays dimmed at 0.35f.
 			h.frame.lines.push_back({ 2u, 0u, "opp", "Opponent", "nice stock", 1 });
-			h.frame.lastMessageMs = 1u; // Long in the past relative to monotonic steady clock (>8s)
+			h.frame.lastMessageMs = 1u;
 			h.StepFrame();
-			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() < 0.01f);
+			CHAT_CHECK(std::fabs(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() - 0.35f) < 0.02f);
 
-			// Recent message (lastMessageMs = UINT64_MAX-like? No, use recent clock via 0 with non-empty lines)
-			h.frame.lastMessageMs = 0u;
+			// Recent message (within 8s) -> full opacity (1.0f), even during GAME! (matchEnding=true).
+			const uint64_t nowMs = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+			h.frame.lastMessageMs = nowMs;
+			h.frame.matchEnding = true;
 			h.StepFrame();
 			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() > 0.99f);
 
-			// GAME!/match-end banner active (matchEnding=true) -> ALWAYS fades out (0.0f) even with recent messages!
-			h.frame.matchEnding = true;
-			h.StepFrame();
-			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() < 0.01f);
-
-			// Returning to CSS restores full opacity (1.0f) & open state!
+			// Returning to CSS keeps full opacity (1.0f) & open state!
 			h.frame.matchEnding = false;
 			h.frame.inMatch = false;
 			h.frame.onCss = true;

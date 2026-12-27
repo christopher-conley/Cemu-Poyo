@@ -9105,6 +9105,34 @@ namespace
 			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kA | kPlus | kZR));
 			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kA | kL | kR | kZL | kZR));
 			BFG_CHECK(!Smash4Online::IsVpadLrasHeld(kPlus | kL | kR | kZL | kZR));
+
+			// Mapped controller (Pro / GamePad / XInput / DualSense) riding HPAD crossplay:
+			// Under default retail routing (L->GC_L, R->GC_R, ZL->GC_Z, ZR->GC_Z), holding
+			// ZL+ZR+A+START projects to GC_Z|GC_A|GC_START (zero GC_L/GC_R). IsSlotLrasHeld MUST
+			// still trigger on the local slot via raw pre-projection VPAD buttons, AND under custom
+			// shoulder remaps (e.g. L=Jump, R=Grab), without bleeding onto remote or physical-GC slots!
+			const auto defaultRouting = Rollback::MappedShoulderRouting{};
+			const uint32_t zlZrAStart = kA | kPlus | kZL | kZR;
+			const uint16_t projectedDefault = Rollback::MapVpadButtonsToGcWithRouting(zlZrAStart, defaultRouting);
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(projectedDefault, 0u, 0u));
+			BFG_CHECK(Smash4Online::IsSlotLrasHeld(
+				/*slotUsesGcTransport=*/true, /*isLocalSlot=*/true, /*localPadIsPhysicalGc=*/false,
+				projectedDefault, 0u, 0u, 0u, zlZrAStart));
+			// Custom shoulder remap (L=X/Jump, R=Z/Grab, ZL=L, ZR=R): L+R+A+START also triggers on local slot!
+			Rollback::MappedShoulderRouting customRouting{};
+			customRouting.gcBitForL = GameCube::BTN_X;
+			customRouting.gcBitForR = GameCube::BTN_Z;
+			customRouting.gcBitForZL = GameCube::BTN_L;
+			customRouting.gcBitForZR = GameCube::BTN_R;
+			const uint32_t lRAStart = kA | kPlus | kL | kR;
+			const uint16_t projectedCustom = Rollback::MapVpadButtonsToGcWithRouting(lRAStart, customRouting);
+			BFG_CHECK(!Smash4Online::IsGcLrasHeld(projectedCustom, 0u, 0u));
+			BFG_CHECK(Smash4Online::IsSlotLrasHeld(true, true, false, projectedCustom, 0u, 0u, 0u, lRAStart));
+			// Remote slot MUST NOT inherit local raw mapped buttons; physical GCC MUST NOT inherit stale mapped bits.
+			BFG_CHECK(!Smash4Online::IsSlotLrasHeld(true, /*isLocalSlot=*/false, false, projectedDefault, 0u, 0u, 0u, zlZrAStart));
+			BFG_CHECK(!Smash4Online::IsSlotLrasHeld(true, true, /*localPadIsPhysicalGc=*/true, projectedDefault, 0u, 0u, 0u, zlZrAStart));
+			// Non-LRAS mapped chord (ZL+A+START without ZR/R) MUST NOT trigger.
+			BFG_CHECK(!Smash4Online::IsSlotLrasHeld(true, true, false, projectedDefault, 0u, 0u, 0u, kA | kPlus | kZL));
 		}
 
 		// 39b. Custom Mii slot resolution, g_rememberedMiiSlot fallback, 64/64 + ALL-CAPS scrub, DEFAULT_MIIS_ONLY=1, S4M2 round-trip.

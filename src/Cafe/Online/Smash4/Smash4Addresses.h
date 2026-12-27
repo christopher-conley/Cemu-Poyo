@@ -273,7 +273,6 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffMsbtPoolBase = 0x00000u;         // 64 KiB runtime MSBT UTF-16BE scratch pool (128 * 512B)
 	constexpr uint32_t kOffSceneReqScratch = 0x10000u;      // 72-byte SceneRequest
 	constexpr uint32_t kOffTeamRulesScratch = 0x10060u;     // 24-byte team rules struct
-	constexpr uint32_t kOffSfxHandleScratch = 0x10080u;     // 8-byte UiSfx handle
 	constexpr uint32_t kOffLockHandleScratch = 0x10090u;    // 8-byte LumenMC handle
 	constexpr uint32_t kOffSlotEntry92Scratch = 0x10100u;   // 92-byte CSS::commitSlotEntry payload
 	constexpr uint32_t kOffCpuDialHandleScratch = 0x10180u; // 8-byte CPU dial LumenMC handle
@@ -290,7 +289,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kOffNusPlayTempHandleScratch = 0x102C0u; // 16-byte temp NUSound2 handle for fire-and-forget Play
 	constexpr uint32_t kOffNusStopTempHandleScratch = 0x102D0u; // 16-byte temp NUSound2 handle for mispredicted Stop
 	constexpr uint32_t kOffCoinPosScratch = 0x102E0u;        // 8-byte {float x, float y} for CssCoin::setPos
-	constexpr uint32_t kOffPopupParamScratch = 0x12000u;    // 0xAC4-byte PopupParam
+	constexpr uint32_t kOffSfxHandleScratch = 0x10300u;      // 48-byte (0x30) retail SoundHandle for UiSfxPlay / SetPitch / Release
+	constexpr uint32_t kOffPopupParamScratch = 0x12000u;     // 0xAC4-byte PopupParam
 	constexpr uint32_t kScratchArenaTotalBytes = 0x14000u;  // 80 KiB total arena (16 KiB multiple for CoW page isolation)
 
 	struct ScratchArenaLayout
@@ -411,6 +411,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaLumenSetTextUtf16BySlot = 0x02895AB4u;
 	constexpr uint32_t kVaUiSfxPlay = 0x031272B4u;
 	constexpr uint32_t kVaUiSfxRelease = 0x033EFD88u;
+	constexpr uint32_t kVaUiSfxSetPitch = 0x033F0810u; // SoundHandle::SetPitch(handle, float pitchCents [-9000..+9000])
 	constexpr uint32_t kVaLumenMcGetChild = 0x032691DCu;
 	constexpr uint32_t kVaLumenMcSetLabel = 0x03269AD0u;
 	constexpr uint32_t kVaLumenMcGotoAndStop = 0x03269C80u;

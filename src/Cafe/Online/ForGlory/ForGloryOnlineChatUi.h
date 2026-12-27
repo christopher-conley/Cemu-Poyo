@@ -179,7 +179,7 @@ namespace ForGloryOnline::OnlineChatUi
 	// or already identical to a displayed opponent label, avoiding "LOC#2  LOC#2" duplicates).
 	bool ShouldDisplayMenuBarCode(const FrameInput& frame) noexcept;
 
-	// Last rendered window opacity (0.0f when idle/empty/matchEnding faded out in-match, 1.0f active).
+	// Last rendered window opacity (0.35f when idle-faded in-match, 1.0f active - matches BrawlOnline).
 	float GetLastRenderedAlpha() noexcept;
 
 	// True when chat has been rendered active on the last frame (or explicitly activated).
