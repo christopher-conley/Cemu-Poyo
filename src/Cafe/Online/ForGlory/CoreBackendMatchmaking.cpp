@@ -82,6 +82,244 @@ namespace ForGloryOnline::CoreBackend
 		BrawlOnlineCore::RoomSnapshot g_room{};
 		std::vector<RoomRulesetDefinition> g_roomRulesetCatalog;
 		uint32_t g_lastReportedSetGame = 0u;
+		MatchmakingTimingState g_mmTimingState{};
+		std::vector<wiiunet::RelayRegionEndpoint> g_knownRelays;
+		bool g_relaysFetchInFlight = false;
+		std::string g_netplayNetworkCidr;
+		namespace
+		{
+			// Leaf synchronization primitives (NEVER nest g_mtx or m_mtx inside g_natMetaMtx).
+			std::mutex g_natMetaMtx;
+			std::vector<wiiunet::RelayRegionEndpoint> g_knownRelaysLeaf;
+			std::string g_netplayNetworkCidrLeaf;
+			std::atomic<uint32_t> g_internetLocalIpv4BeAtomic{ 0u };
+
+			void PublishKnownRelaysLeaf(const std::vector<wiiunet::RelayRegionEndpoint>& relays)
+			{
+				std::lock_guard lk(g_natMetaMtx);
+				g_knownRelaysLeaf = relays;
+			}
+
+			void PublishNetplayNetworkLeaf(const std::string& cidr)
+			{
+				std::lock_guard lk(g_natMetaMtx);
+				g_netplayNetworkCidrLeaf = cidr;
+			}
+
+			std::vector<wiiunet::RelayRegionEndpoint> ParseRelaysEnvOverride()
+			{
+				std::vector<wiiunet::RelayRegionEndpoint> out;
+				const char* raw = LookupEnv4Glory("BACKUP_RELAYS");
+				if (!raw || !raw[0])
+					return out;
+				std::string_view sv(raw);
+				while (!sv.empty())
+				{
+					const size_t comma = sv.find(',');
+					const std::string_view part = (comma == std::string_view::npos) ? sv : sv.substr(0u, comma);
+					sv = (comma == std::string_view::npos) ? std::string_view{} : sv.substr(comma + 1u);
+					const std::string item = TrimAscii(part);
+					if (item.empty())
+						continue;
+					std::string region;
+					std::string hp = item;
+					const size_t eq = item.find('=');
+					if (eq != std::string::npos)
+					{
+						region = TrimAscii(item.substr(0u, eq));
+						hp = TrimAscii(item.substr(eq + 1u));
+					}
+					std::string host;
+					uint16_t port = 0u;
+					if (ParseHostPort(hp, host, port, 0u) && !host.empty() && port != 0u)
+					{
+						wiiunet::RelayRegionEndpoint ep{};
+						ep.region_id = region;
+						ep.host = std::move(host);
+						ep.port = port;
+						out.push_back(std::move(ep));
+					}
+				}
+				return out;
+			}
+
+			bool ParseRelaysJsonArray(const picojson::value& arrVal,
+			                          std::vector<wiiunet::RelayRegionEndpoint>& out)
+			{
+				if (!arrVal.is<picojson::array>())
+					return false;
+				std::vector<wiiunet::RelayRegionEndpoint> parsed;
+				for (const auto& item : arrVal.get<picojson::array>())
+				{
+					if (!item.is<picojson::object>())
+						continue;
+					const auto& o = item.get<picojson::object>();
+					auto itHost = o.find("host");
+					auto itPort = o.find("port");
+					if (itHost == o.end() || !itHost->second.is<std::string>() ||
+					    itPort == o.end() || !itPort->second.is<double>())
+					{
+						continue;
+					}
+					const std::string host = TrimAscii(itHost->second.get<std::string>());
+					const double p = itPort->second.get<double>();
+					if (host.empty() || p < 1.0 || p > 65535.0)
+						continue;
+					std::string region;
+					if (auto itReg = o.find("region"); itReg != o.end() && itReg->second.is<std::string>())
+						region = TrimAscii(itReg->second.get<std::string>());
+					wiiunet::RelayRegionEndpoint ep{};
+					ep.region_id = std::move(region);
+					ep.host = host;
+					ep.port = static_cast<uint16_t>(p);
+					parsed.push_back(std::move(ep));
+				}
+				if (parsed.empty())
+					return false;
+				out = std::move(parsed);
+				return true;
+			}
+
+			std::string ReadLauncherSettingsNetplayNetwork(const std::filesystem::path& onlineDir)
+			{
+				if (onlineDir.empty())
+					return {};
+				const std::filesystem::path settingsPath = onlineDir.parent_path() / "settings.json";
+				std::error_code ec;
+				if (!std::filesystem::is_regular_file(settingsPath, ec))
+					return {};
+				std::ifstream sf(settingsPath, std::ios::in | std::ios::binary);
+				if (!sf.is_open())
+					return {};
+				std::ostringstream ss;
+				ss << sf.rdbuf();
+				const std::string text = ss.str();
+				picojson::value root;
+				if (!Hygiene::ValidateJsonNestingDepth(text) ||
+				    !picojson::parse(root, text).empty() || !root.is<picojson::object>())
+				{
+					return {};
+				}
+				const auto& obj = root.get<picojson::object>();
+				if (auto it = obj.find("netplayNetwork"); it != obj.end() && it->second.is<std::string>())
+					return TrimAscii(it->second.get<std::string>());
+				if (auto itS = obj.find("settings"); itS != obj.end() && itS->second.is<picojson::object>())
+				{
+					const auto& sub = itS->second.get<picojson::object>();
+					if (auto it = sub.find("netplayNetwork"); it != sub.end() && it->second.is<std::string>())
+						return TrimAscii(it->second.get<std::string>());
+				}
+				return {};
+			}
+		} // namespace
+
+		std::vector<wiiunet::RelayRegionEndpoint> BuildBackupRelaysList(
+			const std::vector<wiiunet::RelayRegionEndpoint>& known,
+			std::string_view primaryHost,
+			uint16_t primaryPort,
+			size_t maxBackups)
+		{
+			std::vector<wiiunet::RelayRegionEndpoint> out;
+			if (maxBackups == 0u || known.empty())
+				return out;
+			const std::string primaryLow = ToLowerAscii(TrimAscii(primaryHost));
+			const bool hasPrimary = !primaryLow.empty() && primaryPort != 0u;
+			const bool primaryIsLoopback = hasPrimary && NatTraversal::IsLoopbackHostString(primaryLow);
+			for (const auto& ep : known)
+			{
+				if (out.size() >= maxBackups)
+					break;
+				const std::string hostLow = ToLowerAscii(TrimAscii(ep.host));
+				if (hostLow.empty() || ep.port == 0u)
+					continue;
+				if (hasPrimary && hostLow == primaryLow && ep.port == primaryPort)
+					continue;
+				const bool epIsLoopback = NatTraversal::IsLoopbackHostString(hostLow);
+				if (hasPrimary && epIsLoopback != primaryIsLoopback)
+					continue;
+				bool dup = false;
+				for (const auto& prev : out)
+				{
+					if (ToLowerAscii(prev.host) == hostLow && prev.port == ep.port)
+					{
+						dup = true;
+						break;
+					}
+				}
+				if (dup)
+					continue;
+				out.push_back(ep);
+			}
+			return out;
+		}
+
+		void PopulatePeerConnectTokens(uint32_t matchId,
+		                               uint64_t matchConnectToken,
+		                               int localSlot,
+		                               int numPlayers,
+		                               uint32_t selfExtIpv4Be,
+		                               uint16_t selfExtPort,
+		                               const std::vector<wiiunet::RelayPeerTarget>& peers,
+		                               std::array<uint64_t, wiiunet::kMaxPlayers>& outTokens) noexcept
+		{
+			outTokens.fill(0u);
+			if (matchId == 0u || matchConnectToken == 0u ||
+			    selfExtIpv4Be == 0u || selfExtPort == 0u ||
+			    localSlot < 0 || localSlot >= wiiunet::kMaxPlayers)
+			{
+				return;
+			}
+			const int clampedPlayers = std::clamp(numPlayers, 2, wiiunet::kMaxPlayers);
+			for (const auto& tgt : peers)
+			{
+				if (tgt.slot < 0 || tgt.slot >= clampedPlayers || tgt.slot == localSlot)
+					continue;
+				if (tgt.external_host.empty() || tgt.external_port == 0u)
+					continue;
+				const uint32_t peerExtBe = wiiunet::udp::string_to_ipv4_be(tgt.external_host);
+				if (peerExtBe == 0u)
+					continue;
+				outTokens[static_cast<size_t>(tgt.slot)] = wiiunet::derive_peer_connect_token(
+					matchId,
+					matchConnectToken,
+					static_cast<uint8_t>(localSlot),
+					selfExtIpv4Be,
+					selfExtPort,
+					static_cast<uint8_t>(tgt.slot),
+					peerExtBe,
+					tgt.external_port);
+			}
+		}
+
+		std::vector<wiiunet::RelayRegionEndpoint> SnapshotKnownRelays()
+		{
+			auto envRelays = ParseRelaysEnvOverride();
+			std::lock_guard lk(g_natMetaMtx);
+			if (!envRelays.empty())
+				return envRelays;
+			return g_knownRelaysLeaf;
+		}
+
+		std::string SnapshotNetplayNetworkCidr()
+		{
+			if (const char* envNet = LookupEnv4Glory("NETPLAY_NETWORK"); envNet && envNet[0])
+				return TrimAscii(envNet);
+			if (const char* envLan = LookupEnv4Glory("LAN_IP"); envLan && envLan[0])
+				return TrimAscii(envLan);
+			std::lock_guard lk(g_natMetaMtx);
+			return g_netplayNetworkCidrLeaf;
+		}
+
+		uint32_t SnapshotInternetLocalIpv4Be() noexcept
+		{
+			return g_internetLocalIpv4BeAtomic.load(std::memory_order_acquire);
+		}
+
+		uint64_t SnapshotLastRouterOpenerUs() noexcept
+		{
+			return g_mmTimingState.SnapshotLastRouterOpenerUs();
+		}
+
 		bool g_roomMatchStartRequested = false;
 		RoomLobbySyncState g_roomLobbySync{};
 		bool g_chatConfigDirty = false;
@@ -274,6 +512,133 @@ namespace ForGloryOnline::CoreBackend
 				return false;
 			EmitLog("SM4M RoomJoin IPv6 refresh sent (code=" + normCode + ")");
 			return true;
+		}
+
+		bool SendIdempotentQueueIpv6RefreshLocked()
+		{
+			if (!g_initialized || g_relayOnly || g_handoverConsumed || !g_mmSock.IsOpen())
+				return false;
+			if (g_mmClient.state() != smash4_online::MatchmakingState::kQueuing)
+				return false;
+			const smash4_online::MatchmakingClientConfig cfg = g_mmClient.config();
+			if (!cfg.local_ipv6.valid || cfg.local_ipv6.port == 0u)
+				return false;
+			const std::array<uint8_t, 32> manifest = g_netHost.active_manifest_sha256();
+			bool manifestNonZero = false;
+			for (uint8_t b : manifest)
+			{
+				if (b != 0u)
+				{
+					manifestNonZero = true;
+					break;
+				}
+			}
+			if (!manifestNonZero)
+				return false;
+
+			smash4_online::MmPacket pkt{};
+			pkt.type = smash4_online::MmMsgType::kQueueJoin;
+			pkt.client_id = cfg.client_id;
+			pkt.queue_mode = g_activeSearchQueueMode;
+			pkt.max_players = std::clamp<uint8_t>(g_activeSearchMaxPlayers, 2u, static_cast<uint8_t>(wiiunet::kMaxPlayers));
+			pkt.max_ping_ms = cfg.max_ping_ms;
+			pkt.measured_rtt_ms = cfg.measured_rtt_ms;
+			uint16_t flags = static_cast<uint16_t>(
+				smash4_online::kMmFlagHasNetcodeVersion | smash4_online::kMmFlagQueueRulesetRev);
+			if (cfg.strict_region)
+				flags |= smash4_online::kMmFlagStrictRegion;
+			if (cfg.gameplay_only)
+				flags |= smash4_online::kMmFlagGameplayOnly;
+			const bool hasAccount =
+				cfg.identity.present && cfg.identity.uuid_valid && !cfg.identity.play_key.empty();
+			if (hasAccount)
+				flags |= smash4_online::kMmFlagHasAccount;
+			if (cfg.teams_enabled ||
+			    g_activeSearchQueueMode == smash4_online::MatchQueueMode::kForGloryTeam ||
+			    g_activeSearchQueueMode == smash4_online::MatchQueueMode::kForFunTeam)
+			{
+				flags |= smash4_online::kMmFlagTeams;
+			}
+			pkt.flags = flags;
+			pkt.team_id = cfg.preferred_team_id;
+			pkt.region = cfg.region;
+			pkt.player_tag = cfg.player_tag;
+			pkt.manifest_sha256 = manifest;
+			pkt.local_ipv4_be = cfg.local_ipv4_be;
+			pkt.local_port = cfg.local_port;
+			pkt.local_ipv6 = cfg.local_ipv6;
+			pkt.netcode_version = cfg.netcode_version;
+			pkt.client_release = cfg.client_release;
+			if (hasAccount)
+			{
+				pkt.account_uid = cfg.identity.uuid;
+				pkt.play_key = cfg.identity.play_key;
+			}
+			std::vector<uint8_t> dgram;
+			if (!smash4_online::encode_mm_packet(pkt, dgram))
+				return false;
+			if (!g_mmSock.SendDatagram(dgram.data(), dgram.size()))
+				return false;
+			EmitLog("SM4M QueueJoin IPv6 refresh sent");
+			return true;
+		}
+
+		void RefreshKnownRelaysAsync()
+		{
+			std::string baseUrl;
+			{
+				std::lock_guard lk(g_mtx);
+				if (!g_initialized || g_relaysFetchInFlight || g_accountsUrl.empty())
+					return;
+				const bool mmIsLoopback = NatTraversal::IsLoopbackHostString(g_mmHost);
+				const std::string accLow = ToLowerAscii(TrimAscii(g_accountsUrl));
+				const bool accIsLoopback =
+					accLow.rfind("http://127.0.0.1", 0) == 0 ||
+					accLow.rfind("http://localhost", 0) == 0 ||
+					accLow.rfind("http://[::1]", 0) == 0;
+				if (mmIsLoopback && !accIsLoopback)
+					return;
+				const uint64_t nowMs = MonotonicNowMs();
+				if (!g_knownRelays.empty() && g_mmTimingState.lastRelaysFetchMs != 0u &&
+				    nowMs >= g_mmTimingState.lastRelaysFetchMs && (nowMs - g_mmTimingState.lastRelaysFetchMs) < 600'000ull)
+				{
+					return;
+				}
+				baseUrl = TrimAscii(g_accountsUrl);
+				while (!baseUrl.empty() && baseUrl.back() == '/')
+					baseUrl.pop_back();
+				if (baseUrl.empty())
+					return;
+				g_relaysFetchInFlight = true;
+			}
+			EnqueueHttpRequestAsync(
+				"GET",
+				baseUrl + "/v1/relays",
+				{},
+				{},
+				[](smash4_online::HttpPostResponse resp) {
+					std::vector<wiiunet::RelayRegionEndpoint> parsed;
+					if (resp.transport_ok && resp.http_status == 200 && !resp.body.empty() &&
+					    Hygiene::ValidateJsonNestingDepth(resp.body))
+					{
+						picojson::value root;
+						if (picojson::parse(root, resp.body).empty() && root.is<picojson::object>())
+						{
+							const auto& obj = root.get<picojson::object>();
+							if (auto it = obj.find("relays"); it != obj.end())
+								(void)ParseRelaysJsonArray(it->second, parsed);
+						}
+					}
+					std::lock_guard lk(g_mtx);
+					g_relaysFetchInFlight = false;
+					if (!parsed.empty())
+					{
+						g_knownRelays = std::move(parsed);
+						g_mmTimingState.lastRelaysFetchMs = MonotonicNowMs();
+						PublishKnownRelaysLeaf(g_knownRelays);
+					}
+				},
+				3000u);
 		}
 
 		void SendRoomMemberStateLocked(bool wantsRoster = true, bool force = false)
@@ -1180,6 +1545,22 @@ namespace ForGloryOnline::CoreBackend
 				}
 				if (const std::string reg = getStr("region"); !reg.empty())
 					g_region = reg;
+				if (auto itRelays = obj.find("relays"); itRelays != obj.end())
+				{
+					std::vector<wiiunet::RelayRegionEndpoint> parsedRelays;
+					if (ParseRelaysJsonArray(itRelays->second, parsedRelays))
+					{
+						g_knownRelays = std::move(parsedRelays);
+						PublishKnownRelaysLeaf(g_knownRelays);
+					}
+				}
+				std::string netCidr = getStr("netplayNetwork");
+				if (netCidr.empty())
+					netCidr = getStr("lanIp");
+				if (netCidr.empty())
+					netCidr = ReadLauncherSettingsNetplayNetwork(g_onlineDir);
+				g_netplayNetworkCidr = std::move(netCidr);
+				PublishNetplayNetworkLeaf(g_netplayNetworkCidr);
 			}
 
 			if (g_initialized)
@@ -1270,10 +1651,10 @@ namespace ForGloryOnline::CoreBackend
 			auto& nat = NatTraversal::GlobalNatTraversal();
 			if (!nat.IsInitialized())
 				return;
-			nat.EnsureProbe6Active();
+			const uint16_t port = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : g_mmSock.LocalPort();
+			nat.EnsureProbe6Active(0u, port);
 			const bool probe6AlreadyOpen = (nat.Probe6BoundPort() != 0u);
 			const uint64_t startUs = wiiunet::udp::steady_now_us();
-			const uint16_t port = (g_sharedMmGameplayPort != 0u) ? g_sharedMmGameplayPort : g_mmSock.LocalPort();
 			if (port != 0u && nat.IsNatTraversalActive())
 				(void)nat.MapUdpPort(port, g_mmSock.PeerIpv4Be(), headstartMs);
 			(void)nat.Poll();
@@ -1324,16 +1705,38 @@ namespace ForGloryOnline::CoreBackend
 			const uint16_t effectiveLocalPort = g_relayOnly
 				? 0u
 				: (g_sharedMmGameplayPort != 0u ? g_sharedMmGameplayPort : g_portRes.EnsureReserved());
-			if (!g_relayOnly && effectiveLocalPort != 0u)
+			if (!g_relayOnly)
 			{
 				auto& nat = NatTraversal::GlobalNatTraversal();
 				if (nat.IsInitialized())
 				{
-					(void)nat.MapUdpPort(effectiveLocalPort, g_mmSock.PeerIpv4Be(), /*waitHeadstartMs=*/0u);
-					(void)nat.Poll();
+					nat.SetProbe6ClientId(cfg.client_id);
+					if (effectiveLocalPort != 0u)
+					{
+						(void)nat.MapUdpPort(effectiveLocalPort, g_mmSock.PeerIpv4Be(), /*waitHeadstartMs=*/0u);
+						(void)nat.Poll();
+					}
 				}
 			}
-			cfg.local_ipv4_be = g_relayOnly ? 0u : g_mmSock.LocalIpv4Be();
+			const uint32_t internetLocalBe = g_mmSock.LocalIpv4Be();
+			if (internetLocalBe != 0u)
+				g_internetLocalIpv4BeAtomic.store(internetLocalBe, std::memory_order_release);
+			uint32_t effectiveLanBe = internetLocalBe;
+			const bool isDirectOrRoom =
+				(g_searchMode == BrawlOnlineCore::SearchMode::Direct) ||
+				(g_searchMode == BrawlOnlineCore::SearchMode::Teams) ||
+				(g_mmClient.state() == smash4_online::MatchmakingState::kInRoom);
+			if (!g_relayOnly && isDirectOrRoom)
+			{
+				const std::string cidr = SnapshotNetplayNetworkCidr();
+				if (!cidr.empty())
+				{
+					const auto chosen = NatTraversal::ParseNetplayNetworkCidr(cidr, internetLocalBe);
+					if (chosen.Valid())
+						effectiveLanBe = chosen.addressBe;
+				}
+			}
+			cfg.local_ipv4_be = g_relayOnly ? 0u : effectiveLanBe;
 			cfg.local_port = effectiveLocalPort;
 			cfg.local_ipv6 = g_relayOnly
 				? smash4_online::MmIpv6Endpoint{}
@@ -1639,18 +2042,23 @@ namespace ForGloryOnline::CoreBackend
 				const bool newlyValidV6 =
 					cfg.local_ipv6.valid && cfg.local_ipv6.port != 0u &&
 					(!prevV6.valid || prevV6.port != cfg.local_ipv6.port || prevV6.addr != cfg.local_ipv6.addr);
-				if (newlyValidV6 &&
-				    g_mmClient.state() == smash4_online::MatchmakingState::kInRoom &&
-				    !g_handoverConsumed && g_mmSock.IsOpen())
+				if (newlyValidV6 && !g_handoverConsumed && g_mmSock.IsOpen())
 				{
-					if (g_mmClient.room_current_players() > 0u)
+					if (g_mmClient.state() == smash4_online::MatchmakingState::kInRoom)
 					{
-						(void)SendIdempotentRoomIpv6RefreshLocked();
-						g_roomLobbySync.ipv6RefreshQueued = false;
+						if (g_mmClient.room_current_players() > 0u)
+						{
+							(void)SendIdempotentRoomIpv6RefreshLocked();
+							g_roomLobbySync.ipv6RefreshQueued = false;
+						}
+						else
+						{
+							g_roomLobbySync.ipv6RefreshQueued = true;
+						}
 					}
-					else
+					else if (g_mmClient.state() == smash4_online::MatchmakingState::kQueuing)
 					{
-						g_roomLobbySync.ipv6RefreshQueued = true;
+						(void)SendIdempotentQueueIpv6RefreshLocked();
 					}
 				}
 			}
@@ -2781,6 +3189,13 @@ namespace ForGloryOnline::CoreBackend
 		Detail::RefreshRoomRulesetCatalogLocked();
 		Detail::g_mmClient.reset();
 		Detail::g_sharedMmGameplayPort = 0u;
+		Detail::g_mmTimingState.ResetLocked();
+		Detail::g_internetLocalIpv4BeAtomic.store(0u, std::memory_order_release);
+		Detail::g_knownRelays.clear();
+		Detail::g_relaysFetchInFlight = false;
+		Detail::g_netplayNetworkCidr.clear();
+		Detail::PublishKnownRelaysLeaf({});
+		Detail::PublishNetplayNetworkLeaf({});
 		Detail::g_lastRoomPlayerCount = 0u;
 		(void)Detail::g_mmSock.ConfigureEndpoint(Detail::g_mmHost, Detail::g_mmPort);
 		(void)Detail::g_mmSock.EnsureOpen();
@@ -2790,6 +3205,8 @@ namespace ForGloryOnline::CoreBackend
 			natCfg.mmPort = Detail::g_mmPort;
 			natCfg.relayOnly = Detail::g_relayOnly;
 			natCfg.enableNatTraversal = true;
+			natCfg.preferredProbe6LocalPort = Detail::g_mmSock.LocalPort();
+			natCfg.probe6ClientId = Detail::g_clientId;
 			NatTraversal::GlobalNatTraversal().Init(natCfg);
 		}
 		Detail::ConfigureMmClientLocked();
@@ -2815,10 +3232,12 @@ namespace ForGloryOnline::CoreBackend
 			chatOnlineDir, chatUid, chatPlayKey, chatBaseUrl, clientVer, startChatTransport);
 		RefreshOfficialRulesetsAsync(/*force=*/false);
 		RefreshServerStatusAsync(/*force=*/false);
+		Detail::RefreshKnownRelaysAsync();
 	}
 
 	void Shutdown()
 	{
+		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/false);
 		// BrawlOnline LeaveUnfinishedSet parity: report an unfinished Ranked set on window close
 		// BEFORE StopHttpWorker() so the bounded flush (<= 2s) settles immediately on the server.
 		{
@@ -2847,6 +3266,13 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_mmClient.reset();
 		Detail::g_mmSock.Close();
 		Detail::g_sharedMmGameplayPort = 0u;
+		Detail::g_mmTimingState.ResetLocked();
+		Detail::g_internetLocalIpv4BeAtomic.store(0u, std::memory_order_release);
+		Detail::g_knownRelays.clear();
+		Detail::g_relaysFetchInFlight = false;
+		Detail::g_netplayNetworkCidr.clear();
+		Detail::PublishKnownRelaysLeaf({});
+		Detail::PublishNetplayNetworkLeaf({});
 		Detail::g_lastRoomPlayerCount = 0u;
 		Detail::ResetRoomRosterStateLocked();
 		Detail::g_portRes.Release();
@@ -3019,6 +3445,7 @@ namespace ForGloryOnline::CoreBackend
 
 	void CancelSearch()
 	{
+		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_initialized)
 			return;
@@ -3041,6 +3468,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredAssignment = false;
 		Detail::g_hasStoredHandoverPlan = false;
 		Detail::g_handoverConsumed = false;
+		Detail::g_mmTimingState.ClearLastRouterOpenerUsLocked();
 		Detail::WriteGameStatusLocked(true);
 	}
 
@@ -3103,6 +3531,45 @@ namespace ForGloryOnline::CoreBackend
 		if (mmPort != 0u)
 			Detail::g_sharedMmGameplayPort = mmPort;
 		out = Detail::BuildBrawlHandoverFromAssignmentLocked(Detail::g_storedAssignment);
+		Detail::g_mmTimingState.ClearLastRouterOpenerUsLocked();
+		// BrawlOnline #325/#739: fire IP_TTL=2 router pinhole opener on g_mmSock BEFORE
+		// closing it (skipping loopback, RFC1918 LAN, same-NAT, and relayOnly) so our local
+		// NAT creates its outbound mapping before the peer's packets arrive.
+		if (!out.relayOnly && !Detail::g_relayOnly && Detail::g_mmSock.IsOpen() &&
+		    !NatTraversal::IsNatTraversalEnvDisabled())
+		{
+			uint32_t selfExtIp = Detail::g_storedAssignment.self_observed_ext_ipv4_be;
+			if (selfExtIp == 0u)
+			{
+				for (const auto& peer : Detail::g_storedAssignment.peers)
+				{
+					if (peer.slot == Detail::g_storedAssignment.local_slot && peer.ext_ipv4_be != 0u)
+					{
+						selfExtIp = peer.ext_ipv4_be;
+						break;
+					}
+				}
+			}
+			size_t openedCount = 0u;
+			for (const auto& peer : Detail::g_storedAssignment.peers)
+			{
+				if (peer.slot == Detail::g_storedAssignment.local_slot ||
+				    peer.ext_ipv4_be == 0u || peer.ext_port == 0u)
+				{
+					continue;
+				}
+				if (selfExtIp != 0u && peer.ext_ipv4_be == selfExtIp)
+					continue;
+				if (Detail::g_mmSock.SendTtlRouterOpener(peer.ext_ipv4_be, peer.ext_port, wiiunet::kRouterOpenerTtl))
+					++openedCount;
+			}
+			if (openedCount > 0u)
+			{
+				Detail::g_mmTimingState.SetLastRouterOpenerUsLocked(wiiunet::udp::steady_now_us());
+				Detail::EmitLog("[4GloryNet] Opened local router (TTL=2) toward " +
+					std::to_string(openedCount) + " WAN peer(s) before closing MM socket");
+			}
+		}
 		// Close the SM4M UDP socket before S4MS / WiiuNetAdapter binds so gameplay reuses
 		// the exact NAT-mapped local UDP port observed by mm.4glory.gg (critical for Cone NAT
 		// and Game-2 rematches) and Windows Winsock never steals inbound peer datagrams.
@@ -3235,6 +3702,7 @@ namespace ForGloryOnline::CoreBackend
 
 	bool RoomLeave()
 	{
+		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
 		std::lock_guard lk(Detail::g_mtx);
 		if (!Detail::g_initialized)
 			return false;
@@ -3247,6 +3715,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::ResetRoomRosterStateLocked();
 		Detail::g_directAutoCreatePending = false;
 		Detail::g_activeDirectCode.clear();
+		Detail::g_mmTimingState.ClearLastRouterOpenerUsLocked();
 		Detail::g_lastReportedSetGame = 0u;
 		Detail::g_chatLines.clear();
 		++Detail::g_chatSerial;
@@ -3735,6 +4204,7 @@ namespace ForGloryOnline::CoreBackend
 
 	void NotifyMatchSessionEnded()
 	{
+		Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/false);
 		std::lock_guard lk(Detail::g_mtx);
 		const bool keepRoom = Detail::g_room.inRoom && !Detail::g_room.code.empty();
 		const std::string prevRoomCode = Detail::g_room.code;
@@ -3766,6 +4236,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_hasStoredHandoverPlan = false;
 		Detail::g_handoverConsumed = false;
 		Detail::g_sharedMmGameplayPort = 0u;
+		Detail::g_mmTimingState.ClearLastRouterOpenerUsLocked();
 		Detail::g_lastRoomPlayerCount = 0u;
 		Detail::ResetRoomRosterStateLocked();
 		Detail::g_roomMatchStartRequested = false;
@@ -3775,13 +4246,12 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_activeDirectCode.clear();
 		if (Detail::g_initialized)
 		{
-			// Unmap the finished match's UDP port, re-arm SM46 IPv6 probing, and reopen
-			// SM4M UDP on a fresh ephemeral port for Game 2+ so ConfigureMmClientLocked()
-			// maps and registers the exact new shared port with mm.4glory.gg.
+			// Unmap the finished match's UDP port, reopen SM4M UDP on a fresh ephemeral port
+			// for Game 2+, and re-arm SM46 IPv6 probing bound to that exact new shared v4 port.
 			NatTraversal::GlobalNatTraversal().UnmapUdpPort();
-			NatTraversal::GlobalNatTraversal().EnsureProbe6Active();
 			Detail::g_mmSock.Close();
 			(void)Detail::g_mmSock.EnsureOpen();
+			NatTraversal::GlobalNatTraversal().EnsureProbe6Active(0u, Detail::g_mmSock.LocalPort());
 		}
 		if (keepRoom)
 		{

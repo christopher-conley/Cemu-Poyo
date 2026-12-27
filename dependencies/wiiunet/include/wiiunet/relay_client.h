@@ -222,6 +222,11 @@ struct RelayPeerTarget {
     uint16_t ipv6_port = 0;
     // Optional signaled remote peer NAT port stride (0 = unknown; never inferred from local router).
     int32_t peer_port_stride = 0;
+    // Per-peer IPv4 peer-first holdback (BrawlOnline #800 DS-Lite / #990 ConnectOrder).
+    // Held peers wait up to peer_first_wait_ms for inbound peer traffic without freezing other slots.
+    bool hold_peer_first_v4 = false;
+    // Direct/Room overlay VPN peer inside chosen netplayNetwork CIDR (ZeroTier/Tailscale, BrawlOnline #133).
+    bool allow_vpn_lan = false;
 };
 
 struct RelayConfig {
@@ -275,6 +280,8 @@ struct RelayConfig {
     // Mandatory lead gap after IP_TTL=2 router-opener before first real WAN IPv4 kPunch (BrawlOnline #739).
     // Strictly skipped on loopback, RFC1918 LAN, and IPv6.
     uint32_t open_router_lead_ms = 100u;
+    // Optional steady_now_us() timestamp when TakeCompletedMatch already fired IP_TTL=2 openers on g_mmSock.
+    uint64_t pre_opened_router_us = 0u;
 };
 
 struct RelayStats {
@@ -334,7 +341,16 @@ public:
     //      by peer_first_wait_ms so the peer still receives the full punch budget.
     static uint32_t effective_punch_timeout_ms(const RelayConfig& cfg) noexcept {
         uint32_t base_ms = std::max<uint32_t>(cfg.punch_timeout_ms, cfg.direct_prefer_ms);
-        if (cfg.carrier_changed_port_dslite && cfg.peer_first_wait_ms > 0u) {
+        bool any_hold = cfg.carrier_changed_port_dslite;
+        if (!any_hold) {
+            for (const auto& p : cfg.peers) {
+                if (p.hold_peer_first_v4) {
+                    any_hold = true;
+                    break;
+                }
+            }
+        }
+        if (any_hold && cfg.peer_first_wait_ms > 0u) {
             const uint64_t extended = uint64_t(base_ms) + uint64_t(cfg.peer_first_wait_ms);
             base_ms = static_cast<uint32_t>(std::min<uint64_t>(extended, 60'000ull));
         }
@@ -384,6 +400,25 @@ public:
     // Optional hint if the caller already knows RollbackTransport's local bound port
     // before its first outbound packet arrives at the bridge.
     void set_local_transport_port(uint16_t port);
+
+    // Detaches the local loopback phase socket (e.g. S4CP -> S4SS -> S4MS -> BattleScene)
+    // while keeping external v4/v6 UDP sockets, NAT pinholes, and relay warm with zero unbind gap.
+    void detach_local_transport(bool clear_early_inbound = true);
+
+    // Returns true if this open RelayClient already matches the requested session identity.
+    bool matches_session(uint32_t match_id,
+                         int local_slot,
+                         int num_players,
+                         RelayPolicy policy) const;
+
+    // Sends a raw application payload burst (e.g. S4NT kDisconnect on pre-match cancel, #831)
+    // directly to every active remote peer over direct/relay without requiring a bridge socket.
+    size_t send_raw_payload_to_all_peers(const uint8_t* data, size_t len, uint32_t repeat_count = 1u);
+
+    // Downgrades all active QoS flows to BestEffort and clears DSCP markings (BrawlOnline #770).
+    void downgrade_qos();
+    bool qos_is_active() const;
+    uint32_t qos_tracked_dest_count() const;
 
     // Seamless mid-match relay switching (keeps local bridge sockets and session alive).
     bool switch_relay(const std::string& host, uint16_t port, const std::string& region_id, std::string& err);

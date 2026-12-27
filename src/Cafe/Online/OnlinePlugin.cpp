@@ -213,6 +213,12 @@ namespace OnlinePlugin
 			p->FilterGCAdapterPorts(ports);
 	}
 
+	bool ShouldBlockSecondaryGcAdapter()
+	{
+		auto* p = g_active.load(std::memory_order_acquire);
+		return p ? p->ShouldBlockSecondaryGcAdapter() : false;
+	}
+
 	bool IsOverlayActive(bool padView)
 	{
 		auto* p = g_active.load(std::memory_order_acquire);

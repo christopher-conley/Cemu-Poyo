@@ -39,6 +39,7 @@ public:
 	static constexpr double kFillAvgTauSec = 0.25;
 	static constexpr double kRateSmoothTauSec = 0.20;
 	static constexpr double kSkewEngageDeadbandSec = 0.0015;
+	static constexpr double kMenuSkewEngageDeadbandSec = 0.0045;
 	static constexpr double kSkewDisengageDeadbandSec = 0.0005;
 	static constexpr double kSoftTrimFallbackHoldSec = 1.5;
 
@@ -145,16 +146,46 @@ public:
 	bool NeedAdditionalBlocksWithExternal(uint32_t delayBlocks, size_t externalBufferedFrames) const noexcept
 	{
 		const uint32_t clampedDelay = std::min<uint32_t>(delayBlocks, m_capacityBlocks - 1u);
+		if (clampedDelay == 0u)
+			return false;
 		const size_t baseThreshold = static_cast<size_t>(clampedDelay) * m_samplesPerBlock;
-		size_t threshold = baseThreshold;
+		const size_t typicalPull = m_typicalPullAtomic.load(std::memory_order_acquire);
+		const size_t maxTarget = (m_capacityFrames > m_samplesPerBlock) ? (m_capacityFrames - m_samplesPerBlock) : m_samplesPerBlock;
+		const size_t pullFloor = (typicalPull > 0u) ? (typicalPull + (m_samplesPerBlock / 2u)) : 0u;
+		const size_t steadyTarget = std::min(maxTarget, std::max(baseThreshold, pullFloor));
+
+		size_t effectiveTarget = steadyTarget;
 		const uint32_t extraMs = m_rollbackExtraMsAtomic.load(std::memory_order_acquire);
-		if (extraMs > 0u && clampedDelay > 0u)
+		if (extraMs > 0u)
 		{
-			const size_t maxTarget = (m_capacityFrames > m_samplesPerBlock) ? (m_capacityFrames - m_samplesPerBlock) : m_samplesPerBlock;
 			const size_t maxRbFrames = static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * kMaxRollbackFloorMs) / 1000ull);
 			const size_t extraFrames = static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * extraMs) / 1000ull);
-			const size_t rbThreshold = std::min<size_t>(maxTarget, std::min<size_t>(maxRbFrames, baseThreshold + extraFrames));
-			threshold = std::max(baseThreshold, rbThreshold);
+			const size_t rbTarget = std::min<size_t>(maxTarget, std::min<size_t>(maxRbFrames, steadyTarget + extraFrames));
+			effectiveTarget = std::max(steadyTarget, rbTarget);
+		}
+
+		// Align refill threshold with the natural post-pull low-water mark once initial
+		// priming completes so ax_out.cpp's 2.9 ms fast-tick catch-up and RollbackAudioClockPacer's
+		// refill mode stay completely idle during healthy steady-state playback (only firing on
+		// cold startup, post-stall re-priming, or genuine low-buffer drain).
+		// During cold startup (!primed && typicalPull > 0), prime to effectiveTarget + typicalPull/2
+		// so the sawtooth midpoint lands squarely on effectiveTarget (24.0 ms, 0 skew error).
+		size_t threshold = effectiveTarget;
+		const bool repriming = m_reprimingAtomic.load(std::memory_order_acquire);
+		const bool primed = m_primedAtomic.load(std::memory_order_acquire);
+		if (typicalPull > 0u)
+		{
+			if (!repriming && primed)
+			{
+				const size_t lowWater = (effectiveTarget > typicalPull)
+					? (effectiveTarget - typicalPull)
+					: typicalPull;
+				threshold = std::min<size_t>(maxTarget, std::max<size_t>(typicalPull, lowWater));
+			}
+			else if (!repriming && !primed && extraMs == 0u)
+			{
+				threshold = std::min<size_t>(maxTarget, effectiveTarget + (typicalPull / 2u));
+			}
 		}
 		return (BufferedFramesAtomic() + externalBufferedFrames) < threshold;
 	}
@@ -170,11 +201,9 @@ public:
 		const size_t baseThreshold = static_cast<size_t>(clampedDelay) * m_samplesPerBlock;
 
 		const size_t baseTarget = std::max<size_t>(1u, clampedDelay) * m_samplesPerBlock;
-		size_t recentMaxPull = 0;
-		for (size_t v : m_recentPulls)
-			recentMaxPull = std::max(recentMaxPull, v);
+		const size_t typicalPull = ComputeTypicalPullLocked();
 
-		const size_t pullFloor = (recentMaxPull > 0) ? (recentMaxPull + (m_samplesPerBlock / 2u)) : 0u;
+		const size_t pullFloor = (typicalPull > 0u) ? (typicalPull + (m_samplesPerBlock / 2u)) : 0u;
 		const size_t maxTarget = (m_capacityFrames > m_samplesPerBlock) ? (m_capacityFrames - m_samplesPerBlock) : m_samplesPerBlock;
 		const size_t steadyTarget = std::min(maxTarget, std::max(baseTarget, pullFloor));
 
@@ -183,17 +212,27 @@ public:
 			std::max<size_t>(m_samplesPerBlock, steadyTarget + static_cast<size_t>(kHardSurplusBlocks) * m_samplesPerBlock));
 
 		size_t effectiveTarget = steadyTarget;
-		size_t needThreshold = baseThreshold;
 		if (m_rollbackExtraMs > 0u)
 		{
 			const size_t maxRbFrames = static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * kMaxRollbackFloorMs) / 1000ull);
 			const size_t extraFrames = static_cast<size_t>((static_cast<uint64_t>(m_sampleRate) * m_rollbackExtraMs) / 1000ull);
 			const size_t rbTarget = std::min<size_t>(maxTarget, std::min<size_t>(maxRbFrames, steadyTarget + extraFrames));
 			effectiveTarget = std::max(steadyTarget, rbTarget);
-			if (clampedDelay > 0u)
+		}
+
+		size_t needThreshold = 0u;
+		if (clampedDelay > 0u)
+		{
+			if (typicalPull > 0u && !m_repriming && m_primed)
 			{
-				const size_t rbNeed = std::min<size_t>(maxTarget, std::min<size_t>(maxRbFrames, baseThreshold + extraFrames));
-				needThreshold = std::max(baseThreshold, rbNeed);
+				const size_t lowWater = (effectiveTarget > typicalPull)
+					? (effectiveTarget - typicalPull)
+					: typicalPull;
+				needThreshold = std::min<size_t>(maxTarget, std::max<size_t>(typicalPull, lowWater));
+			}
+			else
+			{
+				needThreshold = (m_rollbackExtraMs > 0u) ? effectiveTarget : baseThreshold;
 			}
 		}
 
@@ -217,10 +256,17 @@ public:
 			? std::max<size_t>(baseReprime, burstReprimeFloor)
 			: baseReprime;
 		p.softSurplusFrames = std::min(m_capacityFrames, p.effectiveTargetFrames + (m_samplesPerBlock / 2u));
-		// Keep hardMax bounded by baseHardMax (48 ms at delay=2) while ensuring >= 1 block above target.
+		// Keep hardMax bounded at 48 ms (delay=2, 10 ms WASAPI) and 50 ms (20 ms Bluetooth)
+		// while giving > 20 ms WASAPI endpoints (e.g. 1024-frame USB DAC / shared mixer) enough
+		// burst room so steady-state sawtooth peaks never chop against hardMaxFrames.
+		const size_t largePullHardMax = (typicalPull > 960u)
+			? (needThreshold + typicalPull + 2u * m_samplesPerBlock)
+			: 0u;
 		p.hardMaxFrames = std::min(
 			m_capacityFrames,
-			std::max<size_t>(baseHardMax, p.effectiveTargetFrames + m_samplesPerBlock));
+			std::max<size_t>(
+				std::max<size_t>(baseHardMax, p.effectiveTargetFrames + m_samplesPerBlock),
+				largePullHardMax));
 		return p;
 	}
 
@@ -243,16 +289,25 @@ public:
 		m_prevSample.fill(0);
 
 		m_rollbackExtraMs = 0u;
+		m_rollbackActiveFloorMs = 0u;
 		m_rollbackSuppressFrames = 0u;
 		m_rollbackHoldFrames = 0u;
+		m_rollbackFloorHoldFrames = 0u;
 		m_rollbackDecayFrames = 0u;
 		m_rollbackExtraMsAtomic.store(0u, std::memory_order_release);
+		m_recentPulls.fill(0u);
+		m_pullWindowIdx = 0u;
+		m_typicalPullAtomic.store(0u, std::memory_order_release);
 		m_consecutiveUnderruns = 0u;
 		m_cleanPlaybackFrames = 0u;
+		m_skewWarmupFrames = 0u;
 
 		m_hasOutput = false;
 		m_inUnderrun = false;
 		m_repriming = false;
+		m_reprimingAtomic.store(false, std::memory_order_release);
+		m_primed = false;
+		m_primedAtomic.store(false, std::memory_order_release);
 		m_pendingCrossfade = false;
 		m_discontinuityFramesAhead = kNoDiscontinuitySeam;
 		m_trimAfterHardOverflow = false;
@@ -280,10 +335,22 @@ public:
 			m_rollbackSuppressFrames = suppressNeeded;
 
 		const uint32_t extraMs = std::min<uint32_t>(kMaxRollbackExtraMs, clampedRb);
-		if (extraMs > m_rollbackExtraMs)
+		const uint64_t holdFrames = (static_cast<uint64_t>(m_sampleRate) * kRollbackHoldMs) / 1000ull;
+		if (extraMs >= m_rollbackExtraMs)
+		{
 			m_rollbackExtraMs = extraMs;
-		m_rollbackHoldFrames = (static_cast<uint64_t>(m_sampleRate) * kRollbackHoldMs) / 1000ull;
-		m_rollbackDecayFrames = 0u;
+			m_rollbackHoldFrames = holdFrames;
+			m_rollbackDecayFrames = 0u;
+		}
+		else if (extraMs >= m_rollbackActiveFloorMs)
+		{
+			// A shallower rollback (e.g. steady 1f rollbacks under fixed delay=1) must NOT
+			// permanently pin a deeper match-start 8ms cushion: record it as a bounded active
+			// floor so m_rollbackExtraMs decays smoothly from 8ms down to 1ms instead of staying
+			// pinned at 32ms with collapsed 2-block burst headroom.
+			m_rollbackActiveFloorMs = extraMs;
+			m_rollbackFloorHoldFrames = holdFrames;
+		}
 		m_rollbackExtraMsAtomic.store(m_rollbackExtraMs, std::memory_order_release);
 		++m_stats.rollbackNotes;
 	}
@@ -313,11 +380,14 @@ public:
 
 	// Signals a coarse scene or BaseSnapshot transition: discards stale pre-transition
 	// buffered frames, smoothly Hann-fades active audio out to silence over kFadeMs (6 ms),
-	// holds re-priming silence until fresh post-transition audio fills to target, and arms
-	// a bounded temporary 32 ms transition cushion (decays cleanly back to base target in <= 5 s)
-	// so 25-35 ms/frame CSS loads and 3..2..1..GO! CoW warmup frames do not immediately starve.
+	// holds re-priming silence until fresh post-transition audio fills to target, and clears
+	// any lingering rollback burst cushion so returning to menus restores clean 24 ms audio.
+	// Match-start 32 ms warmup cushion is armed explicitly by EngageGameplayMatchRollback().
 	void NotifyTransitionFade() noexcept
 	{
+		if (m_repriming && m_sizeFrames == 0u && !NeedsFadeOutDrain() && m_rollbackExtraMs == 0u)
+			return;
+
 		if (m_sizeFrames > 0u)
 			DiscardOldestFrames(m_sizeFrames);
 		m_postPullAvgFrames = 0.0;
@@ -331,8 +401,15 @@ public:
 		m_trimAfterHardOverflow = false;
 		m_crossfadeRem = 0;
 		m_cleanPlaybackFrames = 0u;
+		m_skewWarmupFrames = 0u;
 
-		ArmTemporaryCushion(kMaxRollbackExtraMs, 250u);
+		m_rollbackExtraMs = 0u;
+		m_rollbackActiveFloorMs = 0u;
+		m_rollbackSuppressFrames = 0u;
+		m_rollbackHoldFrames = 0u;
+		m_rollbackFloorHoldFrames = 0u;
+		m_rollbackDecayFrames = 0u;
+		m_rollbackExtraMsAtomic.store(0u, std::memory_order_release);
 
 		const uint32_t fadeLen = std::max<uint32_t>(1u, (m_sampleRate * kFadeMs) / 1000u);
 		if (m_hasOutput && !m_inUnderrun)
@@ -343,7 +420,12 @@ public:
 			m_underrunFadeRem = fadeLen;
 		}
 		if (m_hasOutput)
+		{
 			m_repriming = true;
+			m_reprimingAtomic.store(true, std::memory_order_release);
+		}
+		m_primed = false;
+		m_primedAtomic.store(false, std::memory_order_release);
 
 		++m_stats.transitionFades;
 		m_bufferedFramesAtomic.store(0, std::memory_order_release);
@@ -382,8 +464,14 @@ public:
 		const LatencyPolicy p = ComputePolicy(delayBlocks);
 		if (m_sizeFrames + m_samplesPerBlock > p.hardMaxFrames)
 		{
+			// Restore half a block (6 ms) of headroom below hardMaxFrames while keeping >= 42 ms
+			// (at delay=2) during active rollback cushions so a burst neither stays pinned at
+			// hardMaxFrames nor hollows out the ring into a follow-up underrun.
+			const size_t headroomTarget = (p.hardMaxFrames > m_samplesPerBlock)
+				? (p.hardMaxFrames - (m_samplesPerBlock / 2u))
+				: p.hardMaxFrames;
 			const size_t desiredPostPush = (m_rollbackExtraMs > 0u)
-				? p.hardMaxFrames
+				? std::min(p.hardMaxFrames, std::max(p.effectiveTargetFrames, headroomTarget))
 				: std::min(p.hardMaxFrames, std::max<size_t>(p.effectiveTargetFrames, m_samplesPerBlock));
 			const size_t keepExisting = (desiredPostPush > m_samplesPerBlock) ? (desiredPostPush - m_samplesPerBlock) : 0u;
 			if (m_sizeFrames > keepExisting)
@@ -397,6 +485,12 @@ public:
 				m_sustainedSurplusFrames = 0;
 				m_fracPhase = 0.0;
 				m_hasPrevSample = false;
+				// Never keep negative skew integral/rate across an overflow trim; otherwise the
+				// consumer stays < 1.0x and repeatedly drives the ring back into hardMaxFrames.
+				if (m_skewIntegral < 0.0)
+					m_skewIntegral = 0.0;
+				if (m_skewRate < 1.0)
+					m_skewRate = 1.0;
 				m_trimAfterHardOverflow = (m_rollbackExtraMs == 0u);
 				if (m_hasOutput && !m_inUnderrun)
 					m_pendingCrossfade = true;
@@ -417,6 +511,17 @@ public:
 		WriteFrames(static_cast<const uint8_t*>(data), m_samplesPerBlock);
 		if (m_sizeFrames > m_stats.peakBufferedFrames)
 			m_stats.peakBufferedFrames = m_sizeFrames;
+		const size_t typicalPull = ComputeTypicalPullLocked();
+		const size_t primeTarget = (m_rollbackExtraMs == 0u && typicalPull > 0u)
+			? std::min<size_t>(p.hardMaxFrames, p.effectiveTargetFrames + (typicalPull / 2u))
+			: p.effectiveTargetFrames;
+		if (!m_primed && m_sizeFrames >= primeTarget)
+		{
+			m_primed = true;
+			m_primedAtomic.store(true, std::memory_order_release);
+			m_fillAvgInit = false;
+			m_skewWarmupFrames = 0u;
+		}
 		m_bufferedFramesAtomic.store(m_sizeFrames, std::memory_order_release);
 		return true;
 	}
@@ -425,7 +530,7 @@ public:
 	// 4-tap Catmull-Rom PI clock-skew tracking, temporary rollback burst cushion,
 	// post-underrun re-priming hysteresis, and click-free 6 ms Hann fade-out / resume /
 	// crossfade ramps. Returns `nframes`.
-	size_t Pull(void* outputBuffer, size_t nframes, uint32_t delayBlocks) noexcept
+	size_t Pull(void* outputBuffer, size_t nframes, uint32_t delayBlocks, size_t externalBufferedFrames = 0u) noexcept
 	{
 		if (!outputBuffer || nframes == 0)
 			return 0;
@@ -433,6 +538,7 @@ public:
 		const size_t maxTrackedPull = std::max<size_t>(m_samplesPerBlock, m_capacityFrames / 4u);
 		m_recentPulls[m_pullWindowIdx] = std::min(nframes, maxTrackedPull);
 		m_pullWindowIdx = (m_pullWindowIdx + 1u) % kPullWindowSize;
+		m_typicalPullAtomic.store(ComputeTypicalPullLocked(), std::memory_order_release);
 
 		auto* outBytes = static_cast<uint8_t*>(outputBuffer);
 		const bool canRampS16 = (m_bitsPerSample == 16u && m_bytesPerSample == 2u && m_channels <= kMaxChannels);
@@ -447,6 +553,12 @@ public:
 			if (m_sizeFrames >= p.reprimeThresholdFrames && m_sizeFrames > 0u)
 			{
 				m_repriming = false;
+				m_reprimingAtomic.store(false, std::memory_order_release);
+				// If ax_out.cpp's 1.7 ms post-stall catch-up burst overfilled the ring before
+				// resuming, silently discard excess oldest frames BEFORE fading back in.
+				const size_t resumeTarget = std::max(p.reprimeThresholdFrames, p.effectiveTargetFrames);
+				if (m_sizeFrames > resumeTarget + m_samplesPerBlock)
+					DiscardOldestFrames(m_sizeFrames - resumeTarget);
 			}
 			else
 			{
@@ -673,6 +785,7 @@ public:
 			m_hasPrevSample = false;
 
 			// Freeze skew integral across starvation stalls so shader/CPU pauses never wind up pitch.
+			m_skewWarmupFrames = 0u;
 			const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
 			const double relaxRate = std::clamp(1.0 + m_skewIntegral, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
 			m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / kRateSmoothTauSec);
@@ -687,11 +800,18 @@ public:
 					m_underrunStart = m_lastOut;
 					m_underrunFadeTotal = fadeLen;
 					m_underrunFadeRem = fadeLen;
-					m_repriming = true;
-					++m_stats.reprimeEvents;
 					if (m_consecutiveUnderruns < 16u)
 						++m_consecutiveUnderruns;
 					m_cleanPlaybackFrames = 0u;
+					// Only enter multi-callback silence re-priming on severe (>= 50% missing or empty)
+					// or repeated starvation; a 1-sample micro-jitter fades cleanly without a 30-45 ms hole.
+					const bool severeStarvation = (produced == 0u) || (missing * 2u >= nframes) || (m_consecutiveUnderruns >= 2u);
+					if (severeStarvation)
+					{
+						m_repriming = true;
+						m_reprimingAtomic.store(true, std::memory_order_release);
+						++m_stats.reprimeEvents;
+					}
 				}
 				else
 				{
@@ -701,11 +821,16 @@ public:
 			}
 			else if (!canRampS16 && m_hasOutput && !m_repriming)
 			{
-				m_repriming = true;
-				++m_stats.reprimeEvents;
 				if (m_consecutiveUnderruns < 16u)
 					++m_consecutiveUnderruns;
 				m_cleanPlaybackFrames = 0u;
+				const bool severeStarvation = (produced == 0u) || (missing * 2u >= nframes) || (m_consecutiveUnderruns >= 2u);
+				if (severeStarvation)
+				{
+					m_repriming = true;
+					m_reprimingAtomic.store(true, std::memory_order_release);
+					++m_stats.reprimeEvents;
+				}
 			}
 
 			EmitUnderrunFadeAndSilence(outBytes, produced, missing, canRampS16);
@@ -721,10 +846,24 @@ public:
 					m_cleanPlaybackFrames = 0u;
 				}
 			}
+			const uint64_t warmupNeeded = static_cast<uint64_t>(m_sampleRate / 4u); // 250 ms post-start/underrun settle
+			if (m_skewWarmupFrames < warmupNeeded)
+				m_skewWarmupFrames += nframes;
 			const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
 			const double postLevel = static_cast<double>(m_sizeFrames);
-			const double midLevel = 0.5 * (static_cast<double>(prePullFrames) + postLevel);
-			const double target = static_cast<double>(p.effectiveTargetFrames);
+			// For backends with an external hardware submission queue (XAudio2/XAudio27), Pull()
+			// transfers nframes from m_ring into the hardware queue so total buffered audio is
+			// prePullFrames + externalBufferedFrames rather than m_ring alone.
+			const double midLevel = (externalBufferedFrames > 0u)
+				? static_cast<double>(prePullFrames + externalBufferedFrames)
+				: (0.5 * (static_cast<double>(prePullFrames) + postLevel));
+			// Keep skew target anchored on effectiveTargetFrames (24 ms steady at delay=2) while
+			// clamping safely below hardMax - 1.5 blocks during active rollback cushions.
+			const size_t burstHeadroom = m_samplesPerBlock + (m_samplesPerBlock / 2u);
+			const size_t skewTargetFrames = (p.hardMaxFrames > burstHeadroom)
+				? std::min(p.effectiveTargetFrames, std::max<size_t>(m_samplesPerBlock, p.hardMaxFrames - burstHeadroom))
+				: p.effectiveTargetFrames;
+			const double target = static_cast<double>(skewTargetFrames);
 
 			if (canRampS16)
 				UpdateSkewController(midLevel, target, dt);
@@ -745,7 +884,7 @@ public:
 			}
 
 			const bool resamplerSaturated = !canRampS16 || (m_skewRate >= 1.0 + kMaxRateShift * 0.85);
-			if (m_postPullAvgFrames > static_cast<double>(p.softSurplusFrames) && resamplerSaturated && m_rollbackExtraMs == 0u)
+			if (m_postPullAvgFrames > static_cast<double>(p.softSurplusFrames) && resamplerSaturated)
 			{
 				m_sustainedSurplusFrames += nframes;
 				const size_t holdFrames = std::max<size_t>(
@@ -859,7 +998,12 @@ private:
 
 		if (!m_skewEngaged)
 		{
-			if (m_rollbackExtraMs == 0u && std::abs(errorSec) < kSkewEngageDeadbandSec)
+			const uint64_t warmupNeeded = static_cast<uint64_t>(m_sampleRate / 4u);
+			const double engageDeadband = (m_rollbackExtraMs == 0u)
+				? kMenuSkewEngageDeadbandSec
+				: kSkewEngageDeadbandSec;
+			if (m_rollbackExtraMs == 0u &&
+			    (!m_primed || m_skewWarmupFrames < warmupNeeded || std::abs(errorSec) < engageDeadband))
 			{
 				m_skewRate = 1.0;
 				m_skewIntegral = 0.0;
@@ -915,6 +1059,19 @@ private:
 				: (m_rollbackSuppressFrames - outputFrames);
 		}
 
+		if (m_rollbackFloorHoldFrames > 0u)
+		{
+			if (outputFrames >= m_rollbackFloorHoldFrames)
+			{
+				m_rollbackFloorHoldFrames = 0u;
+				m_rollbackActiveFloorMs = 0u;
+			}
+			else
+			{
+				m_rollbackFloorHoldFrames -= outputFrames;
+			}
+		}
+
 		if (m_rollbackExtraMs == 0u)
 		{
 			m_rollbackHoldFrames = 0u;
@@ -943,13 +1100,14 @@ private:
 
 		const uint64_t stepFrames = std::max<uint64_t>(
 			1ull, (static_cast<uint64_t>(m_sampleRate) * kRollbackDecayStepMs) / 1000ull);
+		const uint32_t floorMs = m_rollbackActiveFloorMs;
 		uint32_t newExtra = m_rollbackExtraMs;
-		while (m_rollbackDecayFrames >= stepFrames && newExtra > 0u)
+		while (m_rollbackDecayFrames >= stepFrames && newExtra > floorMs)
 		{
 			m_rollbackDecayFrames -= stepFrames;
 			--newExtra;
 		}
-		if (newExtra == 0u)
+		if (newExtra <= floorMs)
 			m_rollbackDecayFrames = 0u;
 		if (newExtra != m_rollbackExtraMs)
 		{
@@ -1096,6 +1254,33 @@ private:
 		m_sizeFrames -= count;
 	}
 
+	size_t ComputeTypicalPullLocked() const noexcept
+	{
+		size_t nonZeroCount = 0u;
+		size_t max1 = 0u;
+		size_t max2 = 0u;
+		for (size_t v : m_recentPulls)
+		{
+			if (v == 0u)
+				continue;
+			++nonZeroCount;
+			if (v >= max1)
+			{
+				max2 = max1;
+				max1 = v;
+			}
+			else if (v > max2)
+			{
+				max2 = v;
+			}
+		}
+		if (nonZeroCount == 0u)
+			return 0u;
+		// Use the 2nd-largest sample once >= 4 callbacks exist so a single 2x WASAPI OS
+		// wakeup spike never whipsaws policy while real 20-21.3 ms devices adapt immediately.
+		return (nonZeroCount >= 4u && max2 > 0u) ? max2 : max1;
+	}
+
 	uint32_t m_sampleRate = 48000;
 	uint32_t m_channels = 2;
 	uint32_t m_samplesPerBlock = 576;
@@ -1113,6 +1298,7 @@ private:
 
 	std::array<size_t, kPullWindowSize> m_recentPulls{};
 	size_t m_pullWindowIdx = 0;
+	std::atomic<size_t> m_typicalPullAtomic{0};
 	double m_postPullAvgFrames = 0.0;
 	bool m_postPullAvgInit = false;
 	size_t m_sustainedSurplusFrames = 0;
@@ -1146,17 +1332,23 @@ private:
 
 	// Temporary rollback burst cushion state.
 	uint32_t m_rollbackExtraMs = 0u;
+	uint32_t m_rollbackActiveFloorMs = 0u;
 	uint64_t m_rollbackSuppressFrames = 0u;
 	uint64_t m_rollbackHoldFrames = 0u;
+	uint64_t m_rollbackFloorHoldFrames = 0u;
 	uint64_t m_rollbackDecayFrames = 0u;
 	std::atomic<uint32_t> m_rollbackExtraMsAtomic{0u};
 	uint32_t m_consecutiveUnderruns = 0u;
 	uint64_t m_cleanPlaybackFrames = 0u;
+	uint64_t m_skewWarmupFrames = 0u;
 
 	static constexpr size_t kNoDiscontinuitySeam = ~static_cast<size_t>(0u);
 	bool m_hasOutput = false;
 	bool m_inUnderrun = false;
 	bool m_repriming = false;
+	std::atomic<bool> m_reprimingAtomic{false};
+	bool m_primed = false;
+	std::atomic<bool> m_primedAtomic{false};
 	bool m_pendingCrossfade = false;
 	size_t m_discontinuityFramesAhead = kNoDiscontinuitySeam;
 	bool m_trimAfterHardOverflow = false;

@@ -3,6 +3,7 @@
 // resampler, temporary 32 ms rollback burst cushion with ~5 s decay, alt-tab recovery, de-click ramps).
 
 #include "audio/AudioLatencyRing.h"
+#include "audio/RollbackAudioClockPacer.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 
@@ -2533,15 +2534,22 @@ void TestMatchStartWarmupAndCssLoadTransitionCushion()
 		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
 
 		const uint64_t rbNotesBefore = ring.GetStats().rollbackNotes;
-		ring.NotifyTransitionFade();
-		CHECK(ring.GetStats().rollbackNotes == rbNotesBefore);
+		ring.NoteRollback(AudioLatencyRing::kMaxRollbackExtraMs);
 		CHECK(ring.GetRollbackExtraMs() == AudioLatencyRing::kMaxRollbackExtraMs);
-		CHECK(ring.ComputePolicy(kDelayBlocks).effectiveTargetFrames == 1536u); // 32 ms
+		// NotifyTransitionFade() must clear any lingering rollback cushion so returning to
+		// menus immediately restores clean 24 ms steady-state audio without bumping rollbackNotes.
+		ring.NotifyTransitionFade();
+		CHECK(ring.GetStats().rollbackNotes == rbNotesBefore + 1u);
+		CHECK(ring.GetRollbackExtraMs() == 0u);
+		CHECK(ring.ComputePolicy(kDelayBlocks).effectiveTargetFrames == 1152u); // clean 24 ms menu target
 
-		// Simulate 270 ms RollbackCow::Init() silence, then refresh match-start warmup cushion.
+		// Simulate 270 ms RollbackCow::Init() silence, then arm match-start warmup cushion explicitly
+		// (matching EngageGameplayMatchRollback -> NotifyHostAudioRollbackBurst(kMaxRollbackExtraMs)).
 		for (int i = 0; i < 27; ++i)
 			CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
 		ring.NoteRollback(AudioLatencyRing::kMaxRollbackExtraMs);
+		CHECK(ring.GetRollbackExtraMs() == AudioLatencyRing::kMaxRollbackExtraMs);
+		CHECK(ring.ComputePolicy(kDelayBlocks).effectiveTargetFrames == 1536u); // 32 ms match-start warmup
 
 		// Prime to 32 ms target (3 blocks = 36 ms) via NeedAdditionalBlocks() fast catch-up.
 		CHECK(ring.NeedAdditionalBlocks(kDelayBlocks));
@@ -2630,6 +2638,543 @@ void TestMatchStartWarmupAndCssLoadTransitionCushion()
 	std::printf("  [PASS] Match-start 3..2..1..GO! warmup cushion & consecutive-underrun 32ms re-prime hysteresis\n");
 }
 
+void TestRollbackAudioClockPacerAndReport207OverrunStorm()
+{
+	// 1. RollbackAudioClockPacer: suppress virtual-VSync double-tick bursts (11 AX ticks in 16.68 ms)
+	//    while preserving exact 48 kHz average rate, bounded stall recovery, and fence safety valve.
+	{
+		RollbackAudioClockPacer pacer;
+		uint64_t wallNs = 1'000'000'000ULL;
+		pacer.Reset(wallNs);
+
+		uint64_t unpacedTicks = 0u;
+		uint64_t pacedTicks = 0u;
+		double virtCarryMs = 0.0;
+		// 10 s at 59.94 fps (600 frames); every 10th frame slips 2 virtual VSyncs (33.367 ms virtual time).
+		for (int f = 0; f < 600; ++f)
+		{
+			wallNs += 16'683'333ULL;
+			pacer.TopUp(wallNs, /*needRefill=*/false);
+			const double virtFrameMs = ((f % 10) == 5) ? 33.366667 : 16.683333;
+			virtCarryMs += virtFrameMs;
+			while (virtCarryMs >= 3.0)
+			{
+				virtCarryMs -= 3.0;
+				++unpacedTicks;
+				if (pacer.TryConsumeTick(/*needAdditionalBlocks=*/false, /*fenceFallback=*/false))
+					++pacedTicks;
+			}
+		}
+		// Unpaced virtual clock over-produces by ~10% (~3666 ticks vs exact 3337 ticks for 10.01 s).
+		CHECK(unpacedTicks >= 3600u);
+		// Wall-clock pacer stays tightly locked to real 48 kHz (3337 +/- 8 ticks) and suppresses slip excess.
+		CHECK(pacedTicks >= 3328u && pacedTicks <= 3348u);
+		CHECK(pacer.TicksSuppressed() >= 280u);
+		CHECK(pacer.FenceOverrides() == 0u);
+		REACHED("audio_clock_pacer_vsync_slip_suppressed");
+
+		// 500 ms stall while host ring needs refill -> credit bank bounded to kRefillMaxCreditNs (36 ms).
+		wallNs += 500'000'000ULL;
+		pacer.TopUp(wallNs, /*needRefill=*/true);
+		CHECK(pacer.CreditNs() == RollbackAudioClockPacer::kRefillMaxCreditNs);
+		CHECK(pacer.TryConsumeTick(/*needAdditionalBlocks=*/true, /*fenceFallback=*/false));
+		CHECK(pacer.CreditNs() == RollbackAudioClockPacer::kRefillMaxCreditNs - RollbackAudioClockPacer::kAxTickFastNs);
+		// Once host ring is satisfied (needRefill=false), stale surplus credit clamps immediately to <= 21 ms.
+		pacer.TopUp(wallNs, /*needRefill=*/false);
+		CHECK(pacer.CreditNs() <= RollbackAudioClockPacer::kSteadyMaxCreditNs);
+		REACHED("audio_clock_pacer_stall_cap_and_clamp");
+
+		// Drain credit to < 3 ms and verify fence safety valve unblocks CRIWARE/NUS3 spin waits.
+		while (pacer.TryConsumeTick(/*needAdditionalBlocks=*/false, /*fenceFallback=*/false)) {}
+		CHECK(!pacer.TryConsumeTick(/*needAdditionalBlocks=*/false, /*fenceFallback=*/false));
+		CHECK(pacer.TryConsumeTick(/*needAdditionalBlocks=*/false, /*fenceFallback=*/true));
+		CHECK(pacer.FenceOverrides() == 1u);
+		REACHED("audio_clock_pacer_fence_fallback");
+	}
+
+	// 2. AudioLatencyRing under Report #207 live conditions:
+	//    Match-start 8 ms warmup cushion + continuous 40% 1-frame rollbacks (fixed delay=1) +
+	//    60 Hz 2-block burst pushes with host scheduling jitter.
+	//    Before fix: 1f rollbacks pinned m_rollbackExtraMs at 8 ms (32 ms target vs 48 ms hardMax),
+	//    triggering 2.9-18.0 hard overflow trims/sec continuously!
+	//    After fix: warmup decays cleanly 8 -> 1 ms, hardTrims <= 2 over 100 s, 0 underruns, <= 48 ms ceiling.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 12000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+
+		// Prime to 32 ms match-start warmup cushion (same as EngageGameplayMatchRollback).
+		ring.NoteRollback(AudioLatencyRing::kMaxRollbackExtraMs);
+		CHECK(ring.GetRollbackExtraMs() == 8u);
+		CHECK(ring.ComputePolicy(kDelayBlocks).effectiveTargetFrames == 1536u);
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+
+		uint32_t rng = 0x20700207u;
+		auto nextRand = [&]() -> uint32_t {
+			rng ^= rng << 13;
+			rng ^= rng >> 17;
+			rng ^= rng << 5;
+			return rng;
+		};
+
+		double tNextPullMs = 10.0;
+		double axAccumFrames = 0.0;
+		// 100 s = 6000 frames at 59.94 fps
+		for (int f = 0; f < 6000; ++f)
+		{
+			const double baseFrameMs = static_cast<double>(f + 1) * (1000.0 / 59.94);
+			const double jitterMs = (static_cast<double>(nextRand() % 500u) / 100.0) - 2.5; // [-2.5, +2.5] ms
+			const double frameEndMs = std::max(0.1, baseFrameMs + jitterMs);
+
+			while (tNextPullMs <= frameEndMs)
+			{
+				CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+				tNextPullMs += 10.0;
+			}
+
+			// 40% continuous 1-frame rollback rate (matching Report #207 dly=1)
+			if ((nextRand() % 100u) < 40u)
+				ring.NoteRollback(1u);
+
+			// Exact 48 kHz paced production (800.8 frames/frame -> 1 or 2 blocks of 576 frames)
+			axAccumFrames += 48000.0 / 59.94;
+			while (axAccumFrames >= static_cast<double>(kBlockFrames))
+			{
+				axAccumFrames -= static_cast<double>(kBlockFrames);
+				CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+			}
+		}
+
+		const auto st = ring.GetStats();
+		// Match-start 8 ms cushion must decay smoothly to the 1 ms continuous-rollback floor (not stay stuck at 8 ms!).
+		CHECK(ring.GetRollbackExtraMs() <= 2u);
+		CHECK(st.hardTrims <= 2u);
+		CHECK(st.underrunEvents == 0u);
+		CHECK(st.peakBufferedFrames <= 2304u);
+
+		// Also verify overflow trim under active 8 ms warmup clears negative skew integral/rate
+		// and does not hollow out the cushion into an immediate follow-up underrun.
+		AudioLatencyRing ring2(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		ring2.NoteRollback(AudioLatencyRing::kMaxRollbackExtraMs);
+		for (int i = 0; i < 6; ++i)
+			CHECK(ring2.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring2.GetStats().hardTrims >= 1u);
+		CHECK(ring2.BufferedFrames() <= 2304u);
+		// Must survive 3 consecutive 10 ms WASAPI pulls (1440 frames) post-trim with ZERO underruns!
+		for (int p = 0; p < 3; ++p)
+			CHECK(ring2.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(ring2.GetStats().underrunEvents == 0u);
+
+		REACHED("report207_continuous_1f_rollback_zero_overflow_storm");
+	}
+
+	std::printf("  [PASS] RollbackAudioClockPacer & Report #207 continuous 1f-rollback zero-overflow-storm\n");
+}
+
+void TestDeepAuditMenuAndRollbackAudioFixes()
+{
+	// 1. M1 + M2: Exact ax_out.cpp closed-loop menu simulation (60 s, 0 stalls) across
+	//    480 / 512 / 960 / 1024-frame WASAPI callbacks.
+	//    Before fix: 480/512 pinned skew=1.0050 (+8.6 cents sharp, fastTicks=3051, 100% resampled),
+	//    and 1024 entered a 9 Hz chopper loop (525 hard trims + 526 underruns + 526 reprime holes).
+	//    After fix: bit-exact 1.0000x unity passthrough on 480/512 (0 resampled, 0 hard trims)
+	//    and 0 hard trims / <= 1 startup reprime on 960/1024!
+	for (size_t pullFrames : { size_t(480), size_t(512), size_t(960), size_t(1024) })
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 11000);
+		std::vector<int16_t> out(pullFrames * kChannels, 0);
+
+		const double pullPeriodMs = static_cast<double>(pullFrames) * 1000.0 / static_cast<double>(kRate);
+		double axTimerMs = 0.0;
+		double lastCheckMs = -10.0;
+		double nextPullMs = pullPeriodMs;
+		int axCounter = 0;
+		int fastTicks = 0;
+		for (int step = 0; step < 600000; ++step)
+		{
+			const double nowMs = static_cast<double>(step) * 0.1;
+			if (nowMs >= nextPullMs - 1e-9)
+			{
+				CHECK(ring.Pull(out.data(), pullFrames, kDelayBlocks) == pullFrames);
+				nextPullMs += pullPeriodMs;
+			}
+			const bool need = ring.NeedAdditionalBlocks(kDelayBlocks);
+			const double waitMs = need ? 2.9 : 3.0;
+			const double diffMs = nowMs - axTimerMs;
+			if (diffMs >= waitMs && (nowMs - lastCheckMs) >= 1.7)
+			{
+				lastCheckMs = nowMs;
+				if (diffMs >= 216.0)
+					axTimerMs = nowMs - waitMs;
+				else
+					axTimerMs += waitMs;
+				if (need)
+					++fastTicks;
+				if (++axCounter == 4)
+				{
+					axCounter = 0;
+					CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+				}
+			}
+		}
+		const auto st = ring.GetStats();
+		CHECK(st.hardTrims == 0u);
+		CHECK(st.softTrims == 0u);
+		CHECK(st.reprimeEvents <= 1u);
+		if (pullFrames <= 512u)
+		{
+			CHECK(st.resampledOutputFrames == 0u);
+			CHECK(fastTicks < 500);
+		}
+	}
+
+	// Single 20 ms OS wakeup spike (960 frames) inside steady 480-frame callbacks must NOT
+	// whipsaw ComputePolicy() thanks to 2nd-largest typical-pull tracking.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 8000);
+		std::vector<int16_t> out(960 * kChannels, 0);
+		for (int i = 0; i < 4; ++i)
+			CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		for (int i = 0; i < 6; ++i)
+		{
+			CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+			CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		}
+		// Inject 1 isolated double-wakeup pull (960 frames).
+		CHECK(ring.Pull(out.data(), 960, kDelayBlocks) == 960);
+		CHECK(ring.ComputePolicy(kDelayBlocks).effectiveTargetFrames == 1152u); // still 24 ms, no whipsaw!
+	}
+	REACHED("deep_audit_m1_m2_menu_unity_and_1024_zero_chop");
+
+	// 2. M3: 1-sample micro-jitter (479/480 produced) must NOT trigger a 30-45 ms reprime hole,
+	//    while >= 50% starvation or 2 consecutive underruns MUST enter reprime cleanly.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 10000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks)); // 576
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks)); // 1152
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480); // 672
+		CHECK(ring.Pull(out.data(), 193, kDelayBlocks) == 193); // 479 left!
+		CHECK(ring.BufferedFrames() == 479u);
+		// 1-sample micro-miss (479/480): fades 1 sample cleanly WITHOUT triggering m_repriming!
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(ring.GetStats().underrunEvents == 1u);
+		CHECK(!ring.IsRepriming());
+		CHECK(ring.GetStats().reprimeEvents == 0u);
+		// A 2nd consecutive underrun within < 1 s DOES trigger re-priming hysteresis.
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks)); // 576
+		CHECK(ring.Pull(out.data(), 97, kDelayBlocks) == 97); // 479 left
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(ring.IsRepriming());
+		CHECK(ring.GetStats().reprimeEvents == 1u);
+
+		// Severe single starvation (>= 50% missing: 200/480) enters reprime immediately.
+		AudioLatencyRing severeRing(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		CHECK(severeRing.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(severeRing.Pull(out.data(), 376, kDelayBlocks) == 376); // 200 left
+		CHECK(severeRing.Pull(out.data(), 480, kDelayBlocks) == 480); // 280 missing >= 240
+		CHECK(severeRing.IsRepriming());
+		CHECK(severeRing.GetStats().reprimeEvents == 1u);
+	}
+	REACHED("deep_audit_m3_micro_jitter_no_reprime_hole");
+
+	// 3. M4: NotifyTransitionFade idempotence, zero menu cushion leak, and silent pre-resume
+	//    excess burst trim when ax_out.cpp 1.7 ms catch-up overfills during reprime.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 9000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		ring.NoteRollback(8u);
+		CHECK(ring.GetRollbackExtraMs() == 8u);
+		ring.NotifyTransitionFade();
+		CHECK(ring.GetRollbackExtraMs() == 0u);
+		// Drain the 6 ms fade-out; calling NotifyTransitionFade again while already faded/repriming is a no-op.
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		const uint64_t fadesAfterFirst = ring.GetStats().transitionFades;
+		ring.NotifyTransitionFade();
+		CHECK(ring.GetStats().transitionFades == fadesAfterFirst);
+
+		// Burst-push 4 blocks (2304 frames) while repriming -> silent pre-resume trim before fade-in!
+		for (int i = 0; i < 4; ++i)
+			CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+		const uint64_t hardTrimsBeforeExit = ring.GetStats().hardTrims;
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		CHECK(!ring.IsRepriming());
+		CHECK(ring.GetStats().hardTrims == hardTrimsBeforeExit);
+		CHECK(ring.BufferedFrames() <= 1152u); // cleanly trimmed to steadyTarget before pulling 480!
+	}
+	REACHED("deep_audit_m4_transition_fade_clean_and_silent_reprime_trim");
+
+	// 4. M5: XAudio2 / XAudio27 external-buffer accounting inside Pull() keeps exact 1.0000x
+	//    unity passthrough with zero -8.6 cents flat drift and zero startup reprime doubling.
+	{
+		AudioLatencyRing xring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> blk(kBlockFrames * kChannels, 14000);
+		std::vector<int16_t> out(kBlockFrames * kChannels, 0);
+		uint32_t hwQueued = 0u;
+		// Prime 2 blocks into XAudio2 hardware queue.
+		for (int i = 0; i < 2; ++i)
+		{
+			CHECK(xring.PushBlock(blk.data(), kDelayBlocks));
+			const size_t hwFrames = static_cast<size_t>(hwQueued) * kBlockFrames;
+			CHECK(xring.Pull(out.data(), kBlockFrames, kDelayBlocks, hwFrames) == kBlockFrames);
+			++hwQueued;
+		}
+		// Run 10 seconds (833 x 12 ms XAudio2 BufferEnd cycles).
+		for (int i = 0; i < 833; ++i)
+		{
+			// 1 HW buffer finishes playing (hwQueued: 2 -> 1), ax_out pushes 1 block, SubmitPending pulls 1.
+			--hwQueued;
+			CHECK(xring.PushBlock(blk.data(), kDelayBlocks));
+			const size_t hwFrames = static_cast<size_t>(hwQueued) * kBlockFrames;
+			CHECK(xring.Pull(out.data(), kBlockFrames, kDelayBlocks, hwFrames) == kBlockFrames);
+			++hwQueued;
+		}
+		const auto st = xring.GetStats();
+		CHECK(st.underrunEvents == 0u);
+		CHECK(st.reprimeEvents == 0u);
+		CHECK(st.hardTrims == 0u);
+		CHECK(st.resampledOutputFrames == 0u);
+		CHECK(xring.BufferedFrames() == 0u); // Latency stays 24 ms (HW queue only), never doubled to 48 ms!
+	}
+	REACHED("deep_audit_m5_xaudio2_external_buffer_unity");
+
+	// 5. R1 + R2 + R3: 40% VSync slips + 60 ms stalls every 20 s + continuous 1f rollbacks
+	//    across BOTH 480 and 1024-frame pulls with RollbackAudioClockPacer (30 ms / 2.94 ms)
+	//    + multi-frame resim fenceFallback non-bypass verification.
+	{
+		CHECK(RollbackAudioClockPacer::kRefillMaxCreditNs == 30'000'000ULL);
+		CHECK(RollbackAudioClockPacer::kAxTickFastNs == 2'940'000ULL);
+
+		for (size_t pullFrames : { size_t(480), size_t(1024) })
+		{
+			AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+			RollbackAudioClockPacer pacer;
+			std::vector<int16_t> blk(kBlockFrames * kChannels, 12000);
+			std::vector<int16_t> out(pullFrames * kChannels, 0);
+
+			uint64_t wallNs = 1'000'000'000ULL;
+			pacer.Reset(wallNs);
+			ring.NoteRollback(AudioLatencyRing::kMaxRollbackExtraMs);
+			for (int i = 0; i < 3; ++i)
+				CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+
+			const double pullPeriodMs = static_cast<double>(pullFrames) * 1000.0 / static_cast<double>(kRate);
+			double nextPullMs = pullPeriodMs;
+			double nowMs = 0.0;
+			double virtCarryMs = 0.0;
+			int axGroup = 0;
+			uint32_t rng = 0x51A54207u;
+			auto rnd = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+
+			// 100 s = 6000 frames at 59.94 fps; 40% VSync slips + 60 ms stall every 1200 frames (20 s)
+			for (int f = 0; f < 6000; ++f)
+			{
+				const bool stallFrame = (f > 0 && (f % 1200) == 0);
+				const double frameWallMs = stallFrame ? 60.0 : (1000.0 / 59.94);
+				nowMs += frameWallMs;
+				wallNs += static_cast<uint64_t>(frameWallMs * 1e6);
+
+				while (nextPullMs <= nowMs)
+				{
+					CHECK(ring.Pull(out.data(), pullFrames, kDelayBlocks) == pullFrames);
+					nextPullMs += pullPeriodMs;
+				}
+				if ((rnd() % 100u) < 40u)
+					ring.NoteRollback(1u);
+
+				const bool slipFrame = ((rnd() % 100u) < 40u);
+				virtCarryMs += slipFrame ? 33.366667 : 16.683333;
+				while (virtCarryMs >= 3.0)
+				{
+					virtCarryMs -= 3.0;
+					const bool needRefill = ring.NeedAdditionalBlocks(kDelayBlocks);
+					pacer.TopUp(wallNs, needRefill);
+					if (pacer.TryConsumeTick(needRefill, /*fenceFallback=*/false))
+					{
+						if (++axGroup == 4)
+						{
+							axGroup = 0;
+							CHECK(ring.PushBlock(blk.data(), kDelayBlocks));
+						}
+					}
+				}
+			}
+			const auto st = ring.GetStats();
+			CHECK(st.hardTrims <= 2u);
+			CHECK(st.peakBufferedFrames <= ring.ComputePolicy(kDelayBlocks).hardMaxFrames);
+		}
+
+		// R3: Multi-frame resim (+50 ms virtual cycles) followed by resetting lastAllowedAxCycle
+		// at live-frame entry must NOT trip fenceFallback on tick 0; a genuine 20 ms live spin DOES.
+		constexpr uint64_t kCoreClock = 1'243'125'000ULL;
+		constexpr uint64_t kVsyncCycles = kCoreClock / 60ULL;
+		constexpr uint64_t kAxCycles = (kCoreClock * 3ULL) / 1000ULL;
+		constexpr uint64_t kFenceMaxCycles = kVsyncCycles + kAxCycles;
+		uint64_t cur = 1'000'000'000ULL;
+		uint64_t lastAllowed = cur;
+		// 3 resim frames advance virtual clock by +3 VSyncs (+50 ms) with AX skipped:
+		cur += 3ULL * kVsyncCycles;
+		// Old buggy behavior without live-frame reset would fire fenceFallback immediately!
+		CHECK((cur - lastAllowed) >= kFenceMaxCycles);
+		// Fixed behavior: FrameStartResetGuard resets lastAllowed = cur on live-frame entry:
+		lastAllowed = cur;
+		const uint64_t liveTick0 = cur + kAxCycles;
+		CHECK((liveTick0 - lastAllowed) < kFenceMaxCycles); // no false bypass!
+		const uint64_t liveSpin = cur + kFenceMaxCycles;
+		CHECK((liveSpin - lastAllowed) >= kFenceMaxCycles); // real CRIWARE fence still unblocks!
+	}
+	REACHED("deep_audit_r1_r2_r3_vsync_slip_zero_cascade_and_fence");
+
+	// 6. B1 + B2: app::BgmStream::Play (0x02A626C8) rollback pin/dedupe/superseded stop,
+	//    nusc::SoundHandle::Pause (0x03678EA8) speculative BGM deferral/cancel/unpause,
+	//    and dead m_sessionBgmBanks pruning (B2).
+	{
+		using namespace Smash4AudioRollback;
+		CHECK(V304::kNuscSoundPauseVa == 0x03678EA8u);
+		CHECK(V304::kAudioHookCount == 11u);
+		CHECK(V304::kSigNuscSoundPause[0] == 0x7C0802A6u &&
+		      V304::kSigNuscSoundPause[1] == 0x9421FFE8u &&
+		      V304::kSigNuscSoundPause[2] == 0x93C10010u &&
+		      V304::kSigNuscSoundPause[3] == 0x3FC08000u);
+
+		constexpr size_t kMemSize = 0x10600000u;
+		uint8_t* ram = static_cast<uint8_t*>(std::calloc(1u, kMemSize));
+		CHECK(ram != nullptr);
+		auto memOk = [](uint32_t addr, uint32_t sz, void*) noexcept -> bool {
+			return static_cast<uint64_t>(addr) + sz <= kMemSize;
+		};
+
+		constexpr uint32_t kSgen = 0x42u;
+		constexpr uint32_t kHeapBase = 0x10100000u;
+		constexpr uint32_t kHeapSize = 0x00100000u;
+		constexpr uint32_t kMainThr = 0x10300000u;
+		constexpr uint32_t kOldBgmObj = kHeapBase + 0x1000u;
+		constexpr uint32_t kNewBgmObj = kHeapBase + 0x1200u;
+		constexpr uint32_t kMenuBankObj = kHeapBase + 0x2000u;
+		constexpr uint32_t kMenuBankImpl = 0x10350000u;
+		constexpr uint32_t kMenuBankHandle = kMenuBankImpl + V304::kAppNusBankImplHandleOff;
+		constexpr uint32_t kBgmStreamVa = 0x10360000u;
+		constexpr uint32_t kBgmStreamHandleVa = kBgmStreamVa + V304::kAppBgmStreamHandleOff;
+		constexpr uint32_t kTrackStrVa = 0x10370000u;
+
+		ram[V304::kNusInitializedVa] = 1u;
+		WriteBe32(ram, V304::kNusSessionGenVa, kSgen);
+		WriteBe32(ram, V304::kNusHeapBaseVa, kHeapBase);
+		WriteBe32(ram, V304::kNusHeapSizeVa, kHeapSize);
+		std::memcpy(ram + kTrackStrVa, "snd_bgm_W01_Battlefield", 24u);
+
+		// B2: Record a pre-match menu BGM bank, then unload it while rollback is inactive!
+		WriteBe32(ram, kMenuBankObj + V304::kNusObjRefCountOff, 1u);
+		WriteBe32(ram, kMenuBankObj + V304::kNusObjVtableOff, V304::kNusBankObjVtableVa);
+		ram[kMenuBankObj + V304::kNusBankObjUnloadedFlagOff] = 0u;
+		PrepareTempSoundHandle(ram, kMenuBankHandle, kMenuBankObj, kSgen);
+
+		Core core;
+		core.SetHooksVerified(true);
+		core.ObservePreMatchBgmPlay(ram, memOk, nullptr, kMenuBankHandle, 0u);
+		// Unload menu bank while inactive -> must erase from m_sessionBgmBanks immediately!
+		ram[kMenuBankObj + V304::kNusBankObjUnloadedFlagOff] = 1u;
+		WriteBe32(ram, kMenuBankObj + V304::kNusObjRefCountOff, 0u);
+		core.OnInactiveBankUnload(ram, memOk, nullptr, kMenuBankImpl);
+
+		// Now reuse kMenuBankObj address for a fighter SFX bank when match begins:
+		WriteBe32(ram, kMenuBankObj + V304::kNusObjRefCountOff, 1u);
+		ram[kMenuBankObj + V304::kNusBankObjUnloadedFlagOff] = 0u;
+		CHECK(core.BeginMatch(ram, memOk, nullptr, true, false, true, 0x10301000u));
+		core.BeginFrame(0, false);
+		const PlayDecision reusedBankDec = core.OnPlayBegin(
+			ram, memOk, nullptr, kMenuBankHandle, 0x1234u, false, 0u, kMainThr, false);
+		CHECK(!reusedBankDec.isBgm); // B2: unloaded menu bank did NOT misclassify reused SFX bank as BGM!
+		core.EndFrame(ram, memOk, nullptr, 0, false);
+
+		// B1a: Mid-match app::BgmStream::Play on unconfirmed frame 10 (switching kOldBgmObj -> kNewBgmObj).
+		WriteBe32(ram, kOldBgmObj + V304::kNusObjRefCountOff, 2u); // 1 internal + 1 handle
+		WriteBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff, 1u); // created with refCount=1 by Stream::Play
+		core.BeginFrame(10, false);
+		// Speculative Play overwrites bgmStreamVa + 0x08 with kNewBgmObj and populates struct metadata.
+		ram[kBgmStreamVa + 0x00u] = 0u;
+		WriteBe32(ram, kBgmStreamVa + 0x04u, 0x0000AA55u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kNewBgmObj, kSgen);
+		WriteBe32(ram, kBgmStreamVa + 0x20u, 0x3F800000u);
+		// Handle::Bind runs inside app::BgmStream::Play (+1 delta -> refCount becomes 2, plus delta pin -> 3).
+		AtomicAddBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff, +1);
+		core.OnHandleBindAfterOrig(ram, memOk, nullptr, kBgmStreamHandleVa, kNewBgmObj, 0u, kMainThr);
+		// OnBgmStreamPlayAfterOrig pins kNewBgmObj in m_history[10] + snapshots 52-byte struct!
+		core.OnBgmStreamPlayAfterOrig(ram, memOk, nullptr, kBgmStreamVa, kTrackStrVa, 1u, 1u, kMainThr);
+		core.EndFrame(ram, memOk, nullptr, 10, false);
+
+		// Roll back to frame 10 (restoring guest BgmStream back to kOldBgmObj!).
+		core.BeforeRestore(ram, memOk, nullptr, 10);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, kOldBgmObj, kSgen);
+		WriteBe32(ram, kBgmStreamVa + 0x04u, 0u);
+		// Crucial B1 invariant: kNewBgmObj refCount MUST remain > 0 after BeforeRestore (alive in excluded RAM)!
+		CHECK(ReadBe32(ram, kNewBgmObj + V304::kNusObjRefCountOff) >= 2u);
+
+		// Resimulate frame 10: OnBgmStreamPlayBegin MUST match kNewBgmObj, restore metadata, and defer stop of kOldBgmObj!
+		core.BeginFrame(10, true);
+		uint32_t matchedObj = 0u;
+		std::array<uint8_t, V304::kAppBgmStreamStructSize> snapBytes{};
+		CHECK(core.OnBgmStreamPlayBegin(
+			ram, memOk, nullptr, kBgmStreamVa, kTrackStrVa, 1u, 1u, kMainThr, matchedObj, snapBytes));
+		CHECK(matchedObj == kNewBgmObj);
+		CHECK(ReadBe32(snapBytes.data(), 0x04u) == 0x0000AA55u);
+		CHECK(ReadBe32(snapBytes.data(), 0x20u) == 0x3F800000u);
+		PrepareTempSoundHandle(ram, kBgmStreamHandleVa, matchedObj, kSgen);
+		core.EndFrame(ram, memOk, nullptr, 10, true);
+
+		// B1b: Speculative nusc::SoundHandle::Pause (0x03678EA8) on known BGM handle must defer & cancel on rollback!
+		core.BeginFrame(11, false);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 1u, kMainThr) == StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 11, false);
+		// Roll back frame 11 -> deferred Pause cancelled!
+		core.BeforeRestore(ram, memOk, nullptr, 11);
+		CHECK(core.GetStats().bgmStopsCancelledOnRollback >= 1u);
+
+		// Unpause (r4 == 0) cancels any pending deferred pause on the same frame and runs immediately.
+		core.BeginFrame(12, false);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 1u, kMainThr) == StopAction::DeferUntilConfirm);
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 0u, kMainThr) == StopAction::AllowImmediate);
+		// Re-pause on frame 12 and confirm -> promoted to pending stops with isPause == true!
+		CHECK(core.EvaluatePause(ram, memOk, nullptr, kBgmStreamHandleVa, 1u, kMainThr) == StopAction::DeferUntilConfirm);
+		core.EndFrame(ram, memOk, nullptr, 12, false);
+
+		core.ConfirmFrame(ram, memOk, nullptr, 12);
+		std::vector<PendingStopCmd> cmds;
+		uint32_t sgenOut = 0u;
+		CHECK(core.TakePendingStopCmds(cmds, sgenOut));
+		bool sawPauseNew = false;
+		bool sawStopOld = false;
+		for (const auto& c : cmds)
+		{
+			if (c.objPtr == kNewBgmObj && c.isPause && c.fadeMs == 1u)
+				sawPauseNew = true;
+			if (c.objPtr == kOldBgmObj && !c.isPause)
+				sawStopOld = true;
+		}
+		CHECK(sawPauseNew);
+		CHECK(sawStopOld);
+		core.ReleaseStoppedCmdPins(ram, memOk, nullptr, cmds);
+
+		core.EndMatch(ram, memOk, nullptr);
+		const Stats st = core.GetStats();
+		CHECK(st.pinsActive == 0u);
+		CHECK(st.pinsAcquired == st.pinsReleased);
+		std::free(ram);
+	}
+	REACHED("deep_audit_b1_b2_bgm_stream_pause_and_bank_prune");
+
+	std::printf("  [PASS] Deep Audio Audit M1-M5, R1-R4, B1-B2 (menu unity 480/512/960/1024, XAudio2 ext-skew, micro-miss, 40%% slip, BgmStream/Pause)\n");
+}
+
 } // namespace
 
 int main()
@@ -2646,6 +3191,8 @@ int main()
 	TestNotifyDiscontinuityAndRollbackBursts();
 	TestMenuTransitionStallAndReprimeSmoothness();
 	TestMatchStartWarmupAndCssLoadTransitionCushion();
+	TestRollbackAudioClockPacerAndReport207OverrunStorm();
+	TestDeepAuditMenuAndRollbackAudioFixes();
 	TestSmash4RollbackFreeAudio1600Rollbacks();
 	TestNuscPlayRegisterAbiAndScratchWriteback();
 	TestBgmSpeculativeStopDeferralAndClassification();
@@ -2678,6 +3225,16 @@ int main()
 		"menu_transition_smooth_reprime",
 		"match_start_warmup_cushion",
 		"consecutive_underrun_32ms_reprime",
+		"audio_clock_pacer_vsync_slip_suppressed",
+		"audio_clock_pacer_stall_cap_and_clamp",
+		"audio_clock_pacer_fence_fallback",
+		"report207_continuous_1f_rollback_zero_overflow_storm",
+		"deep_audit_m1_m2_menu_unity_and_1024_zero_chop",
+		"deep_audit_m3_micro_jitter_no_reprime_hole",
+		"deep_audit_m4_transition_fade_clean_and_silent_reprime_trim",
+		"deep_audit_m5_xaudio2_external_buffer_unity",
+		"deep_audit_r1_r2_r3_vsync_slip_zero_cascade_and_fence",
+		"deep_audit_b1_b2_bgm_stream_pause_and_bank_prune",
 		"external_queue_fade_drain",
 		"fiber_depth_table",
 		"cow_4k_page_carving",

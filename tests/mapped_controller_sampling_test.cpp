@@ -1,6 +1,7 @@
 // Regression test for live mapped controller polling during rollback matches
 // when guest VPADRead/KPADRead are suppressed and Input Settings is closed (#175).
 
+#include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/OS/libs/nsyshid/MappedControllerToGc.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "WindowSystem.h"
@@ -407,6 +408,240 @@ namespace
 		CHECK(sawRight > 0u);
 		CHECK(sawLeft > 0u);
 	}
+
+	// 7. Bug #201: VPAD -> GC HPAD shoulder projection (ZL/L never mirrored) & 4-bit packing
+	void TestVpadShoulderRoutingNoZlLMirror()
+	{
+		// Default retail Smash 4 Pro/GamePad parity: L -> BTN_L, R -> BTN_R, ZL -> BTN_Z, ZR -> BTN_Z
+		const Rollback::MappedShoulderRouting def{};
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0020u, def) == GameCube::BTN_L); // L
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0010u, def) == GameCube::BTN_R); // R
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0080u, def) == GameCube::BTN_Z); // ZL != L!
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0040u, def) == GameCube::BTN_Z); // ZR
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0004u, def) == GameCube::BTN_Z); // Minus
+
+		// Reverse mapping round-trip keeps L, R, and ZR distinct (no R/ZR swap)
+		CHECK(Rollback::MapGcButtonsToVpadDefault(GameCube::BTN_L) == 0x0020u);
+		CHECK(Rollback::MapGcButtonsToVpadDefault(GameCube::BTN_R) == 0x0010u);
+		CHECK(Rollback::MapGcButtonsToVpadDefault(GameCube::BTN_Z) == 0x0040u);
+
+		// Custom 4-shoulder routing (including 4th distinct shoulder routed to a face/D-pad button)
+		Rollback::MappedShoulderRouting fourWay{};
+		fourWay.gcBitForL = GameCube::BTN_X;
+		fourWay.gcBitForR = GameCube::BTN_R;
+		fourWay.gcBitForZL = GameCube::BTN_L;
+		fourWay.gcBitForZR = GameCube::BTN_Z;
+		const uint16_t packed = Rollback::PackMappedShoulderRouting(fourWay);
+		CHECK(Rollback::UnpackMappedShoulderRouting(packed) == fourWay);
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0020u, fourWay) == GameCube::BTN_X);
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0080u, fourWay) == GameCube::BTN_L);
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0010u, fourWay) == GameCube::BTN_R);
+		CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0040u, fourWay) == GameCube::BTN_Z);
+	}
+
+	// 8. Ranked Bo3 / Rematch / Room NameTag settle window preserves custom controls across CSS init resets
+	void TestCssNameTagSettleWindowPreservesControls()
+	{
+		using namespace ForGloryOnline::Hygiene;
+		std::array<uint8_t, 60> customKc{};
+		customKc[0x00u] = 0x02u; // L = Jump
+		customKc[0x0Bu] = 0x00u; // Tap Jump OFF
+		std::array<uint8_t, 60> altKc{};
+		altKc[0x00u] = 0x04u; // L = Grab
+
+		auto lookup = [&](uint8_t prefIdx, const std::string& expName,
+		                  uint8_t& outIdx, std::array<uint8_t, 60>& outKc, std::string& outName) noexcept -> bool {
+			if (prefIdx == 3u || expName == "TOPE")
+			{
+				outIdx = 3u;
+				outKc = customKc;
+				outName = "TOPE";
+				return true;
+			}
+			if (prefIdx == 7u)
+			{
+				outIdx = 7u;
+				outKc = altKc;
+				outName = "ALT";
+				return true;
+			}
+			return false;
+		};
+
+		RememberedNameTagState rem{};
+		rem.idx = 3u;
+		rem.hasKeyConfig = true;
+		rem.keyConfig = customKc;
+		rem.nameTag = "TOPE";
+		rem.restoredThisCssVisit = false;
+
+		// Frame 2: restored into guest RAM, but restoredThisCssVisit stays false until settleFrame (22).
+		// ShouldCommitCssNameTagSync MUST return true on pre-settle restores so g_cssMsbtRefreshPending
+		// and shared state update immediately on frame 2 without waiting for frame 22.
+		uint8_t liveIdx = kNoNameTagIdx;
+		const bool restoredF2 = SyncCssNameTagFrame(liveIdx, 2u, rem, false, lookup, kCssNameTagSettleFrame);
+		CHECK(restoredF2);
+		CHECK(liveIdx == 3u);
+		CHECK(!rem.restoredThisCssVisit);
+		CHECK(rem.hasKeyConfig && rem.keyConfig == customKc);
+		CHECK(ShouldCommitCssNameTagSync(true, false, rem.restoredThisCssVisit, restoredF2, liveIdx, rem.idx));
+		CHECK(!ShouldCommitCssNameTagSync(false, false, rem.restoredThisCssVisit, restoredF2, liveIdx, rem.idx));
+		CHECK(!ShouldCommitCssNameTagSync(true, true, rem.restoredThisCssVisit, restoredF2, liveIdx, rem.idx));
+
+		// Frame 6 (pre-settle): player deliberately switches to another valid tag (< 120, slot 7 "ALT").
+		// SyncCssNameTagFrame adopts slot 7 without flipping restoredThisCssVisit, and
+		// ShouldCommitCssNameTagSync MUST commit immediately so a subsequent tryJoinAllPads 120 reset
+		// on frame 10 restores the newly chosen slot 7 ("ALT") instead of reverting to old slot 3 ("TOPE").
+		{
+			RememberedNameTagState remPreSwitch = rem;
+			uint8_t switchIdx = 7u;
+			const bool rSwitch = SyncCssNameTagFrame(switchIdx, 6u, remPreSwitch, false, lookup, kCssNameTagSettleFrame);
+			CHECK(!rSwitch);
+			CHECK(!remPreSwitch.restoredThisCssVisit);
+			CHECK(remPreSwitch.idx == 7u && remPreSwitch.keyConfig == altKc && remPreSwitch.nameTag == "ALT");
+			CHECK(ShouldCommitCssNameTagSync(true, false, remPreSwitch.restoredThisCssVisit, rSwitch, switchIdx, remPreSwitch.idx));
+			// Pre-settle unbacked "No Name" (120) with no restore MUST NOT commit (blocks premature clear).
+			CHECK(!ShouldCommitCssNameTagSync(true, false, false, false, kNoNameTagIdx, kNoNameTagIdx));
+			// Subsequent pre-settle tryJoinAllPads reset to 120 restores newly adopted slot 7!
+			uint8_t resetIdx = kNoNameTagIdx;
+			CHECK(SyncCssNameTagFrame(resetIdx, 10u, remPreSwitch, false, lookup, kCssNameTagSettleFrame));
+			CHECK(resetIdx == 7u && remPreSwitch.nameTag == "ALT");
+		}
+
+		// Frames 5, 10, 21: retail CSS tryJoinAllPads resets appState+0xB58+1 -> 120; MUST re-restore, NOT wipe!
+		for (uint32_t f : { 5u, 10u, 21u })
+		{
+			liveIdx = kNoNameTagIdx;
+			CHECK(SyncCssNameTagFrame(liveIdx, f, rem, false, lookup, kCssNameTagSettleFrame));
+			CHECK(liveIdx == 3u);
+			CHECK(!rem.restoredThisCssVisit);
+			CHECK(rem.idx == 3u && rem.hasKeyConfig && rem.nameTag == "TOPE");
+		}
+
+		// Frame 22: CSS settles -> final restore sets restoredThisCssVisit = true.
+		liveIdx = kNoNameTagIdx;
+		CHECK(SyncCssNameTagFrame(liveIdx, kCssNameTagSettleFrame, rem, false, lookup, kCssNameTagSettleFrame));
+		CHECK(liveIdx == 3u);
+		CHECK(rem.restoredThisCssVisit);
+
+		// Frame 23: explicit user pick of another valid tag (< 120) updates immediately.
+		liveIdx = 7u;
+		CHECK(!SyncCssNameTagFrame(liveIdx, 23u, rem, false, lookup, kCssNameTagSettleFrame));
+		CHECK(rem.idx == 7u && rem.hasKeyConfig && rem.keyConfig == altKc && rem.nameTag == "ALT");
+
+		// Frame 24: explicit user selection of "No Name" (120) post-settle cleanly clears remembered state.
+		liveIdx = kNoNameTagIdx;
+		CHECK(!SyncCssNameTagFrame(liveIdx, 24u, rem, false, lookup, kCssNameTagSettleFrame));
+		CHECK(rem.idx == kNoNameTagIdx && !rem.hasKeyConfig && rem.nameTag.empty());
+	}
+
+	// 9. Custom Mii rematch preservation (BRAWLER1232 -> BRAWLER1232, never default BRAWLER1111)
+	void TestCustomMiiRematchEntry92Restoration()
+	{
+		using namespace ForGloryOnline::Hygiene;
+		// Synthetic SaveData buffer covering Mii table [0x26FC20 .. 0x26FC20 + 99 * 0x298]
+		constexpr size_t kTableOff = 0x26FC20u;
+		constexpr size_t kStride = 0x298u;
+		std::vector<uint8_t> sys(kTableOff + 16u * kStride, 0u);
+
+		auto seedMii = [&](uint32_t slot, uint16_t cls, uint16_t hat, uint16_t outfit, uint8_t favCol,
+		                   std::array<uint16_t, 4> sp, const char* asciiName) {
+			uint8_t* e = sys.data() + kTableOff + static_cast<size_t>(slot) * kStride;
+			e[0x0B0u] = 0x01u; // active flag
+			// FFLStoreData +0x18 (u16 LE): bits 10..13 = favColor
+			const uint16_t info = static_cast<uint16_t>((favCol & 0x0Fu) << 10u);
+			e[0x18u] = static_cast<uint8_t>(info & 0xFFu);
+			e[0x19u] = static_cast<uint8_t>((info >> 8u) & 0xFFu);
+			e[0x082u] = static_cast<uint8_t>((cls >> 8u) & 0xFFu);
+			e[0x083u] = static_cast<uint8_t>(cls & 0xFFu);
+			e[0x084u] = static_cast<uint8_t>((hat >> 8u) & 0xFFu);
+			e[0x085u] = static_cast<uint8_t>(hat & 0xFFu);
+			e[0x086u] = static_cast<uint8_t>((outfit >> 8u) & 0xFFu);
+			e[0x087u] = static_cast<uint8_t>(outfit & 0xFFu);
+			for (size_t i = 0u; i < 4u; ++i)
+			{
+				e[0x092u + i * 2u] = static_cast<uint8_t>((sp[i] >> 8u) & 0xFFu);
+				e[0x093u + i * 2u] = static_cast<uint8_t>(sp[i] & 0xFFu);
+			}
+			for (size_t i = 0u; i < 10u && asciiName[i] != '\0'; ++i)
+			{
+				e[0x06Cu + i * 2u] = 0u;
+				e[0x06Du + i * 2u] = static_cast<uint8_t>(asciiName[i]);
+			}
+		};
+
+		// Slot 0 = default Brawler 1111; Slot 7 = custom BRAWLER1232 (specials 0,1,2,1); Slot 12 = Swordfighter
+		seedMii(0u, 0u, 0u, 0u, 0u, { 0u, 0u, 0u, 0u }, "BRAWLER");
+		seedMii(7u, 0u, 42u, 17u, 5u, { 0u, 1u, 2u, 1u }, "BRAWL1232");
+		seedMii(12u, 1u, 9u, 22u, 3u, { 2u, 0u, 1u, 2u }, "SWORD3123");
+
+		auto classCheck = [&](uint32_t s, uint8_t cls) noexcept {
+			return IsSystemDataMiiEntryMatchingClass(sys.data(), sys.size(), s, cls);
+		};
+
+		// Post-match CSS return: remembered custom slot 7 MUST beat stale default slot 0 in LocalCssBlock!
+		CHECK(ResolvePostMatchCssMiiSaveSlot(1u, /*rem=*/7u, /*live=*/0u, classCheck) == 7u);
+		// Cross-class mismatch (remembered Brawler slot 7 when fighter is Swordfighter=2): picks live Swordfighter slot 12!
+		CHECK(ResolvePostMatchCssMiiSaveSlot(2u, /*rem=*/7u, /*live=*/12u, classCheck) == 12u);
+		// Non-Mii fighter returns kInvalidMiiSaveSlot.
+		CHECK(ResolvePostMatchCssMiiSaveSlot(4u, 7u, 0u, classCheck) == kInvalidMiiSaveSlot);
+
+		// Extract and apply all retail 0x0290A66C fields into entry92 (PrepareSlotEntry92 / LocalCssBlock+0x18).
+		CssMiiSelectionFields fields{};
+		CHECK(ExtractCssMiiSelectionFieldsFromSystemData(sys.data(), sys.size(), 1u, /*cssSlot=*/1u, 7u, fields));
+		uint8_t entry92[92]{};
+		ApplyCssMiiSelectionFieldsToEntry92(entry92, fields);
+		CHECK(entry92[0x0Cu] == 0u && entry92[0x0Du] == 1u && entry92[0x0Eu] == 2u && entry92[0x0Fu] == 1u); // 1232!
+		CHECK(((static_cast<uint16_t>(entry92[0x1Au]) << 8u) | entry92[0x1Bu]) == 17u); // outfit_id
+		CHECK(((static_cast<uint16_t>(entry92[0x1Cu]) << 8u) | entry92[0x1Du]) == 42u); // hat_id
+		CHECK(entry92[0x1Eu] == 5u); // fav_color
+		CHECK(entry92[0x21u] == 'B' && entry92[0x2Bu] == '1' && entry92[0x2Du] == '2' && entry92[0x2Fu] == '3' && entry92[0x31u] == '2');
+		CHECK(entry92[0x3Fu] == 1u); // playerSlotId = 1
+		CHECK(entry92[0x43u] == 7u); // miiSaveSlot = 7
+
+		// Observed CSS poll guard: transient 0xFFFFFFFF / default 0 before settle (or START auto-drop cssF=0) preserves slot 7.
+		CHECK(ResolveObservedCssRememberedMiiSlot(1u, kInvalidMiiSaveSlot, 1u, 7u, 0u) == 7u);
+		CHECK(ResolveObservedCssRememberedMiiSlot(1u, 0u, 1u, 7u, 5u) == 7u);
+		// Deliberate post-settle switch to default Mii (slot 0) or non-Mii updates cleanly.
+		CHECK(ResolveObservedCssRememberedMiiSlot(1u, 0u, 1u, 7u, kCssNameTagSettleFrame) == 0u);
+		CHECK(ResolveObservedCssRememberedMiiSlot(4u, kInvalidMiiSaveSlot, 1u, 7u, 5u) == kInvalidMiiSaveSlot);
+	}
+
+	// 10. Offline 8P & Online 5-8P Physical GameCube Adapter #2 policy
+	void TestOfflineAndOnlineEightPortAdapter2Policy()
+	{
+		// Offline local 8P Smash: Adapter #2 activates whenever emulationEnabled && physicalAdapter1Connected!
+		CHECK(Rollback::EvaluateHpadAdapter1Active(false, 0u, 0u, true, true, false));
+		CHECK(!Rollback::EvaluateHpadAdapter1Active(false, 0u, 0u, true, false, false));
+		CHECK(!Rollback::EvaluateHpadAdapter1Active(false, 0u, 0u, false, true, false));
+
+		// Online CSS / Stage Strike / Online Modals / Practice waiting room (!rollbackTopologyActive,
+		// blockSecondaryAdapter == true): physical Adapter #2 MUST be blocked so ports 4..7 never leak!
+		CHECK(!Rollback::EvaluateHpadAdapter1Active(false, 0u, 0u, true, true, true));
+
+		// Online 2P-4P rollback: physical Adapter #2 MUST stay disabled (zero leak into 2P-4P matches!).
+		CHECK(!Rollback::EvaluateHpadAdapter1Active(true, 0x0Fu, 0x0Fu, true, true, false));
+		CHECK(!Rollback::EvaluateHpadAdapter1Active(true, 0x0Fu, 0x0Fu, true, true, true));
+
+		// Online 5P-8P rollback: Adapter #2 activates strictly from rollback GC slots 4..7 even if
+		// blockSecondaryAdapter is set!
+		CHECK(Rollback::EvaluateHpadAdapter1Active(true, 0x3Fu, 0x3Fu, true, false, true));
+		CHECK(Rollback::EvaluateHpadAdapter1Active(true, 0xFFu, 0xFFu, true, true, true));
+		CHECK(!Rollback::EvaluateHpadAdapter1Active(true, 0xFFu, 0x0Fu, true, true, false)); // slots 4..7 non-GC
+
+		// Pre-Frame-0 rollback GC port isolation for Adapter 0 (0..3) and Adapter 1 (4..7)
+		std::array<GameCube::PadStatus, GameCube::kNumPorts> a0{};
+		std::array<GameCube::PadStatus, GameCube::kNumPorts> a1{};
+		// Offline local Smash: returns false (live physical adapters 0 & 1 both sample freely!)
+		CHECK(!Rollback::FillPreFrameZeroRollbackAdapterGcPorts(0u, false, false, false, 0u, 0u, a0, false));
+		CHECK(!Rollback::FillPreFrameZeroRollbackAdapterGcPorts(1u, false, false, false, 0u, 0u, a1, false));
+
+		// Online 6P match (slots 0..5 GC = 0x3F): Adapter 0 ports 0..3 neutral, Adapter 1 ports 0..1 neutral, 2..3 disconnected!
+		CHECK(Rollback::FillPreFrameZeroRollbackAdapterGcPorts(0u, false, true, true, 0x3Fu, 0x3Fu, a0, true));
+		CHECK(Rollback::FillPreFrameZeroRollbackAdapterGcPorts(1u, false, true, true, 0x3Fu, 0x3Fu, a1, true));
+		CHECK(a0[0].IsConnected() && a0[1].IsConnected() && a0[2].IsConnected() && a0[3].IsConnected());
+		CHECK(a1[0].IsConnected() && a1[1].IsConnected() && !a1[2].IsConnected() && !a1[3].IsConnected());
+	}
 } // namespace
 
 int main()
@@ -418,6 +653,10 @@ int main()
 	TestWiimoteAndNunchukLivePolling();
 	TestInputConfigWindowFocusSkipsDoublePoll();
 	TestConcurrentUpdateAndSampleSafety();
+	TestVpadShoulderRoutingNoZlLMirror();
+	TestCssNameTagSettleWindowPreservesControls();
+	TestCustomMiiRematchEntry92Restoration();
+	TestOfflineAndOnlineEightPortAdapter2Policy();
 
 	if (g_failures != 0)
 	{

@@ -322,9 +322,12 @@ namespace Smash4Online::Detail
 			            ForGloryOnline::Hygiene::kAppStageSwitchRangeSize);
 		}
 		g_savedOfflineStageSwitch.saved = false;
-		WriteBE32(kVaGlobalModeId, g_savedOfflineRules.globalMode);
+		const uint32_t restoredGlobalMode = ResolveRestoredGlobalModeOnMenuExit(
+			g_currentScene, g_savedOfflineRules.globalMode);
+		WriteBE32(kVaGlobalModeId, restoredGlobalMode);
 		g_savedOfflineRules.saved = false;
-		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored saved offline rules & stage switch on Online CSS exit");
+		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Restored saved offline rules & stage switch on Online CSS exit (globalMode={})",
+			restoredGlobalMode);
 	}
 
 	ResolvedOnlineModeRules ResolveCurrentOnlineModeRules(BrawlOnlineCore::SearchMode mode) noexcept
@@ -961,6 +964,23 @@ namespace Smash4Online::Detail
 		WriteCssPadSlotsToGuestWithPad(-1, -1, false);
 	}
 
+	bool HasActiveLocalCssSubWidget() noexcept
+	{
+		uint32_t cssThis = 0u;
+		{
+			std::lock_guard lk(g_mtx);
+			cssThis = g_cssSceneThis;
+		}
+		if (cssThis < 0x10000000u || !memory_isAddressRangeAccessible(cssThis + 0x18Cu, 32u))
+			return false;
+		for (uint32_t i = 0u; i < 8u; ++i)
+		{
+			if (ReadBE32(cssThis + 0x18Cu + i * 4u) != 0u)
+				return true;
+		}
+		return false;
+	}
+
 	static void EnsureOnlineCssUiInputActionMasks(uint32_t cssThis) noexcept
 	{
 		if (cssThis < 0x10000000u || g_nativePopupOpen.load(std::memory_order_acquire) ||
@@ -1423,14 +1443,21 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssOnClickFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// CSS::onClickFighterIcon(r3=cssThis, r4=cursorObj, r5=actionType, r6=playerIdx, r7=fighterId) at 0x0204CC08.
-		// Enforce strict slot ownership in Room mode: local player may only edit their own localSlot.
+		// Block fighter swaps while locked/searching/transitioning, and enforce strict slot ownership in Room mode.
+		bool isOnline = false;
 		bool inRoom = false;
 		bool onCss = false;
+		bool locked = false;
+		const State curState = g_state.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
+			isOnline = g_onlineCssSession;
 			inRoom = g_inRoomSessionMode && g_onlineCssSession;
 			onCss = g_onCssLive;
+			locked = g_onlineCssLock || g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
 		}
+		if (!CanClickFighterOnOnlineCss(isOnline && onCss, locked, curState))
+			return PoyoBridge::GuestHookAction::Return;
 		if (inRoom && onCss)
 		{
 			const auto rm = GetEffectiveRoomSnapshot();
@@ -1443,21 +1470,78 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCssUnselectFighter(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// CSS::unselectFighter(r3=cssThis, r4=slot, r5=cursorIdx) at 0x0204CD6C.
-		// Enforce strict slot ownership in Room mode and clear restored-pick latch on unselect.
+		// Enforce strict slot ownership in Room mode, preserve Ranked Bo3 lock, and let
+		// clicking your own coin with a free P1 hand cleanly unready/cancel in non-Ranked modes.
+		bool isOnline = false;
 		bool inRoom = false;
 		bool onCss = false;
+		bool locked = false;
+		bool pairedRematchActive = false;
+		bool charPickMyLocked = false;
+		bool pairedCssLocalReady = false;
+		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
+		const State curState = g_state.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
+			isOnline = g_onlineCssSession;
 			inRoom = g_inRoomSessionMode && g_onlineCssSession;
 			onCss = g_onCssLive;
-			if (onCss && g_onlineCssSession)
-				g_restoredPickActive = false;
+			locked = g_onlineCssLock || g_roomLocalReady || g_pairedCssLocalReady || g_charPickMyLocked;
+			pairedRematchActive = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+			charPickMyLocked = g_charPickMyLocked;
+			pairedCssLocalReady = g_pairedCssLocalReady;
+			mode = g_activeSearchMode;
 		}
 		if (inRoom && onCss)
 		{
 			const auto rm = GetEffectiveRoomSnapshot();
 			if (!CanEditRoomCssSlot(true, rm.localSlot, ctx.gpr[4]))
 				return PoyoBridge::GuestHookAction::Return;
+		}
+		const CssUnselectFighterAction action = ResolveCssUnselectFighterAction(
+			isOnline && onCss, locked, curState, mode, inRoom, pairedRematchActive, charPickMyLocked);
+		if (action == CssUnselectFighterAction::BlockWithError)
+		{
+			g_pendingCssSfx.store(3u, std::memory_order_release);
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		if (action == CssUnselectFighterAction::UnreadyAndAllowUnselect)
+		{
+			if (inRoom)
+			{
+				RoomSetReady(false);
+			}
+			else if (pairedRematchActive && charPickMyLocked)
+			{
+				{
+					std::lock_guard lk(g_mtx);
+					g_charPickMyLocked = false;
+					g_onlineCssLock = false;
+					g_cssMsbtRefreshPending = true;
+				}
+				SendS4cpPacket();
+				BumpFilterSnapEpoch();
+				UpdateOnlineCssMsbtOverrides();
+			}
+			else if (pairedCssLocalReady)
+			{
+				{
+					std::lock_guard lk(g_mtx);
+					g_pairedCssLocalReady = false;
+					g_onlineCssLock = false;
+				}
+				BumpFilterSnapEpoch();
+				UpdateOnlineCssMsbtOverrides();
+			}
+			else
+			{
+				CancelMatchmaking();
+			}
+		}
+		if (onCss && isOnline)
+		{
+			std::lock_guard lk(g_mtx);
+			g_restoredPickActive = false;
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -1910,10 +1994,12 @@ namespace Smash4Online::Detail
 	{
 		bool isOnline = false;
 		bool inRoom = false;
+		bool wasRoomReady = false;
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
 			inRoom = g_inRoomSessionMode;
+			wasRoomReady = g_roomLocalReady;
 		}
 		if (!isOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
@@ -1929,8 +2015,11 @@ namespace Smash4Online::Detail
 			g_pendingCssSfx.store(3u, std::memory_order_release);
 			return PoyoBridge::GuestHookAction::Return;
 		}
+		if (ShouldUnreadyHostBeforeEnteringNativeRules(inRoom, !rm.inRoom || rm.isHost, wasRoomReady))
+			RoomSetReady(false);
 		PrepareAndEnterNativeRules();
-		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native CSS btn_03 (0x02049DF0) clicked -> launching native RuleSequenceScene");
+		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Native CSS btn_03 (0x02049DF0) clicked -> launching native RuleSequenceScene (unready={})",
+			wasRoomReady ? 1 : 0);
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -2025,26 +2114,43 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookCssBlockOfflineExitVoid(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
-		// 0x020523B8 is the native Go Back (Hold) exit back to MeleeLocalSequenceScene state 5 -> menus!
-		// Never block it unconditionally; cleanly cancel search/ready and let Smash 4 exit back to menus.
+		// 0x020523B8 is the native Go Back (Hold-B and top-left Back arrow click) exit back to
+		// MeleeLocalSequenceScene state 5 -> menus! Strictly block during Ranked Bo3 mid-set;
+		// otherwise cleanly cancel search/ready/paired rematch and return to Online menus.
 		bool wasOnline = false;
 		bool wasLocked = false;
 		bool wasInRoom = false;
 		bool wasPaired = false;
+		bool wasCharPick = false;
+		BrawlOnlineCore::SearchMode mode = BrawlOnlineCore::SearchMode::Unranked;
+		const State curState = g_state.load(std::memory_order_acquire);
 		{
 			std::lock_guard lk(g_mtx);
 			wasOnline = g_onlineCssSession;
-			wasLocked = g_onlineCssLock || g_roomLocalReady;
+			wasLocked = g_onlineCssLock || g_roomLocalReady || g_pairedCssLocalReady ||
+			            (curState == State::Searching);
 			wasInRoom = g_inRoomSessionMode;
 			wasPaired = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+			wasCharPick = g_charPickActive;
+			mode = g_activeSearchMode;
+			if (wasOnline && !CanBackOutFromOnlineCss(curState, mode, wasInRoom, wasPaired, wasCharPick))
+			{
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Blocked CSS Go Back (0x020523B8) during Ranked Bo3 mid-set (state={}, charPick={})",
+					static_cast<int>(curState), wasCharPick ? 1 : 0);
+				return PoyoBridge::GuestHookAction::Return;
+			}
 			if (wasOnline)
 			{
 				g_cssExitingToMenu = true;
 				g_cssEntryLifecycle.OnCssExitCommitted();
+				g_pairedCssLocalReady = false;
 			}
 		}
 		if (!wasOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
+		g_returnToOnlineMenuOnExit.store(true, std::memory_order_release);
+		ClearBootJoinCurtain();
 		EnsureMenuCommonFullModeIfNeeded(ctx);
 		cemuLog_log(LogType::Force, "[Smash4OnlineUI] Go Back (Hold) executed (0x020523B8) -> exiting Online CSS cleanly (wasLocked={}, wasInRoom={}, wasPaired={})",
 			wasLocked ? 1 : 0, wasInRoom ? 1 : 0, wasPaired ? 1 : 0);
@@ -2469,13 +2575,15 @@ namespace Smash4Online::Detail
 				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb + 0x18u + 0x40u, 4u))
 					? ReadBE32(sb + 0x18u + 0x40u) : 0xFFFFFFFFu;
 				std::lock_guard lk(g_mtx);
+				const uint32_t preservedMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
+					liveFid, liveMiiSlot, g_rememberedFighterId, g_rememberedMiiSlot, /*cssFrame=*/0u);
 				g_localCoinPlaced = true;
 				g_localLiveFighterId = liveFid;
 				g_localLiveCostumeId = liveCid;
 				g_hasRememberedPick = true;
 				g_rememberedFighterId = liveFid;
 				g_rememberedCostumeId = liveCid;
-				g_rememberedMiiSlot = liveMiiSlot;
+				g_rememberedMiiSlot = preservedMiiSlot;
 				g_pendingLocalCommit = true;
 				g_pendingLocalCommitSlot = localSlot;
 				g_pendingLocalCommitFid = liveFid;
@@ -2521,10 +2629,9 @@ namespace Smash4Online::Detail
 			{
 				std::lock_guard lk(g_mtx);
 				allowCustomSizeNow = g_activeSetup.allowCustomMiiSize;
-				if (liveMiiSlotNow < kMaxValidMiiSlots)
-					g_rememberedMiiSlot = liveMiiSlotNow;
-				else if (!IsMiiUiFighter(lockedFid))
-					g_rememberedMiiSlot = kMiiSlotInvalid;
+				g_rememberedMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
+					lockedFid, liveMiiSlotNow, g_rememberedFighterId, g_rememberedMiiSlot,
+					autoDropped ? 0u : g_cssUpdateFrame);
 				remMiiSlotNow = g_rememberedMiiSlot;
 			}
 			PlayerSetup lockedMiiScratch{};
@@ -3205,8 +3312,10 @@ namespace Smash4Online::Detail
 					[](uint8_t prefIdx, const std::string& expName, uint8_t& outIdx,
 					   std::array<uint8_t, 60>& outKc, std::string& outName) noexcept {
 						return LookupSaveDataNameTagEntry(prefIdx, expName, outIdx, outKc, outName);
-					});
+					},
+					ForGloryOnline::Hygiene::kCssNameTagSettleFrame);
 				bool allowCommit = false;
+				bool resyncLockedS4cp = false;
 				{
 					std::lock_guard lk(g_mtx);
 					const State commitState = g_state.load(std::memory_order_acquire);
@@ -3214,14 +3323,30 @@ namespace Smash4Online::Detail
 					              IsInteractiveCssNameTagState(commitState) &&
 					              !g_inPracticeQueue.load(std::memory_order_acquire) &&
 					              !IsCssNameTagTransitionPendingLocked();
-					if (allowCommit && !testOverride && remTag.restoredThisCssVisit)
+					if (ForGloryOnline::Hygiene::ShouldCommitCssNameTagSync(
+					        allowCommit,
+					        testOverride,
+					        remTag.restoredThisCssVisit,
+					        restoredNow,
+					        liveTagIdx,
+					        remTag.idx))
 					{
+						const bool tagChanged =
+							(g_rememberedNameTagIdx != remTag.idx) ||
+							(g_hasRememberedKeyConfig != remTag.hasKeyConfig) ||
+							(g_rememberedNameTag != remTag.nameTag) ||
+							(remTag.hasKeyConfig && g_rememberedKeyConfig != remTag.keyConfig);
 						g_rememberedNameTagIdx = remTag.idx;
 						g_hasRememberedKeyConfig = remTag.hasKeyConfig;
 						g_rememberedKeyConfig = remTag.keyConfig;
 						g_rememberedNameTag = remTag.nameTag;
-						if (restoredNow)
+						if (restoredNow || tagChanged)
 							g_cssMsbtRefreshPending = true;
+						resyncLockedS4cp = ShouldResyncS4cpOnLockedNameTagChange(
+							g_charPickActive,
+							g_pairedRematchState == PairedRematchState::ActiveOnCss,
+							g_charPickMyLocked,
+							tagChanged);
 					}
 				}
 				if (allowCommit)
@@ -3232,6 +3357,32 @@ namespace Smash4Online::Detail
 						WriteLocalCssSlotNameTagUtf16Be(localSlotIdx, remTag.nameTag);
 					}
 					g_restoredNameTagThisCssVisit.store(remTag.restoredThisCssVisit, std::memory_order_release);
+					if (resyncLockedS4cp)
+					{
+						bool lockedHasKc = false;
+						std::array<uint8_t, 60> lockedKc{};
+						std::string lockedTag;
+						SnapshotLocalKeyConfigAndNameTagForMatch(localSlotIdx, /*projectForNetplay=*/true, lockedHasKc, lockedKc, lockedTag);
+#if defined(ENABLE_4GLORY_PLUGIN)
+						lockedTag = smash4_online::filter_synced_custom_nametag(lockedTag);
+#endif
+						bool sendNow = false;
+						{
+							std::lock_guard lk(g_mtx);
+							if (g_charPickMyLocked &&
+							    (g_charPickActive || g_pairedRematchState == PairedRematchState::ActiveOnCss))
+							{
+								const int cpMySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
+								auto& dst = g_activeSetup.players[cpMySlot];
+								dst.hasKeyConfig = lockedHasKc;
+								dst.keyConfig = lockedHasKc ? lockedKc : std::array<uint8_t, 60>{};
+								dst.nametag = lockedTag;
+								sendNow = true;
+							}
+						}
+						if (sendNow)
+							SendS4cpPacket();
+					}
 				}
 			}
 		}
@@ -3347,6 +3498,8 @@ namespace Smash4Online::Detail
 			inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow, false);
 		bool needBannerSync = false;
 		std::vector<BoundLumenText> textsToFlush;
+		bool restoreCustomMiiInGuestNow = false;
+		uint32_t restoreCustomMiiSlotNow = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
 		{
 			std::lock_guard lk(g_mtx);
 			g_localCoinPlaced = coinPlaced;
@@ -3356,10 +3509,20 @@ namespace Smash4Online::Detail
 			{
 				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb0 + 0x18u + 0x40u, 4u))
 					? ReadBE32(sb0 + 0x18u + 0x40u) : 0xFFFFFFFFu;
+				const uint32_t resolvedRemMiiSlot = ForGloryOnline::Hygiene::ResolveObservedCssRememberedMiiSlot(
+					liveFid, liveMiiSlot, g_rememberedFighterId, g_rememberedMiiSlot, cssF);
+				if (liveFid >= 1u && liveFid <= 3u &&
+				    cssF < ForGloryOnline::Hygiene::kCssNameTagSettleFrame &&
+				    resolvedRemMiiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots &&
+				    liveMiiSlot != resolvedRemMiiSlot)
+				{
+					restoreCustomMiiInGuestNow = true;
+					restoreCustomMiiSlotNow = resolvedRemMiiSlot;
+				}
 				g_hasRememberedPick = true;
 				g_rememberedFighterId = liveFid;
 				g_rememberedCostumeId = liveCid;
-				g_rememberedMiiSlot = liveMiiSlot;
+				g_rememberedMiiSlot = resolvedRemMiiSlot;
 			}
 			if (wantBanner != g_cssReadyBannerShown && cssF >= 20u)
 			{
@@ -3372,6 +3535,17 @@ namespace Smash4Online::Detail
 				textsToFlush = g_cssBoundLumenTexts;
 			}
 		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (restoreCustomMiiInGuestNow && localSlotIdx >= 0 && localSlotIdx < 8)
+		{
+			(void)ForGloryOnline::Extensions::RestoreCustomMiiToGuestCssSlot(
+				static_cast<uint32_t>(localSlotIdx),
+				liveFid,
+				restoreCustomMiiSlotNow,
+				GetActiveOnlineCustomMiiSize(),
+				/*injectGuestMiiManager=*/true);
+		}
+#endif
 
 		// Keep decided slots synced when coin is placed
 		if (coinPlaced && sb0 != 0u)

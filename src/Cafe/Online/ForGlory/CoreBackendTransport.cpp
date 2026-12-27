@@ -15,6 +15,32 @@ namespace ForGloryOnline::CoreBackend
 		namespace
 		{
 			NatTraversal::RouteLogTracker g_routeLogTracker;
+			// Leaf mutex strictly protecting the persistent pre-match RelayClient handover pointer.
+			// NEVER hold g_preMatchRelayMtx while calling RelayClient::open/start/close or g_mtx/m_mtx (G8.9).
+			std::mutex g_preMatchRelayMtx;
+			std::shared_ptr<wiiunet::RelayClient> g_persistentPreMatchRelay;
+			uint32_t g_persistentRelayMatchId = 0u;
+			int g_persistentRelayLocalSlot = 0;
+
+			void SendDisconnectBurstOnRelay(const std::shared_ptr<wiiunet::RelayClient>& relay,
+			                                uint32_t matchId,
+			                                int localSlot) noexcept
+			{
+				if (!relay || !relay->is_open())
+					return;
+				std::array<uint8_t, wiiunet::kMaxDatagramBytes> buf{};
+				wiiunet::WirePacket disc{};
+				disc.type = wiiunet::PacketType::kDisconnect;
+				disc.session_id = (matchId != 0u) ? matchId : 1u;
+				disc.sender_slot = static_cast<uint8_t>(std::clamp(localSlot, 0, wiiunet::kMaxPlayers - 1));
+				disc.seq = 0u;
+				disc.ack_frame = -1;
+				size_t len = 0u;
+				if (wiiunet::encode_wire_packet(disc, buf, len, static_cast<uint8_t>(sizeof(wiiunet::smash4::Smash4Pad))) && len > 0u)
+				{
+					(void)relay->send_raw_payload_to_all_peers(buf.data(), len, 3u);
+				}
+			}
 
 			uint32_t ParseIpv4BeString(const std::string& host) noexcept
 			{
@@ -173,8 +199,12 @@ namespace ForGloryOnline::CoreBackend
 		void WiiuNetCoreTransport::CancelPreMatchAsync() noexcept
 		{
 			if (m_asyncConnectState.load(std::memory_order_acquire) == Rollback::PreMatchConnectState::Connecting)
+			{
+				(void)m_adapter.SendDisconnectBurst(3u);
 				m_adapter.RequestStop();
+			}
 			JoinAsyncConnectThread();
+			ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
 			m_asyncConnectState.store(Rollback::PreMatchConnectState::Idle, std::memory_order_release);
 			m_asyncConnectStartMs.store(0ull, std::memory_order_release);
 		}
@@ -325,6 +355,8 @@ namespace ForGloryOnline::CoreBackend
 				(m_cfg.listenPort != 0u) ? m_cfg.listenPort : (portRes ? portRes->Port() : 0u);
 			NatTraversal::GlobalNatTraversal().ApplyToWiiuNetConfig(
 				m_cfg, matchingAssignment, reservedPort, /*releaseProbe6Socket=*/false);
+			m_cfg.backupRelays = BuildBackupRelaysList(SnapshotKnownRelays(), m_cfg.relayHost, m_cfg.relayPort, 2u);
+			m_cfg.preOpenedRouterUs = m_cfg.relayOnly ? 0u : SnapshotLastRouterOpenerUs();
 
 			if (m_cfg.peers.empty() && m_cfg.relayPeerTargets.empty() && m_cfg.relayHost.empty())
 			{
@@ -350,17 +382,36 @@ namespace ForGloryOnline::CoreBackend
 			rcfg.local_slot = std::clamp(ho.localSlot, 0, wiiunet::kMaxPlayers - 1);
 			rcfg.num_players = std::clamp<int>(static_cast<int>(ho.players.size()), 2, wiiunet::kMaxPlayers);
 			rcfg.external_port = ho.localPort;
-			rcfg.direct_prefer_ms = 500u;
+			rcfg.direct_prefer_ms = 3500u;
+			rcfg.punch_timeout_ms = 4000u;
 			rcfg.enable_upnp_natpmp = false;
-			rcfg.enable_qos = false;
-			rcfg.enable_midmatch_upgrade = false;
+			rcfg.enable_qos = !ho.relayOnly;
+			rcfg.enable_midmatch_upgrade = true;
 			rcfg.enable_low_ttl_opener = !ho.relayOnly;
 			rcfg.enable_low_port_punch = !ho.relayOnly;
 			rcfg.enable_port_stride_prediction = !ho.relayOnly;
+			rcfg.pre_opened_router_us = ho.relayOnly ? 0u : SnapshotLastRouterOpenerUs();
+			rcfg.backup_relays = BuildBackupRelaysList(SnapshotKnownRelays(), ho.relayHost, ho.relayPort, 2u);
 
 			Rollback::WiiuNetConfig bindProbeCfg{};
 			bindProbeCfg.relayHost = ho.relayHost;
 			bindProbeCfg.relayPort = ho.relayPort;
+
+			const bool isDirectOrRoom =
+				(ho.mode == BrawlOnlineCore::SearchMode::Direct ||
+				 ho.mode == BrawlOnlineCore::SearchMode::Teams);
+			NatTraversal::ChosenNetplayNetwork chosenVpn{};
+			if (!ho.relayOnly && isDirectOrRoom)
+			{
+				const std::string cidr = SnapshotNetplayNetworkCidr();
+				if (!cidr.empty())
+					chosenVpn = NatTraversal::ParseNetplayNetworkCidr(cidr, SnapshotInternetLocalIpv4Be());
+			}
+
+			NatTraversal::ConnectOrderEndpoint selfEp{};
+			selfEp.localPort = ho.localPort;
+			selfEp.slot = rcfg.local_slot;
+			std::vector<NatTraversal::ConnectOrderEndpoint> remoteEps;
 
 			bool anyDirect = false;
 			bool anyIpv6Peer = false;
@@ -374,6 +425,12 @@ namespace ForGloryOnline::CoreBackend
 							rcfg.mm_observed_port = p.endpointPort;
 						if (rcfg.mm_observed_ipv4_be == 0u && !p.endpointIp.empty())
 							rcfg.mm_observed_ipv4_be = ParseIpv4BeString(p.endpointIp);
+						if (selfEp.peerKey.empty())
+							selfEp.peerKey = !p.connectCode.empty() ? p.connectCode : ("slot:" + std::to_string(p.slot));
+						if (selfEp.observedPort == 0u && p.endpointPort != 0u)
+							selfEp.observedPort = p.endpointPort;
+						if (selfEp.localPort == 0u && p.lanPort != 0u)
+							selfEp.localPort = p.lanPort;
 					}
 					continue;
 				}
@@ -389,6 +446,12 @@ namespace ForGloryOnline::CoreBackend
 					tgt.lan_port = p.lanPort;
 					tgt.ipv6_host = p.endpointIp6;
 					tgt.ipv6_port = p.endpointPort6;
+					if (chosenVpn.Valid() && !tgt.lan_host.empty())
+					{
+						const uint32_t peerLanBe = ParseIpv4BeString(tgt.lan_host);
+						if (chosenVpn.Contains(peerLanBe))
+							tgt.allow_vpn_lan = true;
+					}
 					if (!tgt.ipv6_host.empty() && tgt.ipv6_port != 0u)
 						anyIpv6Peer = true;
 					if ((!tgt.external_host.empty() && tgt.external_port != 0u) ||
@@ -398,6 +461,15 @@ namespace ForGloryOnline::CoreBackend
 						anyDirect = true;
 					}
 					bindProbeCfg.relayPeerTargets.push_back(tgt);
+
+					NatTraversal::ConnectOrderEndpoint rep{};
+					rep.peerKey = !p.connectCode.empty()
+						? p.connectCode
+						: (!p.displayName.empty() ? p.displayName : ("slot:" + std::to_string(p.slot)));
+					rep.observedPort = p.endpointPort;
+					rep.localPort = p.lanPort;
+					rep.slot = p.slot;
+					remoteEps.push_back(std::move(rep));
 				}
 				rcfg.peers.push_back(std::move(tgt));
 			}
@@ -426,10 +498,216 @@ namespace ForGloryOnline::CoreBackend
 				{
 					rcfg.bind_host6 = "::1";
 				}
+
+				PopulatePeerConnectTokens(
+					rcfg.match_id,
+					rcfg.connect_token,
+					rcfg.local_slot,
+					rcfg.num_players,
+					rcfg.mm_observed_ipv4_be,
+					rcfg.mm_observed_port,
+					rcfg.peers,
+					rcfg.peer_connect_tokens);
+
+				const auto dslite = NatTraversal::GlobalNatTraversal().EvaluateDsLite(
+					ho.localPort, rcfg.mm_observed_ipv4_be, rcfg.mm_observed_port);
+				rcfg.carrier_changed_port_dslite = dslite.carrierChangedPortDslite;
+				rcfg.peer_first_wait_ms = NatTraversal::kConnectOrderPeerFirstWaitMs;
+
+				if (selfEp.peerKey.empty())
+					selfEp.peerKey = "slot:" + std::to_string(rcfg.local_slot);
+				const std::string matchIdStr = !ho.matchId.empty()
+					? ho.matchId
+					: std::to_string(rcfg.match_id);
+				(void)NatTraversal::GlobalNatTraversal().ApplyConnectOrderToRelayTargets(
+					rcfg.peers, matchIdStr, selfEp, remoteEps);
 			}
 
-			rcfg.policy = (ho.relayOnly || !anyDirect) ? wiiunet::RelayPolicy::kRelayOnly : wiiunet::RelayPolicy::kAuto;
+			const bool hasRelayEndpoint =
+				(!rcfg.relay_host.empty() && rcfg.relay_port != 0u) || !rcfg.backup_relays.empty();
+			if (ho.relayOnly || !anyDirect)
+				rcfg.policy = wiiunet::RelayPolicy::kRelayOnly;
+			else if (!hasRelayEndpoint)
+				rcfg.policy = wiiunet::RelayPolicy::kDirectOnly;
+			else
+				rcfg.policy = wiiunet::RelayPolicy::kAuto;
 			return rcfg;
+		}
+
+		std::shared_ptr<wiiunet::RelayClient> AcquireOrReusePreMatchRelay(
+			const BrawlOnlineCore::MatchHandover& ho,
+			uint16_t localTransportPort,
+			std::string* outErr)
+		{
+			if (outErr)
+				outErr->clear();
+			const uint32_t matchId = ho.relayRoomId ? ho.relayRoomId : 1u;
+			const int localSlot = std::clamp(ho.localSlot, 0, wiiunet::kMaxPlayers - 1);
+			const int numPlayers = std::clamp<int>(static_cast<int>(ho.players.size()), 2, wiiunet::kMaxPlayers);
+
+			bool anyDirect = false;
+			if (!ho.relayOnly)
+			{
+				for (const auto& p : ho.players)
+				{
+					if (p.isLocal || p.isBot)
+						continue;
+					if ((!p.endpointIp.empty() && p.endpointPort != 0u) ||
+					    (!p.lanIp.empty() && p.lanPort != 0u) ||
+					    (!p.endpointIp6.empty() && p.endpointPort6 != 0u))
+					{
+						anyDirect = true;
+						break;
+					}
+				}
+			}
+			const auto backups = BuildBackupRelaysList(SnapshotKnownRelays(), ho.relayHost, ho.relayPort, 2u);
+			const bool hasRelayEndpoint =
+				(!ho.relayHost.empty() && ho.relayPort != 0u) || !backups.empty();
+			const wiiunet::RelayPolicy expectedPolicy =
+				(ho.relayOnly || !anyDirect)
+					? wiiunet::RelayPolicy::kRelayOnly
+					: (hasRelayEndpoint ? wiiunet::RelayPolicy::kAuto : wiiunet::RelayPolicy::kDirectOnly);
+
+			std::shared_ptr<wiiunet::RelayClient> existing;
+			std::shared_ptr<wiiunet::RelayClient> staleToClose;
+			{
+				std::lock_guard lk(g_preMatchRelayMtx);
+				if (g_persistentPreMatchRelay)
+				{
+					if (g_persistentPreMatchRelay->matches_session(matchId, localSlot, numPlayers, expectedPolicy))
+					{
+						existing = g_persistentPreMatchRelay;
+					}
+					else
+					{
+						staleToClose = std::move(g_persistentPreMatchRelay);
+						g_persistentRelayMatchId = 0u;
+						g_persistentRelayLocalSlot = 0;
+					}
+				}
+			}
+			if (existing)
+			{
+				if (localTransportPort != 0u)
+					existing->set_local_transport_port(localTransportPort);
+				return existing;
+			}
+			if (staleToClose)
+				staleToClose->close();
+
+			NatTraversal::Ipv6HandoverBinding v6Bind{};
+			if (!ho.relayOnly)
+				v6Bind = NatTraversal::GlobalNatTraversal().ReleaseIpv6PortForBind();
+
+			wiiunet::RelayConfig rcfg = BuildPreMatchRelayConfig(ho, v6Bind.externalPort6, v6Bind.bindHost6);
+			if (rcfg.peers.empty())
+			{
+				if (outErr)
+					*outErr = "no remote peers for pre-match relay";
+				return nullptr;
+			}
+
+			auto relay = std::make_shared<wiiunet::RelayClient>();
+			std::string err;
+			bool opened = relay->open(rcfg, err);
+			if (!opened && (rcfg.external_port != 0u || rcfg.external_port6 != 0u))
+			{
+				rcfg.external_port = 0u;
+				rcfg.external_port6 = 0u;
+				err.clear();
+				opened = relay->open(rcfg, err);
+			}
+			if (!opened || !relay->start(err))
+			{
+				relay->close();
+				if (outErr)
+					*outErr = err;
+				return nullptr;
+			}
+			if (localTransportPort != 0u)
+				relay->set_local_transport_port(localTransportPort);
+
+			std::shared_ptr<wiiunet::RelayClient> replaced;
+			{
+				std::lock_guard lk(g_preMatchRelayMtx);
+				replaced = std::move(g_persistentPreMatchRelay);
+				g_persistentPreMatchRelay = relay;
+				g_persistentRelayMatchId = rcfg.match_id;
+				g_persistentRelayLocalSlot = rcfg.local_slot;
+			}
+			if (replaced)
+				replaced->close();
+			return relay;
+		}
+
+		void DetachPreMatchRelayPhase(const std::shared_ptr<wiiunet::RelayClient>& relay) noexcept
+		{
+			if (!relay)
+				return;
+			relay->detach_local_transport(/*clear_early_inbound=*/true);
+		}
+
+		bool HasPersistentPreMatchRelayForSession(uint32_t matchId,
+		                                          int localSlot,
+		                                          int numPlayers,
+		                                          wiiunet::RelayPolicy policy) noexcept
+		{
+			std::lock_guard lk(g_preMatchRelayMtx);
+			return g_persistentPreMatchRelay &&
+			       g_persistentPreMatchRelay->matches_session(matchId, localSlot, numPlayers, policy);
+		}
+
+		std::shared_ptr<wiiunet::RelayClient> TakePersistentPreMatchRelay(
+			uint32_t matchId,
+			int localSlot,
+			int numPlayers,
+			wiiunet::RelayPolicy policy) noexcept
+		{
+			std::shared_ptr<wiiunet::RelayClient> adopted;
+			std::shared_ptr<wiiunet::RelayClient> stale;
+			{
+				std::lock_guard lk(g_preMatchRelayMtx);
+				if (!g_persistentPreMatchRelay)
+					return nullptr;
+				if (g_persistentPreMatchRelay->matches_session(matchId, localSlot, numPlayers, policy))
+				{
+					adopted = std::move(g_persistentPreMatchRelay);
+				}
+				else
+				{
+					stale = std::move(g_persistentPreMatchRelay);
+				}
+				g_persistentRelayMatchId = 0u;
+				g_persistentRelayLocalSlot = 0;
+			}
+			if (stale)
+				stale->close();
+			return adopted;
+		}
+
+		void ClosePersistentPreMatchRelay(bool sendDisconnectBurst,
+		                                  uint32_t matchId,
+		                                  int localSlot) noexcept
+		{
+			std::shared_ptr<wiiunet::RelayClient> toClose;
+			uint32_t savedMatchId = matchId;
+			int savedLocalSlot = localSlot;
+			{
+				std::lock_guard lk(g_preMatchRelayMtx);
+				toClose = std::move(g_persistentPreMatchRelay);
+				if (savedMatchId == 0u)
+					savedMatchId = g_persistentRelayMatchId;
+				if (savedLocalSlot == 0)
+					savedLocalSlot = g_persistentRelayLocalSlot;
+				g_persistentRelayMatchId = 0u;
+				g_persistentRelayLocalSlot = 0;
+			}
+			if (!toClose)
+				return;
+			if (sendDisconnectBurst)
+				SendDisconnectBurstOnRelay(toClose, savedMatchId, savedLocalSlot);
+			toClose->close();
 		}
 
 		bool WiiuNetCoreTransport::ConfigureFromHandover(const BrawlOnlineCore::MatchHandover& ho,
@@ -492,10 +770,21 @@ namespace ForGloryOnline::CoreBackend
 				m_cfg.relayRoomId = (ho.relayRoomId != 0u) ? ho.relayRoomId : m_cfg.sessionId;
 				if (!ho.relayOnly)
 				{
+					const bool isDirectOrRoom =
+						(ho.mode == BrawlOnlineCore::SearchMode::Direct ||
+						 ho.mode == BrawlOnlineCore::SearchMode::Teams);
+					NatTraversal::ChosenNetplayNetwork chosenVpn{};
+					if (isDirectOrRoom)
+					{
+						const std::string cidr = SnapshotNetplayNetworkCidr();
+						if (!cidr.empty())
+							chosenVpn = NatTraversal::ParseNetplayNetworkCidr(cidr, SnapshotInternetLocalIpv4Be());
+					}
 					NatTraversal::ConnectOrderEndpoint selfEp{};
 					selfEp.peerKey = m_cfg.localPeerKey;
 					selfEp.localPort = m_cfg.listenPort;
 					selfEp.observedPort = m_cfg.mmObservedPort;
+					selfEp.slot = m_cfg.localSlot;
 					std::vector<NatTraversal::ConnectOrderEndpoint> remoteEps;
 					for (const auto& p : ho.players)
 					{
@@ -523,6 +812,8 @@ namespace ForGloryOnline::CoreBackend
 						{
 							tgt.lan_host = p.lanIp;
 							tgt.lan_port = p.lanPort;
+							if (chosenVpn.Valid() && chosenVpn.Contains(ParseIpv4BeString(p.lanIp)))
+								tgt.allow_vpn_lan = true;
 						}
 						if (!p.endpointIp6.empty() && p.endpointPort6 != 0u)
 						{
@@ -535,6 +826,7 @@ namespace ForGloryOnline::CoreBackend
 							: (!p.displayName.empty() ? p.displayName : ("slot:" + std::to_string(p.slot)));
 						rep.observedPort = p.endpointPort;
 						rep.localPort = p.lanPort;
+						rep.slot = p.slot;
 						if (p.slot >= 0 && p.slot < wiiunet::kMaxPlayers)
 							m_remotePeerKeys[static_cast<size_t>(p.slot)] = rep.peerKey;
 						remoteEps.push_back(std::move(rep));
@@ -550,8 +842,20 @@ namespace ForGloryOnline::CoreBackend
 							: nullptr;
 					NatTraversal::GlobalNatTraversal().ApplyToWiiuNetConfig(
 						m_cfg, matchingAssignment, effPort, /*releaseProbe6Socket=*/false);
+					const uint64_t effBaseTok = (m_cfg.connectToken != 0u) ? m_cfg.connectToken : m_cfg.relayToken;
+					PopulatePeerConnectTokens(
+						m_cfg.relayRoomId ? m_cfg.relayRoomId : m_cfg.sessionId,
+						effBaseTok,
+						m_cfg.localSlot,
+						m_cfg.numPlayers,
+						m_cfg.mmObservedIpv4Be,
+						m_cfg.mmObservedPort,
+						m_cfg.relayPeerTargets,
+						m_cfg.peerConnectTokens);
 					(void)NatTraversal::GlobalNatTraversal().ApplyConnectOrderToWiiuNetConfig(
 						m_cfg, m_cfg.matchIdStr, selfEp, remoteEps);
+					m_cfg.backupRelays = BuildBackupRelaysList(SnapshotKnownRelays(), m_cfg.relayHost, m_cfg.relayPort, 2u);
+					m_cfg.preOpenedRouterUs = SnapshotLastRouterOpenerUs();
 				}
 			}
 			return ok;
@@ -612,12 +916,20 @@ namespace ForGloryOnline::CoreBackend
 				}
 				if (!m_cfg.relayOnly)
 				{
-					const auto v6Bind = NatTraversal::GlobalNatTraversal().ReleaseIpv6PortForBind();
-					if (v6Bind.externalPort6 != 0u)
+					const uint32_t expectedMatchId = m_cfg.relayRoomId ? m_cfg.relayRoomId : m_cfg.sessionId;
+					const bool hasRelayEp = (!m_cfg.relayHost.empty() && m_cfg.relayPort != 0u);
+					const wiiunet::RelayPolicy expectedPol =
+						hasRelayEp ? wiiunet::RelayPolicy::kAuto : wiiunet::RelayPolicy::kDirectOnly;
+					if (!HasPersistentPreMatchRelayForSession(
+					        expectedMatchId, m_cfg.localSlot, m_cfg.numPlayers, expectedPol))
 					{
-						m_cfg.externalPort6 = v6Bind.externalPort6;
-						if (m_cfg.bindHost6.empty())
-							m_cfg.bindHost6 = v6Bind.bindHost6;
+						const auto v6Bind = NatTraversal::GlobalNatTraversal().ReleaseIpv6PortForBind();
+						if (v6Bind.externalPort6 != 0u)
+						{
+							m_cfg.externalPort6 = v6Bind.externalPort6;
+							if (m_cfg.bindHost6.empty())
+								m_cfg.bindHost6 = v6Bind.bindHost6;
+						}
 					}
 					if (m_cfg.mmObservedPort != 0u && m_cfg.listenPort != 0u)
 					{
@@ -634,6 +946,44 @@ namespace ForGloryOnline::CoreBackend
 				m_connectOutcomeRecorded = false;
 				cfgCopy = m_cfg;
 				cfgCopy.handshakeTimeoutMs = static_cast<uint32_t>(std::clamp<uint64_t>(timeoutMs, 200u, 30000u));
+			}
+			{
+				const uint32_t expectedMatchId = cfgCopy.relayRoomId ? cfgCopy.relayRoomId : cfgCopy.sessionId;
+				const bool hasRelayEp =
+					(!cfgCopy.relayHost.empty() && cfgCopy.relayPort != 0u) || !cfgCopy.backupRelays.empty();
+				bool hasAnyDirect = false;
+				if (!cfgCopy.relayOnly)
+				{
+					for (const auto& t : cfgCopy.relayPeerTargets)
+					{
+						if (t.slot == cfgCopy.localSlot)
+							continue;
+						if ((!t.external_host.empty() && t.external_port != 0u) ||
+						    (!t.lan_host.empty() && t.lan_port != 0u) ||
+						    (!t.ipv6_host.empty() && t.ipv6_port != 0u))
+						{
+							hasAnyDirect = true;
+							break;
+						}
+					}
+					if (!hasAnyDirect)
+					{
+						for (const auto& ep : cfgCopy.peers)
+						{
+							if (ep.slot != cfgCopy.localSlot && !ep.host.empty() && ep.port != 0u)
+							{
+								hasAnyDirect = true;
+								break;
+							}
+						}
+					}
+				}
+				const wiiunet::RelayPolicy expectedPol =
+					(cfgCopy.relayOnly || !hasAnyDirect)
+						? wiiunet::RelayPolicy::kRelayOnly
+						: (hasRelayEp ? wiiunet::RelayPolicy::kAuto : wiiunet::RelayPolicy::kDirectOnly);
+				cfgCopy.adoptedRelay = TakePersistentPreMatchRelay(
+					expectedMatchId, cfgCopy.localSlot, cfgCopy.numPlayers, expectedPol);
 			}
 			if (cfgCopy.peerFirstHoldback && !cfgCopy.relayOnly)
 			{
@@ -661,7 +1011,7 @@ namespace ForGloryOnline::CoreBackend
 			const float preMatchRtt = m_adapter.MeasurePreMatchRttAndJitterMs(preMatchRttWaitMs, preMatchJitter);
 			if (m_adapter.IsAttemptCanceled(attemptGen))
 			{
-				m_adapter.Shutdown(/*sendDisconnectBurst=*/false);
+				m_adapter.Shutdown(/*sendDisconnectBurst=*/true);
 				EmitLog("WiiuNet pre-match connect canceled during RTT probe");
 				return false;
 			}
@@ -759,7 +1109,7 @@ namespace ForGloryOnline::CoreBackend
 			}
 			if (m_adapter.IsAttemptCanceled(attemptGen))
 			{
-				m_adapter.Shutdown(/*sendDisconnectBurst=*/false);
+				m_adapter.Shutdown(/*sendDisconnectBurst=*/true);
 				return false;
 			}
 			m_adapter.PublishSessionReady();
@@ -848,19 +1198,39 @@ namespace ForGloryOnline::CoreBackend
 			if (rec.hasDigest && rec.frame == di.frame)
 			{
 				const auto& d = rec.digest;
-				std::snprintf(
-					buf, sizeof(buf),
-					"[WiiuNet] DESYNC DETECTED frame=%d peer=%d localHash=0x%016llx remoteHash=0x%016llx "
-					"localCrc=0x%08x remoteCrc=0x%08x rng=0x%08x glob=0x%08x slots=%u mask=0x%02x "
-					"f0=0x%08x f1=0x%08x f2=0x%08x f3=0x%08x",
-					di.frame, di.peer_slot,
-					static_cast<unsigned long long>(di.local_hash),
-					static_cast<unsigned long long>(di.remote_hash),
-					di.local_gameplay_crc, di.remote_gameplay_crc,
-					d.rng_crc, d.global_crc,
-					static_cast<unsigned>(d.slot_count),
-					static_cast<unsigned>(d.active_fighter_mask),
-					d.fighters_crc[0], d.fighters_crc[1], d.fighters_crc[2], d.fighters_crc[3]);
+				if ((d.active_fighter_mask & 0xF0u) != 0u)
+				{
+					std::snprintf(
+						buf, sizeof(buf),
+						"[WiiuNet] DESYNC DETECTED frame=%d peer=%d localHash=0x%016llx remoteHash=0x%016llx "
+						"localCrc=0x%08x remoteCrc=0x%08x rng=0x%08x glob=0x%08x slots=%u mask=0x%02x "
+						"f0=0x%08x f1=0x%08x f2=0x%08x f3=0x%08x f4=0x%08x f5=0x%08x f6=0x%08x f7=0x%08x",
+						di.frame, di.peer_slot,
+						static_cast<unsigned long long>(di.local_hash),
+						static_cast<unsigned long long>(di.remote_hash),
+						di.local_gameplay_crc, di.remote_gameplay_crc,
+						d.rng_crc, d.global_crc,
+						static_cast<unsigned>(d.slot_count),
+						static_cast<unsigned>(d.active_fighter_mask),
+						d.fighters_crc[0], d.fighters_crc[1], d.fighters_crc[2], d.fighters_crc[3],
+						d.fighters_crc[4], d.fighters_crc[5], d.fighters_crc[6], d.fighters_crc[7]);
+				}
+				else
+				{
+					std::snprintf(
+						buf, sizeof(buf),
+						"[WiiuNet] DESYNC DETECTED frame=%d peer=%d localHash=0x%016llx remoteHash=0x%016llx "
+						"localCrc=0x%08x remoteCrc=0x%08x rng=0x%08x glob=0x%08x slots=%u mask=0x%02x "
+						"f0=0x%08x f1=0x%08x f2=0x%08x f3=0x%08x",
+						di.frame, di.peer_slot,
+						static_cast<unsigned long long>(di.local_hash),
+						static_cast<unsigned long long>(di.remote_hash),
+						di.local_gameplay_crc, di.remote_gameplay_crc,
+						d.rng_crc, d.global_crc,
+						static_cast<unsigned>(d.slot_count),
+						static_cast<unsigned>(d.active_fighter_mask),
+						d.fighters_crc[0], d.fighters_crc[1], d.fighters_crc[2], d.fighters_crc[3]);
+				}
 			}
 			else
 			{
@@ -929,6 +1299,10 @@ namespace ForGloryOnline::CoreBackend
 			ResetChecksumRing();
 			{
 				std::lock_guard lk(m_mtx);
+				RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
+				m_connectOutcomeRecorded = false;
+				m_connectAttemptStartMs = MonotonicNowMs();
+				m_directConnectSucceededMask = 0u;
 				const float liveRtt = SampleLivePeerRttMsLocked();
 				const float liveJitter = SampleLivePeerJitterMsLocked();
 				const float finalRtt = (liveRtt > 0.0f && std::isfinite(liveRtt)) ? liveRtt : m_lastMeasuredPeerRttMs;
@@ -1153,6 +1527,10 @@ namespace ForGloryOnline::CoreBackend
 			float logRtt = 0.0f;
 			{
 				std::lock_guard lk(m_mtx);
+				RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
+				m_connectOutcomeRecorded = false;
+				m_connectAttemptStartMs = MonotonicNowMs();
+				m_directConnectSucceededMask = 0u;
 				const float liveRtt = SampleLivePeerRttMsLocked();
 				const float liveJitter = SampleLivePeerJitterMsLocked();
 				const bool linkHealthyNow = !m_adapter.IsDisconnected() && !m_adapter.Desync().detected;
@@ -1581,8 +1959,12 @@ namespace ForGloryOnline::CoreBackend
 				out.localDigestGameplayCrc = rec.gameplayCrc;
 				out.localRngCrc = rec.digest.rng_crc;
 				out.localGlobalCrc = rec.digest.global_crc;
-				for (size_t i = 0u; i < 4u; ++i)
+				for (size_t i = 0u; i < 8u; ++i)
+				{
 					out.localFighterCrcs[i] = rec.digest.fighters_crc[i];
+					out.localFighterSubCrc16[i] = rec.digest.fighter_sub_crc16[i];
+				}
+				out.hasLocalFighterSubFields = true;
 				out.localSlotCount = rec.digest.slot_count;
 				out.localActiveFighterMask = rec.digest.active_fighter_mask;
 				return true;

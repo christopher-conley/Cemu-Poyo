@@ -21,6 +21,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#if defined(__linux__) || defined(__APPLE__)
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/time.h>
@@ -541,6 +545,23 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
     }
     ensure_wsa();
 
+    uint32_t default_gw_be = 0u;
+    uint32_t local_toward_gw_be = 0u;
+    std::vector<uint32_t> iface_plan;
+    if (!allow_loopback_test) {
+        (void)detect_default_gateway_ipv4(default_gw_be);
+        if (!is_allowed_igd_ipv4_addr(default_gw_be)) {
+            default_gw_be = 0u;
+        }
+        if (default_gw_be != 0u) {
+            local_toward_gw_be = detect_local_ipv4_toward(default_gw_be);
+            if (is_loopback_ipv4_addr(local_toward_gw_be)) {
+                local_toward_gw_be = 0u;
+            }
+        }
+        iface_plan = build_upnp_ssdp_interface_plan(local_toward_gw_be, enumerate_rfc1918_ipv4_interfaces());
+    }
+
     UdpSock s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == kBadSock) return false;
     disable_connreset(s);
@@ -566,21 +587,53 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
         inet_pton(AF_INET, "239.255.255.250", &mcast.sin_addr);
     }
 
-    for (const char* st : kUpnpSsdpSearchTargets) {
-        if (aborted(abort_flag)) {
+    auto send_msearch_burst = [&](uint32_t mcast_iface_be) -> bool {
+        if (!allow_loopback_test && mcast_iface_be != 0u) {
+            (void)set_ipv4_multicast_interface(static_cast<uintptr_t>(s), mcast_iface_be);
+        }
+        for (const char* st : kUpnpSsdpSearchTargets) {
+            if (aborted(abort_flag)) return false;
+            const std::string req = build_ssdp_msearch(st, 1);
+            sendto(s, req.data(), static_cast<int>(req.size()), kSendNoSigPipeFlags,
+                   reinterpret_cast<const sockaddr*>(&mcast), sizeof(mcast));
+        }
+        return true;
+    };
+
+    bool fallback_sent = false;
+    uint64_t fallback_due_us = 0u;
+    if (allow_loopback_test) {
+        if (!send_msearch_burst(0u)) {
             close_sock(s);
             return false;
         }
-        const std::string req = build_ssdp_msearch(st, 1);
-        sendto(s, req.data(), static_cast<int>(req.size()), kSendNoSigPipeFlags,
-               reinterpret_cast<const sockaddr*>(&mcast), sizeof(mcast));
-    }
-
-    uint32_t default_gw_be = 0u;
-    if (!allow_loopback_test) {
-        (void)detect_default_gateway_ipv4(default_gw_be);
-        if (!is_allowed_igd_ipv4_addr(default_gw_be)) {
-            default_gw_be = 0u;
+    } else if (!iface_plan.empty()) {
+        if (local_toward_gw_be != 0u) {
+            // Send first on the gateway-facing local IPv4 interface via IP_MULTICAST_IF.
+            if (!send_msearch_burst(iface_plan[0])) {
+                close_sock(s);
+                return false;
+            }
+            if (iface_plan.size() > 1u) {
+                fallback_due_us = steady_now_us() + 350'000ull;
+            } else {
+                fallback_sent = true;
+            }
+        } else {
+            // Default gateway unavailable or non-RFC1918 (e.g. VPN tunnel): probe every active LAN NIC.
+            fallback_sent = true;
+            for (uint32_t iface_be : iface_plan) {
+                if (!send_msearch_burst(iface_be)) {
+                    close_sock(s);
+                    return false;
+                }
+            }
+        }
+    } else {
+        fallback_sent = true;
+        if (!send_msearch_burst(0u)) {
+            close_sock(s);
+            return false;
         }
     }
 
@@ -590,6 +643,16 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
 
     while (steady_now_us() < deadline_us && !aborted(abort_flag)) {
         const uint64_t now = steady_now_us();
+        if (!allow_loopback_test && !fallback_sent && iface_plan.size() > 1u &&
+            fallback_due_us != 0u && now >= fallback_due_us) {
+            fallback_sent = true;
+            for (size_t i = 1u; i < iface_plan.size(); ++i) {
+                if (!send_msearch_burst(iface_plan[i])) {
+                    close_sock(s);
+                    return false;
+                }
+            }
+        }
         const uint32_t rem_ms = static_cast<uint32_t>(std::max<uint64_t>(1ull, (deadline_us - now) / 1000ull));
         const uint32_t slice_ms = abort_flag ? std::min<uint32_t>(rem_ms, 10u) : std::min<uint32_t>(rem_ms, 30u);
         if (!wait_socket_ready(s, /*for_write=*/false, slice_ms)) {
@@ -600,17 +663,19 @@ bool upnp_discover_igd_internal(IgdServiceInfo& out_service,
         const int n = static_cast<int>(recvfrom(s, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &flen));
         if (n <= 0) continue;
 
-        // Pin SSDP responder to RFC1918 LAN and the detected default gateway subnet.
+        // Pin SSDP responder to RFC1918 LAN and the detected default gateway (or fallback LAN NIC) subnet.
         const uint32_t sender_ip_be = from.sin_addr.s_addr;
         if (allow_loopback_test) {
             if (sender_ip_be != ssdp_dst_ipv4_be || !is_loopback_ipv4_addr(sender_ip_be)) continue;
         } else {
             if (!is_allowed_igd_ipv4_addr(sender_ip_be)) continue;
-            if (default_gw_be != 0u) {
-                if (sender_ip_be != default_gw_be && !same_ipv4_slash24(sender_ip_be, default_gw_be)) {
+            const bool matches_default_gw =
+                (default_gw_be != 0u) &&
+                (sender_ip_be == default_gw_be || same_ipv4_slash24(sender_ip_be, default_gw_be));
+            if (!matches_default_gw) {
+                if (default_gw_be != 0u && !fallback_sent) {
                     continue;
                 }
-            } else {
                 const uint32_t local_toward_be = detect_local_ipv4_toward(sender_ip_be);
                 if (local_toward_be == 0u || !same_ipv4_slash24(sender_ip_be, local_toward_be)) {
                     continue;
@@ -1549,6 +1614,98 @@ bool decode_pcp_map_udp_response(const uint8_t* data,
     return true;
 }
 
+bool set_ipv4_multicast_interface(uintptr_t native_sock, uint32_t local_ipv4_be) {
+    const UdpSock sock = static_cast<UdpSock>(native_sock);
+    if (sock == kBadSock || local_ipv4_be == 0u || is_loopback_ipv4_addr(local_ipv4_be)) {
+        return false;
+    }
+    in_addr mif{};
+    mif.s_addr = local_ipv4_be;
+    return setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF,
+                      reinterpret_cast<const char*>(&mif), sizeof(mif)) == 0;
+}
+
+std::vector<uint32_t> enumerate_rfc1918_ipv4_interfaces() {
+    std::vector<uint32_t> out;
+    auto push_unique = [&](uint32_t ip_be) {
+        if (!is_rfc1918_lan_ipv4_addr(ip_be)) return;
+        if (std::find(out.begin(), out.end(), ip_be) == out.end()) {
+            out.push_back(ip_be);
+        }
+    };
+#ifdef _WIN32
+    struct MibIpAddrRowMin {
+        DWORD dwAddr;
+        DWORD dwIndex;
+        DWORD dwMask;
+        DWORD dwBCastAddr;
+        DWORD dwReasmSize;
+        unsigned short unused1;
+        unsigned short wType;
+    };
+    using GetIpAddrTableFn = DWORD(WINAPI*)(void*, ULONG*, BOOL);
+    static GetIpAddrTableFn p_get_ip_addr_table = []() -> GetIpAddrTableFn {
+        HMODULE mod = LoadLibraryExW(L"iphlpapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!mod) return nullptr;
+        return reinterpret_cast<GetIpAddrTableFn>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "GetIpAddrTable")));
+    }();
+    if (!p_get_ip_addr_table) return out;
+    ULONG sz = 0u;
+    if (p_get_ip_addr_table(nullptr, &sz, FALSE) != ERROR_INSUFFICIENT_BUFFER ||
+        sz < sizeof(DWORD) || sz > (1024u * 1024u)) {
+        return out;
+    }
+    std::vector<uint8_t> buf(sz, 0u);
+    if (p_get_ip_addr_table(buf.data(), &sz, FALSE) != NO_ERROR) {
+        return out;
+    }
+    DWORD count = 0u;
+    std::memcpy(&count, buf.data(), sizeof(count));
+    const size_t max_rows = (buf.size() - sizeof(DWORD)) / sizeof(MibIpAddrRowMin);
+    const size_t rows = std::min<size_t>(static_cast<size_t>(count), max_rows);
+    for (size_t i = 0u; i < rows; ++i) {
+        MibIpAddrRowMin row{};
+        std::memcpy(&row, buf.data() + sizeof(DWORD) + i * sizeof(MibIpAddrRowMin), sizeof(row));
+        // Skip deleted (0x0040) or disconnected (0x0008) interfaces.
+        if ((row.wType & 0x0048u) != 0u) continue;
+        push_unique(static_cast<uint32_t>(row.dwAddr));
+    }
+#elif defined(__linux__) || defined(__APPLE__)
+    ifaddrs* ifa = nullptr;
+    if (getifaddrs(&ifa) == 0 && ifa) {
+        for (const ifaddrs* cur = ifa; cur; cur = cur->ifa_next) {
+            if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET) continue;
+            if ((cur->ifa_flags & IFF_UP) == 0u || (cur->ifa_flags & IFF_LOOPBACK) != 0u) continue;
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ifa_addr);
+            push_unique(sin->sin_addr.s_addr);
+        }
+        freeifaddrs(ifa);
+    }
+#endif
+    return out;
+}
+
+std::vector<uint32_t> build_upnp_ssdp_interface_plan(uint32_t local_toward_gw_be,
+                                                     const std::vector<uint32_t>& active_rfc1918_be) {
+    std::vector<uint32_t> plan;
+    auto push_unique = [&](uint32_t ip_be) {
+        if (ip_be == 0u || is_loopback_ipv4_addr(ip_be)) return;
+        if (std::find(plan.begin(), plan.end(), ip_be) == plan.end()) {
+            plan.push_back(ip_be);
+        }
+    };
+    if (is_valid_unicast_ipv4_addr(local_toward_gw_be) && !is_loopback_ipv4_addr(local_toward_gw_be)) {
+        push_unique(local_toward_gw_be);
+    }
+    for (uint32_t ip_be : active_rfc1918_be) {
+        if (is_rfc1918_lan_ipv4_addr(ip_be)) {
+            push_unique(ip_be);
+        }
+    }
+    return plan;
+}
+
 bool detect_default_gateway_ipv4(uint32_t& out_gateway_ipv4_be) {
     out_gateway_ipv4_be = 0u;
 #ifdef _WIN32
@@ -1651,12 +1808,83 @@ bool pcp_map_udp(uint32_t gateway_ipv4_be,
 
 namespace {
 
+// Quick bounded liveness probe of gateway UDP port 5351 (RFC 6886 NAT-PMP / RFC 6887 PCP).
+// Aborts immediately on ICMP Port Unreachable or returns true on any valid reply >= 4 bytes.
+bool probe_port5351_alive_internal(uint32_t gateway_ipv4_be,
+                                   uint32_t local_ipv4_be,
+                                   const std::atomic<bool>* abort_flag) {
+    if (gateway_ipv4_be == 0u || is_loopback_ipv4_addr(gateway_ipv4_be) || aborted(abort_flag)) {
+        return false;
+    }
+    ensure_wsa();
+    UdpSock s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == kBadSock) return false;
+    disable_sigpipe(s);
+    set_nonblocking(s);
+
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(kNatPmpPort);
+    to.sin_addr.s_addr = gateway_ipv4_be;
+    if (connect(s, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) != 0) {
+        close_sock(s);
+        return false;
+    }
+
+    const std::array<uint8_t, 2> natpmp_req = encode_natpmp_external_address_request();
+    std::array<uint8_t, 24> pcp_announce{};
+    pcp_announce[0] = kPcpVersion;
+    pcp_announce[1] = 0u; // PCP ANNOUNCE opcode (RFC 6887 Section 14.1)
+    if (local_ipv4_be != 0u) {
+        pcp_announce[18] = 0xFFu;
+        pcp_announce[19] = 0xFFu;
+        std::memcpy(pcp_announce.data() + 20u, &local_ipv4_be, 4u);
+    }
+
+    uint32_t wait_ms = 150u;
+    for (int t = 0; t < 2 && !aborted(abort_flag); ++t, wait_ms = 250u) {
+        if (send(s, reinterpret_cast<const char*>(natpmp_req.data()),
+                 static_cast<int>(natpmp_req.size()), kSendNoSigPipeFlags) < 0) {
+            break;
+        }
+        if (local_ipv4_be != 0u) {
+            (void)send(s, reinterpret_cast<const char*>(pcp_announce.data()),
+                       static_cast<int>(pcp_announce.size()), kSendNoSigPipeFlags);
+        }
+        const uint64_t deadline_us = steady_now_us() + uint64_t(wait_ms) * 1000ull;
+        while (!aborted(abort_flag)) {
+            const uint64_t now = steady_now_us();
+            if (now >= deadline_us) break;
+            const uint32_t rem_ms = static_cast<uint32_t>(std::max<uint64_t>(1ull, (deadline_us - now) / 1000ull));
+            const uint32_t slice_ms = abort_flag ? std::min<uint32_t>(rem_ms, 10u) : rem_ms;
+            if (!wait_socket_ready(s, /*for_write=*/false, slice_ms)) continue;
+            std::array<uint8_t, 64> buf{};
+            const int n = static_cast<int>(recv(s, reinterpret_cast<char*>(buf.data()),
+                                                static_cast<int>(buf.size()), 0));
+            if (n < 0) {
+                if (sock_err_refused(last_sock_err())) {
+                    close_sock(s);
+                    return false;
+                }
+                continue;
+            }
+            if (n >= 4 && (buf[0] == kNatPmpVersion || buf[0] == kPcpVersion)) {
+                close_sock(s);
+                return true;
+            }
+        }
+    }
+    close_sock(s);
+    return false;
+}
+
 struct SharedBootDiscoveryCache {
     std::mutex mutex;
     std::condition_variable cv;
     bool started = false;
     bool done = false;
     bool igd_ok = false;
+    bool port5351_alive = false;
     bool router_has_no_ipv4 = false;
     IgdServiceInfo igd{};
     std::string lan_ip;
@@ -1691,6 +1919,7 @@ struct NatPortMapper::Impl {
     bool boot_started = false;
     bool boot_done = false;
     bool cached_igd_ok = false;
+    bool cached_port5351_alive = false;
     bool cached_router_has_no_ipv4 = false;
     IgdServiceInfo cached_igd{};
     std::string cached_lan_ip;
@@ -1736,6 +1965,7 @@ void NatPortMapper::start_boot_discovery_async() {
         if (sc.done) {
             std::lock_guard lock(impl_->mutex);
             impl_->cached_igd_ok = sc.igd_ok;
+            impl_->cached_port5351_alive = sc.port5351_alive;
             impl_->cached_router_has_no_ipv4 = sc.router_has_no_ipv4;
             impl_->cached_igd = sc.igd;
             impl_->cached_lan_ip = sc.lan_ip;
@@ -1769,15 +1999,18 @@ void NatPortMapper::start_boot_discovery_async() {
         });
         uint32_t gw_be = 0u;
         uint32_t local_be = 0u;
+        bool port5351_alive = false;
         if (!impl_->boot_stop_requested.load(std::memory_order_acquire) &&
             detect_default_gateway_ipv4(gw_be) && gw_be != 0u && !is_loopback_ipv4_addr(gw_be)) {
             local_be = detect_local_ipv4_toward(gw_be);
+            port5351_alive = probe_port5351_alive_internal(gw_be, local_be, &impl_->boot_stop_requested);
         }
         if (upnp_probe.joinable()) upnp_probe.join();
         if (!impl_->boot_stop_requested.load(std::memory_order_acquire)) {
             auto& sc = *sc_ref;
             std::lock_guard slock(sc.mutex);
             sc.igd_ok = igd_ok;
+            sc.port5351_alive = port5351_alive;
             sc.router_has_no_ipv4 = router_has_no_ipv4;
             sc.igd = igd;
             sc.lan_ip = lan_ip;
@@ -1789,6 +2022,7 @@ void NatPortMapper::start_boot_discovery_async() {
         {
             std::lock_guard lock(impl_->mutex);
             impl_->cached_igd_ok = igd_ok;
+            impl_->cached_port5351_alive = port5351_alive;
             impl_->cached_router_has_no_ipv4 = router_has_no_ipv4;
             impl_->cached_igd = std::move(igd);
             impl_->cached_lan_ip = std::move(lan_ip);
@@ -1811,6 +2045,50 @@ bool NatPortMapper::boot_discovery_done() const {
     return sc.done;
 }
 
+bool NatPortMapper::boot_confirmed_no_mapper() const {
+    if (!impl_) return false;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->used_test_overrides) return false;
+        if (impl_->boot_done) {
+            return !impl_->cached_igd_ok && !impl_->cached_port5351_alive;
+        }
+    }
+    auto& sc = shared_boot_cache();
+    std::lock_guard slock(sc.mutex);
+    return sc.done && !sc.igd_ok && !sc.port5351_alive;
+}
+
+void NatPortMapper::reset_shared_boot_cache_for_test() {
+    auto& sc = shared_boot_cache();
+    std::lock_guard slock(sc.mutex);
+    sc.started = false;
+    sc.done = false;
+    sc.igd_ok = false;
+    sc.port5351_alive = false;
+    sc.router_has_no_ipv4 = false;
+    sc.igd = IgdServiceInfo{};
+    sc.lan_ip.clear();
+    sc.gw_be = 0u;
+    sc.local_ip_be = 0u;
+    sc.cv.notify_all();
+}
+
+void NatPortMapper::set_shared_boot_cache_no_mapper_for_test(bool no_mapper) {
+    auto& sc = shared_boot_cache();
+    std::lock_guard slock(sc.mutex);
+    sc.started = true;
+    sc.done = true;
+    sc.igd_ok = !no_mapper;
+    sc.port5351_alive = !no_mapper;
+    sc.router_has_no_ipv4 = false;
+    sc.igd = IgdServiceInfo{};
+    sc.lan_ip.clear();
+    sc.gw_be = 0u;
+    sc.local_ip_be = 0u;
+    sc.cv.notify_all();
+}
+
 void NatPortMapper::map_udp_port_async(uint16_t internal_port,
                                        uint32_t target_ipv4_be,
                                        bool relay_only,
@@ -1824,12 +2102,22 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
         return;
     }
 
+    if (boot_confirmed_no_mapper()) {
+        std::lock_guard lock(impl_->mutex);
+        impl_->status = NatMappingStatus{};
+        impl_->status.internal_port = internal_port;
+        impl_->status.discovery_done = true;
+        impl_->cv.notify_all();
+        return;
+    }
+
     impl_->stop_requested.store(false, std::memory_order_release);
     impl_->race_abort.store(false, std::memory_order_release);
     {
         std::lock_guard lock(impl_->mutex);
         impl_->status = NatMappingStatus{};
         impl_->status.internal_port = internal_port;
+        impl_->used_test_overrides = false;
     }
 
     impl_->worker = std::thread([this, internal_port, lease_s] {
@@ -1886,7 +2174,9 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
         };
 
         // Snapshot any instance or process-wide boot pre-discovery cache.
+        bool boot_checked = false;
         bool have_cached_igd = false;
+        bool cached_port5351 = false;
         bool cached_no_ipv4 = false;
         IgdServiceInfo cached_igd{};
         std::string cached_lan_ip;
@@ -1895,7 +2185,9 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
         {
             std::lock_guard lock(impl_->mutex);
             if (impl_->boot_done) {
+                boot_checked = true;
                 have_cached_igd = impl_->cached_igd_ok;
+                cached_port5351 = impl_->cached_port5351_alive;
                 cached_no_ipv4 = impl_->cached_router_has_no_ipv4;
                 cached_igd = impl_->cached_igd;
                 cached_lan_ip = impl_->cached_lan_ip;
@@ -1903,7 +2195,7 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
                 cached_local = impl_->cached_local_ip_be;
             }
         }
-        if (!have_cached_igd && cached_gw == 0u) {
+        if (!boot_checked) {
             auto& sc = shared_boot_cache();
             std::unique_lock slock(sc.mutex);
             if (sc.started && !sc.done && !sync_abort()) {
@@ -1916,13 +2208,27 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
                 }
             }
             if (sc.done) {
+                boot_checked = true;
                 have_cached_igd = sc.igd_ok;
+                cached_port5351 = sc.port5351_alive;
                 cached_no_ipv4 = sc.router_has_no_ipv4;
                 cached_igd = sc.igd;
                 cached_lan_ip = sc.lan_ip;
                 cached_gw = sc.gw_be;
                 cached_local = sc.local_ip_be;
             }
+        }
+
+        if (boot_checked && !have_cached_igd && !cached_port5351) {
+            NatMappingStatus st{};
+            st.internal_port = internal_port;
+            st.discovery_done = true;
+            {
+                std::lock_guard lock(impl_->mutex);
+                impl_->status = st;
+            }
+            impl_->cv.notify_all();
+            return;
         }
 
         // Resolve default gateway once before fanning out PCP & NAT-PMP concurrently.
@@ -1941,6 +2247,9 @@ void NatPortMapper::map_udp_port_async(uint16_t internal_port,
         // Branch 1: UPnP IGD (SSDP + XML + SOAP).
         std::thread upnp_branch([&] {
             if (sync_abort()) return;
+            if (boot_checked && !have_cached_igd) {
+                return;
+            }
             IgdServiceInfo igd = cached_igd;
             std::string lan_ip = cached_lan_ip;
             if (!have_cached_igd) {
@@ -2671,6 +2980,7 @@ struct Ipv6ProbeClient::Impl {
     UdpSock sock = kBadSock;
     sockaddr_in6 server_addr{};
     uint16_t bound_port = 0u;
+    std::string bound_host;
     std::string token;
     bool cf_proxy = false;
 };
@@ -2722,11 +3032,51 @@ bool Ipv6ProbeClient::open(const std::string& server_host,
         return false;
     }
 
-    sockaddr_in6 local{};
-    local.sin6_family = AF_INET6;
-    local.sin6_port = htons(local_port);
-    local.sin6_addr = loopback_srv ? in6addr_loopback : in6addr_any;
-    if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) {
+    // Bind explicitly to localRoute.addr:local_port to prevent RFC 4941 temporary-address
+    // mismatch between SM46 probe and gameplay direct IPv6 packets, falling back cleanly to
+    // [::]:local_port (or [::1]:local_port on loopback) and finally ephemeral port 0.
+    Ipv6Endpoint local_route{};
+    if (!loopback_srv) {
+        Ipv6Endpoint srv_ep{};
+        srv_ep.addr = srv_bytes;
+        srv_ep.port = server_port;
+        srv_ep.valid = true;
+        (void)detect_local_ipv6_toward(srv_ep, local_route);
+    }
+
+    bool bound_ok = false;
+    std::string chosen_bind_host = loopback_srv ? "::1" : "::";
+    if (!loopback_srv && local_route.valid) {
+        sockaddr_in6 exact{};
+        exact.sin6_family = AF_INET6;
+        exact.sin6_port = htons(local_port);
+        std::memcpy(&exact.sin6_addr, local_route.addr.data(), 16u);
+        if (bind(s, reinterpret_cast<const sockaddr*>(&exact), sizeof(exact)) == 0) {
+            bound_ok = true;
+            chosen_bind_host = format_ipv6_addr(local_route.addr);
+        } else if (local_port != 0u) {
+            exact.sin6_port = 0u;
+            if (bind(s, reinterpret_cast<const sockaddr*>(&exact), sizeof(exact)) == 0) {
+                bound_ok = true;
+                chosen_bind_host = format_ipv6_addr(local_route.addr);
+            }
+        }
+    }
+    if (!bound_ok) {
+        sockaddr_in6 local{};
+        local.sin6_family = AF_INET6;
+        local.sin6_port = htons(local_port);
+        local.sin6_addr = loopback_srv ? in6addr_loopback : in6addr_any;
+        if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0) {
+            bound_ok = true;
+        } else if (local_port != 0u) {
+            local.sin6_port = 0u;
+            if (bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0) {
+                bound_ok = true;
+            }
+        }
+    }
+    if (!bound_ok) {
         close_sock(s);
         err = "failed to bind IPv6 probe UDP socket";
         return false;
@@ -2736,6 +3086,7 @@ bool Ipv6ProbeClient::open(const std::string& server_host,
     if (getsockname(s, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
         impl_->bound_port = ntohs(bound.sin6_port);
     }
+    impl_->bound_host = std::move(chosen_bind_host);
 
     impl_->sock = s;
     impl_->token = token;
@@ -2797,12 +3148,14 @@ void Ipv6ProbeClient::close() {
     close_sock(impl_->sock);
     impl_->sock = kBadSock;
     impl_->bound_port = 0u;
+    impl_->bound_host.clear();
     impl_->token.clear();
     impl_->cf_proxy = false;
 }
 
 bool Ipv6ProbeClient::is_open() const { return impl_ && impl_->sock != kBadSock; }
 uint16_t Ipv6ProbeClient::bound_port() const { return impl_ ? impl_->bound_port : 0u; }
+std::string Ipv6ProbeClient::bound_bind_host() const { return impl_ ? impl_->bound_host : std::string{}; }
 const std::string& Ipv6ProbeClient::token() const { return impl_->token; }
 bool Ipv6ProbeClient::server_is_cloudflare_proxy() const { return impl_ && impl_->cf_proxy; }
 
@@ -2887,7 +3240,8 @@ NatPunchPlan build_nat_punch_plan(uint32_t peer_ipv4_be,
                                   bool enable_low_ports,
                                   bool enable_stride_prediction,
                                   bool relay_only,
-                                  int32_t observed_stride) {
+                                  int32_t observed_stride,
+                                  bool allow_birthday_spray) {
     NatPunchPlan plan{};
     if (relay_only || peer_base_port == 0u || !is_valid_unicast_ipv4_addr(peer_ipv4_be) ||
         is_loopback_ipv4_addr(peer_ipv4_be) || is_rfc1918_lan_ipv4_addr(peer_ipv4_be)) {
@@ -2907,7 +3261,7 @@ NatPunchPlan build_nat_punch_plan(uint32_t peer_ipv4_be,
         // connect cleanly on the primary port without extra packets.
         const size_t budget = (attempt < 6u) ? 4u : 8u;
         plan.predicted_ports = predict_symmetric_nat_ports(peer_base_port, observed_stride, budget);
-        if (attempt >= 8u) {
+        if (allow_birthday_spray && attempt >= 8u) {
             plan.birthday_ports = predict_birthday_nat_ports(peer_ipv4_be, peer_base_port, attempt, 4u);
         }
     }

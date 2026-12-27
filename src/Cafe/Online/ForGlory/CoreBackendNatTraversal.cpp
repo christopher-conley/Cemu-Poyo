@@ -244,10 +244,82 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		res.observedPortChanged =
 			(in.mmObservedPort != 0u && expectedPort != 0u && in.mmObservedPort != expectedPort);
 
-		const bool carrierNatEvidence =
-			res.routerHasNoIpv4 || res.routerExternalIpPrivate || res.doubleNatDetected;
-		res.carrierChangedPortDslite = carrierNatEvidence && res.observedPortChanged;
+		// Strict BrawlOnline #800 DS-Lite AFTR gate: ONLY when port mapping is NOT active
+		// and the IGD confirmed router_has_no_ipv4 (DS-Lite / IPv6-only WAN). Never trigger
+		// on generic double-NAT / private WAN IPv4, which would hold both peers silent 1000ms.
+		res.carrierChangedPortDslite =
+			!in.natStatus.mapped && res.routerHasNoIpv4 && res.observedPortChanged;
 		return res;
+	}
+
+	std::string FormatProbe6ClientToken(uint64_t clientId)
+	{
+		if (clientId == 0u)
+			return {};
+		char buf[32]{};
+		std::snprintf(buf, sizeof(buf), "cid_%016llx", static_cast<unsigned long long>(clientId));
+		return std::string(buf);
+	}
+
+	std::string ResolveDefaultProbe6Host(std::string_view mmHost)
+	{
+		const std::string trimmed = TrimAsciiCopy(mmHost);
+		if (trimmed.empty())
+			return {};
+		if (ToLowerAsciiCopy(trimmed) == "mm.4glory.gg")
+			return "mm6.4glory.gg";
+		return trimmed;
+	}
+
+	bool ChosenNetplayNetwork::Contains(uint32_t ipv4Be) const noexcept
+	{
+		if (maskHost == 0u || ipv4Be == 0u || isHomeAdapter)
+			return false;
+		const uint32_t ipHost = ntohl(ipv4Be);
+		return (ipHost & maskHost) == networkHost;
+	}
+
+	ChosenNetplayNetwork ParseNetplayNetworkCidr(std::string_view rawCidr,
+	                                             uint32_t internetLocalIpv4Be) noexcept
+	{
+		ChosenNetplayNetwork out{};
+		const std::string trimmed = TrimAsciiCopy(rawCidr);
+		if (trimmed.empty())
+			return out;
+		const size_t slash = trimmed.find('/');
+		const std::string ipStr = (slash == std::string::npos) ? trimmed : TrimAsciiCopy(trimmed.substr(0u, slash));
+		in_addr addr{};
+		if (ipStr.empty() || ::inet_pton(AF_INET, ipStr.c_str(), &addr) != 1)
+			return out;
+		out.address = ipStr;
+		out.addressBe = addr.s_addr;
+		if (slash == std::string::npos)
+			return out;
+		const std::string prefixStr = TrimAsciiCopy(trimmed.substr(slash + 1u));
+		if (prefixStr.empty() || prefixStr.size() > 2u)
+			return out;
+		for (char c : prefixStr)
+		{
+			if (c < '0' || c > '9')
+				return out;
+		}
+		int prefix = std::atoi(prefixStr.c_str());
+		const uint32_t ipHost = ntohl(addr.s_addr);
+		// Tailscale's adapter reports a /32 inside 100.64.0.0/10; widen to /10 so all Tailscale peers match.
+		if (prefix == 32 && (ipHost & 0xFFC00000u) == 0x64400000u)
+			prefix = 10;
+		if (prefix < 8 || prefix > 30)
+			return out;
+		// BrawlOnline #133 home-adapter guard: if the chosen adapter is the internet-facing home LAN,
+		// behave identically to Automatic so non-VPN peers never bypass cross-LAN leak checks.
+		if (internetLocalIpv4Be != 0u && out.addressBe == internetLocalIpv4Be)
+		{
+			out.isHomeAdapter = true;
+			return out;
+		}
+		out.maskHost = ~uint32_t{ 0u } << (32 - prefix);
+		out.networkHost = ipHost & out.maskHost;
+		return out;
 	}
 
 	bool PortChangedOnTheWay(std::string_view seenAddrPort, std::string_view ownAddrPort) noexcept
@@ -507,6 +579,8 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			m_cfg = cfg;
 			m_cfg.mmHost = TrimAsciiCopy(cfg.mmHost);
 			m_cfg.probe6Host = TrimAsciiCopy(cfg.probe6Host);
+			m_preferredProbe6LocalPort = cfg.preferredProbe6LocalPort;
+			m_probe6ClientId = cfg.probe6ClientId;
 			m_initialized = true;
 
 			m_isLoopback = m_cfg.mmHost.empty() || IsLoopbackHostString(m_cfg.mmHost);
@@ -561,8 +635,11 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		m_probe6.close();
 		m_localIpv6 = {};
 		m_lastProbe6BoundPort = 0u;
+		m_lastProbe6BindHost.clear();
 		m_lastProbe6TxUs = 0u;
 		m_autoProbe6Pending = false;
+		m_autoProbe6FallbackHost.clear();
+		m_autoProbe6TriedFallback = false;
 		m_probe6ServerCfProxy = false;
 		m_probe6ServerLoopback = false;
 		m_explicitProbe6 = false;
@@ -607,15 +684,20 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			return;
 		}
 
-		// Auto-enable SM46 probe6 against non-loopback hostname MM servers (e.g. mm.4glory.gg:43113).
+		// Auto-enable SM46 probe6 against dedicated mm6.4glory.gg (for mm.4glory.gg) with
+		// graceful fallback to mmHost AAAA if mm6 has no DNS AAAA record yet.
 		if (m_natActive && !m_cfg.useTestNatOverrides && !m_cfg.mmHost.empty() && m_cfg.mmPort != 0u &&
 		    !IsIpv4LiteralHost(m_cfg.mmHost) && !IsLoopbackHostString(m_cfg.mmHost))
 		{
 			const uint16_t effPort = (explicitPort != 0u) ? explicitPort : m_cfg.mmPort;
+			const std::string primaryHost = ResolveDefaultProbe6Host(m_cfg.mmHost);
+			m_effectiveProbe6Host = primaryHost;
+			m_autoProbe6FallbackHost = (primaryHost != m_cfg.mmHost) ? m_cfg.mmHost : std::string{};
+			m_autoProbe6TriedFallback = false;
 			m_effectiveProbe6Port = effPort;
 			m_probe6Skipped = false;
 			m_autoProbe6Pending = true;
-			m_ipv6Discovery.start(m_cfg.mmHost, effPort);
+			m_ipv6Discovery.start(primaryHost, effPort);
 			TryOpenProbe6Locked(wiiunet::udp::steady_now_us());
 		}
 	}
@@ -630,14 +712,16 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			if (m_effectiveProbe6Host.empty() || m_effectiveProbe6Port == 0u)
 				return;
 			std::string err;
-			const std::string token = wiiunet::probe6_generate_token();
-			if (m_probe6.open(m_effectiveProbe6Host, m_effectiveProbe6Port, token, err))
+			const std::string cidTok = FormatProbe6ClientToken(m_probe6ClientId);
+			const std::string token = !cidTok.empty() ? cidTok : wiiunet::probe6_generate_token();
+			if (m_probe6.open(m_effectiveProbe6Host, m_effectiveProbe6Port, token, err, m_preferredProbe6LocalPort))
 			{
 				const uint16_t bound = m_probe6.bound_port();
 				if (m_ipv6PortReleasedForMatch || (m_localIpv6.valid && m_localIpv6.port != bound))
 					m_localIpv6 = {};
 				m_ipv6PortReleasedForMatch = false;
 				m_lastProbe6BoundPort = bound;
+				m_lastProbe6BindHost = m_probe6.bound_bind_host();
 				m_probe6ServerCfProxy = m_probe6.server_is_cloudflare_proxy();
 				m_lastProbe6TxUs = nowUs;
 			}
@@ -650,11 +734,19 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		m_autoProbe6Pending = false;
 		wiiunet::Ipv6Endpoint v6Srv{};
 		bool cfProxy = false;
-		if (!m_ipv6Discovery.poll_result(v6Srv, &cfProxy))
-			return;
+		const bool gotSrv = m_ipv6Discovery.poll_result(v6Srv, &cfProxy);
 		m_probe6ServerCfProxy = cfProxy;
-		if (!v6Srv.valid || v6Srv.port == 0u || cfProxy)
+		if (!gotSrv || !v6Srv.valid || v6Srv.port == 0u || cfProxy)
+		{
+			if (!m_autoProbe6TriedFallback && !m_autoProbe6FallbackHost.empty() && m_effectiveProbe6Port != 0u)
+			{
+				m_autoProbe6TriedFallback = true;
+				m_autoProbe6Pending = true;
+				m_effectiveProbe6Host = m_autoProbe6FallbackHost;
+				m_ipv6Discovery.start(m_autoProbe6FallbackHost, m_effectiveProbe6Port);
+			}
 			return;
+		}
 
 		wiiunet::Ipv6Endpoint localRoute{};
 		if (!wiiunet::detect_local_ipv6_toward(v6Srv, localRoute))
@@ -662,14 +754,16 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 		m_probe6ServerLoopback = wiiunet::is_ipv6_loopback(v6Srv.addr);
 		std::string err;
-		const std::string token = wiiunet::probe6_generate_token();
-		if (m_probe6.open(wiiunet::format_ipv6_addr(v6Srv.addr), v6Srv.port, token, err))
+		const std::string cidTok = FormatProbe6ClientToken(m_probe6ClientId);
+		const std::string token = !cidTok.empty() ? cidTok : wiiunet::probe6_generate_token();
+		if (m_probe6.open(wiiunet::format_ipv6_addr(v6Srv.addr), v6Srv.port, token, err, m_preferredProbe6LocalPort))
 		{
 			const uint16_t bound = m_probe6.bound_port();
 			if (m_ipv6PortReleasedForMatch || (m_localIpv6.valid && m_localIpv6.port != bound))
 				m_localIpv6 = {};
 			m_ipv6PortReleasedForMatch = false;
 			m_lastProbe6BoundPort = bound;
+			m_lastProbe6BindHost = m_probe6.bound_bind_host();
 			m_lastProbe6TxUs = nowUs;
 		}
 	}
@@ -729,7 +823,15 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 		if (waitHeadstartMs > 0u)
 		{
-			const uint32_t boundedWait = std::min<uint32_t>(waitHeadstartMs, 1500u);
+			// Smart Pre-MM Wait: 0ms immediate return if boot cache already confirmed no
+			// UPnP IGD / PCP / NAT-PMP exists; otherwise wait up to 2500ms ONLY while
+			// boot_discovery or MapUdpPort is actively in flight (wakes immediately on completion).
+			if (!useOverrides && m_mapper.boot_confirmed_no_mapper())
+			{
+				(void)Poll(wiiunet::udp::steady_now_us());
+				return true;
+			}
+			const uint32_t boundedWait = std::min<uint32_t>(waitHeadstartMs, 2500u);
 			if (!m_mapper.status().discovery_done)
 				(void)m_mapper.wait_done(boundedWait);
 			(void)Poll(wiiunet::udp::steady_now_us());
@@ -814,6 +916,9 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			const uint16_t bound = m_probe6.bound_port();
 			if (bound != 0u)
 				m_lastProbe6BoundPort = bound;
+			const std::string bh = m_probe6.bound_bind_host();
+			if (!bh.empty())
+				m_lastProbe6BindHost = bh;
 			m_probe6.close();
 		}
 
@@ -821,10 +926,17 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		out.externalPort6 = m_lastProbe6BoundPort;
 		if (out.externalPort6 != 0u)
 		{
-			const bool isLoopbackV6 =
-				m_probe6ServerLoopback ||
-				(m_localIpv6.valid && wiiunet::is_ipv6_loopback(m_localIpv6.addr));
-			out.bindHost6 = isLoopbackV6 ? "::1" : "::";
+			if (!m_lastProbe6BindHost.empty())
+			{
+				out.bindHost6 = m_lastProbe6BindHost;
+			}
+			else
+			{
+				const bool isLoopbackV6 =
+					m_probe6ServerLoopback ||
+					(m_localIpv6.valid && wiiunet::is_ipv6_loopback(m_localIpv6.addr));
+				out.bindHost6 = isLoopbackV6 ? "::1" : "::";
+			}
 		}
 		// Mark released so Match 2+ never advertises Match 1's closed ephemeral port to mm.4glory.gg,
 		// while preserving m_localIpv6 for Match 1's active [4GloryNet] route diagnostic until re-armed.
@@ -832,21 +944,43 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		return out;
 	}
 
-	void NatTraversalManager::EnsureProbe6Active(uint64_t nowUs)
+	void NatTraversalManager::EnsureProbe6Active(uint64_t nowUs, uint16_t preferredLocalPort)
 	{
 		if (nowUs == 0u)
 			nowUs = wiiunet::udp::steady_now_us();
 
 		std::lock_guard lk(m_mtx);
+		if (preferredLocalPort != 0u)
+			m_preferredProbe6LocalPort = preferredLocalPort;
 		if (!m_initialized || m_cfg.relayOnly || m_probe6Skipped || m_probe6.is_open())
 			return;
-		// Clear stale Match 1 IPv6 cache so Match 2+ always refreshes SM46 on its new ephemeral port.
+		// Clear stale Match 1 IPv6 cache so Match 2+ always refreshes SM46 on its new port.
 		m_localIpv6 = {};
 		m_lastProbe6BoundPort = 0u;
+		m_lastProbe6BindHost.clear();
 		m_ipv6PortReleasedForMatch = false;
 		if (!m_explicitProbe6 && !m_autoProbe6Pending)
 			m_autoProbe6Pending = true;
 		TryOpenProbe6Locked(nowUs);
+	}
+
+	void NatTraversalManager::SetProbe6ClientId(uint64_t clientId)
+	{
+		std::lock_guard lk(m_mtx);
+		if (m_probe6ClientId == clientId)
+			return;
+		m_probe6ClientId = clientId;
+		if (!m_initialized || m_cfg.relayOnly || m_probe6Skipped || !m_probe6.is_open())
+			return;
+		const std::string expected = FormatProbe6ClientToken(clientId);
+		if (!expected.empty() && m_probe6.token() != expected)
+		{
+			const uint16_t prevPort = m_probe6.bound_port();
+			if (m_preferredProbe6LocalPort == 0u && prevPort != 0u)
+				m_preferredProbe6LocalPort = prevPort;
+			m_probe6.close();
+			TryOpenProbe6Locked(wiiunet::udp::steady_now_us());
+		}
 	}
 
 	void NatTraversalManager::UnmapUdpPort()
@@ -1019,6 +1153,37 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		m_connectFailures.Clear();
 	}
 
+	bool NatTraversalManager::ApplyConnectOrderToRelayTargets(
+		std::vector<wiiunet::RelayPeerTarget>& targets,
+		std::string_view matchId,
+		const ConnectOrderEndpoint& self,
+		const std::vector<ConnectOrderEndpoint>& remotes) const
+	{
+		for (auto& t : targets)
+			t.hold_peer_first_v4 = false;
+
+		bool anyHeld = false;
+		for (const auto& peer : remotes)
+		{
+			const uint32_t failures = m_connectFailures.ConsecutiveFailures(peer.peerKey);
+			if (failures == 0u || !LetsPeerSendFirst(matchId, self, peer, failures))
+				continue;
+			anyHeld = true;
+			if (peer.slot >= 0)
+			{
+				for (auto& t : targets)
+				{
+					if (t.slot == peer.slot)
+					{
+						t.hold_peer_first_v4 = true;
+						break;
+					}
+				}
+			}
+		}
+		return anyHeld;
+	}
+
 	bool NatTraversalManager::ApplyConnectOrderToWiiuNetConfig(
 		Rollback::WiiuNetConfig& cfg,
 		std::string_view matchId,
@@ -1028,18 +1193,11 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		if (cfg.relayOnly)
 		{
 			cfg.peerFirstHoldback = false;
+			for (auto& t : cfg.relayPeerTargets)
+				t.hold_peer_first_v4 = false;
 			return false;
 		}
-		bool shouldHold = false;
-		for (const auto& peer : remotes)
-		{
-			const uint32_t failures = m_connectFailures.ConsecutiveFailures(peer.peerKey);
-			if (failures > 0u && LetsPeerSendFirst(matchId, self, peer, failures))
-			{
-				shouldHold = true;
-				break;
-			}
-		}
+		const bool shouldHold = ApplyConnectOrderToRelayTargets(cfg.relayPeerTargets, matchId, self, remotes);
 		cfg.peerFirstHoldback = shouldHold;
 		if (cfg.peerFirstWaitMs == 0u)
 			cfg.peerFirstWaitMs = kConnectOrderPeerFirstWaitMs;
@@ -1130,10 +1288,18 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 			v6Bind.externalPort6 = m_probe6.is_open() ? m_probe6.bound_port() : m_lastProbe6BoundPort;
 			if (v6Bind.externalPort6 != 0u)
 			{
-				const bool isLoopbackV6 =
-					m_probe6ServerLoopback ||
-					(m_localIpv6.valid && wiiunet::is_ipv6_loopback(m_localIpv6.addr));
-				v6Bind.bindHost6 = isLoopbackV6 ? "::1" : "::";
+				const std::string bh = m_probe6.is_open() ? m_probe6.bound_bind_host() : m_lastProbe6BindHost;
+				if (!bh.empty())
+				{
+					v6Bind.bindHost6 = bh;
+				}
+				else
+				{
+					const bool isLoopbackV6 =
+						m_probe6ServerLoopback ||
+						(m_localIpv6.valid && wiiunet::is_ipv6_loopback(m_localIpv6.addr));
+					v6Bind.bindHost6 = isLoopbackV6 ? "::1" : "::";
+				}
 			}
 		}
 		if (v6Bind.externalPort6 != 0u)
@@ -1149,13 +1315,37 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		cfg.carrierChangedPortDslite = dslite.carrierChangedPortDslite;
 		cfg.peerFirstWaitMs = kConnectOrderPeerFirstWaitMs;
 
-		// Apply ConnectOrder failed-connect P2P order reversal (#990) when assignment metadata is present.
+		// Apply ConnectOrder failed-connect P2P order reversal (#990) per peer and populate
+		// deterministic pairwise peer_connect_tokens (#109) when assignment metadata is present.
 		if (assignment)
 		{
+			const uint64_t baseTok = (cfg.connectToken != 0u) ? cfg.connectToken : assignment->connect_token;
+			const uint32_t tokMatchId = (assignment->match_id != 0u) ? assignment->match_id : cfg.sessionId;
+			if (tokMatchId != 0u && baseTok != 0u &&
+			    cfg.mmObservedIpv4Be != 0u && cfg.mmObservedPort != 0u)
+			{
+				for (const auto& peer : assignment->peers)
+				{
+					if (peer.slot == assignment->local_slot || peer.slot >= assignment->num_players ||
+					    peer.slot >= wiiunet::kMaxPlayers)
+					{
+						continue;
+					}
+					if (peer.ext_ipv4_be != 0u && peer.ext_port != 0u)
+					{
+						cfg.peerConnectTokens[peer.slot] = wiiunet::derive_peer_connect_token(
+							tokMatchId, baseTok,
+							assignment->local_slot, cfg.mmObservedIpv4Be, cfg.mmObservedPort,
+							peer.slot, peer.ext_ipv4_be, peer.ext_port);
+					}
+				}
+			}
+
 			ConnectOrderEndpoint selfEp{};
 			selfEp.peerKey = cfg.localPeerKey;
 			selfEp.observedPort = cfg.mmObservedPort;
 			selfEp.localPort = effectiveLocalPort;
+			selfEp.slot = static_cast<int>(assignment->local_slot);
 			std::vector<ConnectOrderEndpoint> remoteEps;
 			for (const auto& peer : assignment->peers)
 			{
@@ -1177,6 +1367,7 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 					: ("slot:" + std::to_string(peer.slot));
 				rep.observedPort = peer.ext_port;
 				rep.localPort = peer.lan_port;
+				rep.slot = static_cast<int>(peer.slot);
 				remoteEps.push_back(std::move(rep));
 			}
 			if (selfEp.peerKey.empty())

@@ -73,6 +73,7 @@ namespace Smash4Online::Addresses
 		{ 0x030CB384u, { 0x39800000u, 0x91830008u, 0x99830010u, 0x9183000Cu }, "StateQueue::clear", false },
 		{ 0x030CB3D0u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "StateQueue::push", false },
 		{ 0x029ACE04u, { 0x9421FFF0u, 0x7C0802A6u, 0xBFC10008u, 0x90010014u }, "MenuButtonSequenceScene::openView", false },
+		{ 0x029ACEA4u, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C7E1B78u }, "MenuButtonSequenceScene::switchView", false },
 		{ 0x02028920u, { 0x7C0802A6u, 0x9421FF58u, 0x93E100A4u, 0x93A1009Cu }, "BootSequenceScene::enterState", false },
 		{ 0x02C881D4u, { 0x9421FF40u, 0xBF2100A4u, 0x7C0802A6u, 0x7C7F1B78u }, "MenuSequenceScene::executeTransition", false },
 		{ 0x0301C8F4u, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x3D601049u }, "OnlineFeature::isShareEnabled", false },
@@ -111,6 +112,8 @@ namespace Smash4Online::Addresses
 		{ 0x02FD5158u, { 0x7C0802A6u, 0x9421FFE8u, 0x93A1000Cu, 0x93C10010u }, "MatchResult::FinalizeWinner", false },
 		{ 0x02FD6420u, { 0x9421FFE0u, 0xBF61000Cu, 0x7C0802A6u, 0x7C7F1B78u }, "BattleController::OnMatchEnd", false },
 		{ 0x02FD53ACu, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "BattleController::CheckMatchEnd", false },
+		{ 0x02FD77ECu, { 0x9421FFE0u, 0x7C0802A6u, 0xBF61000Cu, 0x90010024u }, "BattleController::State_MatchEndBanner", false },
+		{ 0x02FD7A34u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }, "BattleController::State_MatchEndWait", false },
 		{ 0x02FC6300u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "MeleePause::State_LrasDone", false },
 		{ 0x02FC6374u, { 0x7C0802A6u, 0x9421FFC0u, 0x93C10038u, 0x7C7E1B78u }, "BattleController::State_CheckLRAS", false },
 		{ 0x02FC577Cu, { 0x8803018Cu, 0x2C000000u, 0x4182000Cu, 0x38600000u }, "BattleController::GetQuitState", false },
@@ -179,6 +182,8 @@ namespace Smash4Online::Addresses
 		{ 0x028961FCu, { 0x9421F7E0u, 0xBF61080Cu, 0x7C0802A6u, 0x7C7E1B78u }, "LumenSetTextByLabelFmt_BySlot", false },
 		{ 0x028B204Cu, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }, "CSS::cpuDial_refresh", false },
 		{ 0x028B20E4u, { 0x9421FFF0u, 0x7C0802A6u, 0xBFC10008u, 0x7C9F2378u }, "CSS::cpuDial_hitTest", false },
+		{ 0x028B0380u, { 0x7C0802A6u, 0x9421FFE0u, 0x93E1001Cu, 0x7C9F2378u }, "CharaFace::OnEvent", false },
+		{ 0x028B0560u, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93E10014u }, "CharaFace::OnHover", false },
 		{ 0x032671CCu, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x93C10008u }, "LumenMC::copyHandle", false },
 		{ 0x03268704u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }, "LumenMC::setVisible", false },
 		{ 0x0326C554u, { 0x7C0802A6u, 0x9421FFF0u, 0x7C6C1B78u, 0x93E1000Cu }, "Lumen::getRootRawHandle", false },
@@ -230,6 +235,7 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaFighterEnableControls = 0x02E48080u;
 	constexpr uint32_t kVaFighterSetActive = 0x02E49F94u;
 	constexpr uint32_t kVaMenuTearDown = 0x02C88190u;
+	constexpr uint32_t kVaMenuButtonSwitchView = 0x029ACEA4u;
 	constexpr uint32_t kVaMenuHeaderFooterDestroy = 0x029969FCu;
 	constexpr uint32_t kVaMenuWallpaperDestroy = 0x029A5400u;
 	constexpr uint32_t kVaMenuSequenceSceneName = 0x10004590u;
@@ -241,6 +247,23 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMenuCommonLoadSync = 0x0309BFACu;
 	constexpr uint32_t kVaMeleeSceneIntroWait = 0x02FB11F4u;
 	constexpr uint32_t kVaMeleeSceneStateBattle = 0x02FB1304u;
+	constexpr uint32_t kVaBattleCtrlMatchEndBanner = 0x02FD77ECu;
+	constexpr uint32_t kVaBattleCtrlMatchEndWait = 0x02FD7A34u;
+	constexpr uint32_t kVaDisplaySwapMgrPtr = 0x10423DCCu;
+	constexpr uint32_t kDisplaySwapDisableFlagOff = 0x2048u;
+	constexpr uint32_t kVaFadeManagerGlobalPtr = 0x102F704Cu;
+	constexpr uint32_t kVaFadeManagerSetMode = 0x03023C70u;
+	constexpr uint32_t kVaFadeManagerStartDefault = 0x03023AA8u;
+	constexpr uint32_t kMatchRuleSetupNoResultsBit16 = 0x00008000u;
+	constexpr uint32_t kBattleCtrlRuleSetupPtrOff = 0x08u;
+	constexpr uint32_t kBattleCtrlMatchResultPtrOff = 0x14u;
+	constexpr uint32_t kBattleCtrlEndWaitCounterOff = 0xE0u;
+	constexpr uint32_t kMatchRuleSetupRulesAOff = 0x14u;
+	constexpr uint32_t kMatchRuleSetupFlagsOff = 0x18u;
+	constexpr uint32_t kMatchRuleSetupInSdOff = 0x58u;
+	constexpr uint32_t kMatchResultIsTeamOff = 0x02u;
+	constexpr uint32_t kMatchResultNumWinnersOff = 0x12u;
+	constexpr uint32_t kMatchResultNumWinTeamsOff = 0x13u;
 	// Dynamic CODE_CAVE scratch arena layout (allocated via RPLLoader_AllocateCodeCaveMem(16384, kScratchArenaTotalBytes)).
 	// 16 KiB alignment & padded size guarantee host scratch never shares a 4 KiB x86 / 16 KiB ARM64 CoW page
 	// with mod GraphicPack PatchGroup code caves.
@@ -322,6 +345,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaPopupManagerIsBusy = 0x02882340u;
 	constexpr uint32_t kVaFixedStrDtor = 0x033FE694u;
 	constexpr uint32_t kVaCssBaseFinalize = 0x02050D74u;
+	constexpr uint32_t kVaCharaFaceOnEvent = 0x028B0380u;
+	constexpr uint32_t kVaCharaFaceOnHover = 0x028B0560u;
 	constexpr uint32_t kVaStageSelectV11Init = 0x022421F4u;
 	constexpr uint32_t kVaStageSelectV15Finalize = 0x0224456Cu;
 	constexpr uint32_t kVaCssBtn03ClickRules = 0x02049DF0u;

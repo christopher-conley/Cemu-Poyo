@@ -138,6 +138,15 @@ namespace
 		ResultGate173HostDetachOnStalledBoundaryZeroUpdateTicks,
 		ResultGate173MultiPeer3p4pFfaAnd2v2TeamsDetach,
 		ResultGate173PostMatchDisconnectReportsComplete,
+		NativeGameEndBit16ArmedAndZeroPreGameStall,
+		NativeGameEndSuddenDeathGuardNoBit16,
+		NativeGameEnd110fFloorAndFadeExit,
+		NativeGameEndSpeculativeRewindAndResim,
+		NativeGameEndSameFrame1fRollbackCancel,
+		NativeGameEndAutoSkipFalseSlot71Hold,
+		NativeGameEndPostKoDesyncFence,
+		NativeGameEndDisplaySwapClearAndOfflineZeroBleed,
+		NativeGameEndMidGamePeerQuitHostDetach,
 
 		// Domain D: VirtualControllerHub 8-Port & Input Normalization
 		VctrlPort0To7AllSampled,
@@ -206,6 +215,15 @@ namespace
 			case ReachId::ResultGate173HostDetachOnStalledBoundaryZeroUpdateTicks: return "ResultGate173HostDetachOnStalledBoundaryZeroUpdateTicks";
 			case ReachId::ResultGate173MultiPeer3p4pFfaAnd2v2TeamsDetach: return "ResultGate173MultiPeer3p4pFfaAnd2v2TeamsDetach";
 			case ReachId::ResultGate173PostMatchDisconnectReportsComplete: return "ResultGate173PostMatchDisconnectReportsComplete";
+			case ReachId::NativeGameEndBit16ArmedAndZeroPreGameStall: return "NativeGameEndBit16ArmedAndZeroPreGameStall";
+			case ReachId::NativeGameEndSuddenDeathGuardNoBit16: return "NativeGameEndSuddenDeathGuardNoBit16";
+			case ReachId::NativeGameEnd110fFloorAndFadeExit: return "NativeGameEnd110fFloorAndFadeExit";
+			case ReachId::NativeGameEndSpeculativeRewindAndResim: return "NativeGameEndSpeculativeRewindAndResim";
+			case ReachId::NativeGameEndSameFrame1fRollbackCancel: return "NativeGameEndSameFrame1fRollbackCancel";
+			case ReachId::NativeGameEndAutoSkipFalseSlot71Hold: return "NativeGameEndAutoSkipFalseSlot71Hold";
+			case ReachId::NativeGameEndPostKoDesyncFence: return "NativeGameEndPostKoDesyncFence";
+			case ReachId::NativeGameEndDisplaySwapClearAndOfflineZeroBleed: return "NativeGameEndDisplaySwapClearAndOfflineZeroBleed";
+			case ReachId::NativeGameEndMidGamePeerQuitHostDetach: return "NativeGameEndMidGamePeerQuitHostDetach";
 			case ReachId::VctrlPort0To7AllSampled: return "VctrlPort0To7AllSampled";
 			case ReachId::VctrlVpadAndKpadAllTypesSampled: return "VctrlVpadAndKpadAllTypesSampled";
 			case ReachId::VctrlBootZeroInvalidHandled: return "VctrlBootZeroInvalidHandled";
@@ -1126,6 +1144,180 @@ namespace
 				std::string_view(ResolveMatchTelemetryEndReason(false, true, false, false, false)) == "disconnect",
 				"Post-MatchResult peer disconnect must classify telemetry end_reason as complete");
 			REACHED(ResultGate173PostMatchDisconnectReportsComplete);
+		}
+
+		// Regression 7 (v0.3.19 Native Vanilla Smash 4 GAME!/TIME!):
+		//   Proves 0ms pre-GAME! stall, 110f slow(4) floor, Sudden Death non-double-trigger,
+		//   0ms post-GAME! detach, native FadeManager exit + ceiling, speculative KO rewind + resim,
+		//   autoSkipResults=false Slot 0x71 hold, asymmetric post-KO desync fence, Bug #5 display-swap
+		//   clear, mid-GAME! peer quit host detach, and Offline/Training zero-bleed.
+		{
+			// 7a. Retail BattleController::NeedsSuddenDeath (0x02FD1934) & bit 16 arming:
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				IsRetailNeedsSuddenDeath(0u, 0u, 0u, false, 2u, 0u) &&
+				!IsRetailNeedsSuddenDeath(0u, 0u, 0u, false, 1u, 0u) &&
+				IsRetailNeedsSuddenDeath(0u, 0u, 0u, true, 4u, 2u) &&
+				!IsRetailNeedsSuddenDeath(0u, 0u, 0u, true, 2u, 1u) &&
+				!IsRetailNeedsSuddenDeath(0u, 0u, 1u, false, 2u, 0u) &&
+				!IsRetailNeedsSuddenDeath(0x00100000u, 0u, 0u, false, 2u, 0u) &&
+				!IsRetailNeedsSuddenDeath(0x00200020u, 0u, 0u, false, 2u, 0u) &&
+				!IsRetailNeedsSuddenDeath(0u, 0x00000010u, 0u, false, 2u, 0u),
+				"IsRetailNeedsSuddenDeath must mirror retail 0x02FD1934 bit-for-bit");
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				ShouldArmNativeNoResultGameEnd(true, true, false, false, false) &&
+				!ShouldArmNativeNoResultGameEnd(true, true, false, false, true),
+				"Sudden Death ties MUST NOT arm MatchRuleSetup+0x18 bit 16");
+			REACHED(NativeGameEndSuddenDeathGuardNoBit16);
+
+			// 7b. Offline/Training zero-bleed & Bug #5 display-swap clear:
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				!ShouldArmNativeNoResultGameEnd(false, true, false, false, false) &&
+				!ShouldArmNativeNoResultGameEnd(true, false, false, false, false) &&
+				!ShouldArmNativeNoResultGameEnd(true, true, true, false, false) &&
+				!ShouldArmNativeNoResultGameEnd(true, true, false, true, false) &&
+				!ShouldClearDisplayBufferSwapDisable(0u) &&
+				ShouldClearDisplayBufferSwapDisable(1u),
+				"Offline/abort/runback must never arm bit 16, and non-zero display-swap flag must clear");
+			REACHED(NativeGameEndDisplaySwapClearAndOfflineZeroBleed);
+
+			// 7c. Native Slot 0x71 GAME! lifecycle: 0ms pre-GAME! stall + 110f floor + 0ms post-GAME! detach + FadeManager exit:
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				kVanillaGameEndSlowMoFrames == 110u &&
+				ShouldHoldNativeNoResultWait(true, false, false, 0u) &&
+				ShouldHoldNativeNoResultWait(true, false, false, 109u) &&
+				!ShouldHoldNativeNoResultWait(true, false, false, 110u) &&
+				!ShouldHoldNativeNoResultWait(false, false, false, 10u),
+				"Native Slot 0x71 must hold slow(4) for >=110f matching retail xscene_result.xtal");
+			MatchEndResultGateState gate{};
+			gate.on_finalize_winner(1000, false);
+			gate.on_native_no_result_armed(1000, false);
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				gate.on_match_end_banner_state(true, false, true, false, false, false, 1001, 998, false) ==
+				UpdateResultAction::kRunRetailResult,
+				"Native bit 16 GAME! must fire 0x02FD29C0 on Frame 1 with 0ms pre-GAME! stall");
+			REACHED(NativeGameEndBit16ArmedAndZeroPreGameStall);
+
+			gate.mark_match_result_committed();
+			gate.on_enter_result(1111, false);
+			gate.mark_native_fade_started();
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				gate.on_update_result(true, false, true, false, false, 1111, 1105, true, false, false, false, false, false) ==
+				UpdateResultAction::kTriggerDetachAndHold,
+				"Post-GAME! detach must complete on tick 1 (0ms) because confirmed >= KO + 8");
+			(void)gate.on_update_result(false, false, true, false, false, 1111, 1105, true, false, false, false, false, false);
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				gate.on_is_result_finished(false, true, false, false, true, false, false, false, false, false) ==
+				IsResultFinishedAction::kReturnFalse,
+				"Must hold Result scene open while native FadeManager fades to black");
+			(void)gate.on_update_result(false, false, true, false, false, 1111, 1105, true, false, false, false, false, true);
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				gate.on_is_result_finished(false, true, false, false, true, false, false, false, false, true) ==
+				IsResultFinishedAction::kReturnTrue,
+				"Must exit Result scene immediately once native FadeManager fade finishes");
+
+			// Fade ceiling fallback when fade flag never flips:
+			MatchEndResultGateState ceilGate{};
+			ceilGate.on_finalize_winner(2000, false);
+			ceilGate.on_native_no_result_armed(2000, false);
+			ceilGate.on_enter_result(2110, false);
+			ceilGate.mark_native_fade_started();
+			bool ceilExited = false;
+			for (uint32_t t = 0u; t < kNativeNoResultFadeMaxTicks + 2u; ++t)
+			{
+				(void)ceilGate.on_update_result(false, false, true, false, false, 2110, 2108, true, false, false, false, false, false);
+				if (ceilGate.on_is_result_finished(false, true, false, false, true, false, false, false, false, false) ==
+				    IsResultFinishedAction::kReturnTrue)
+				{
+					ceilExited = true;
+					break;
+				}
+			}
+			FUZZ_CHECK("DomainC-NativeGameEnd", ceilExited, "Native fadeout wait must remain bounded by kNativeNoResultFadeMaxTicks");
+			REACHED(NativeGameEnd110fFloorAndFadeExit);
+
+			// 7d. Speculative KO rewind clears native_no_result_armed; resim re-arms cleanly:
+			MatchEndResultGateState rewGate{};
+			rewGate.on_finalize_winner(500, false);
+			rewGate.on_native_no_result_armed(500, false);
+			rewGate.on_sim_frame_observed(498);
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				!rewGate.native_no_result_armed && !rewGate.match_end_candidate_seen,
+				"Speculative KO rewind must clear native_no_result_armed and match_end_candidate_seen");
+			rewGate.on_native_no_result_armed(500, true);
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				rewGate.native_no_result_armed && rewGate.match_end_candidate_seen &&
+				!rewGate.should_commit_match_result(500, true, true, false, false) &&
+				rewGate.should_commit_match_result(500, false, true, false, false),
+				"Resim re-arm must restore candidate and commit once live + confirmed");
+			REACHED(NativeGameEndSpeculativeRewindAndResim);
+
+			// 7d-bis. Exact 1-frame rollback restore (targetSimFrame == K) MUST cancel speculative
+			//         KO candidate, native_no_result_armed, result_entered, and native_fade_started
+			//         because CoW snapshot K is captured BEFORE frame K executes (<=, not <)!
+			//         Meanwhile, in-frame on_sim_frame_observed(K) must NOT cancel frame K's own candidate.
+			MatchEndResultGateState oneFrameGate{};
+			oneFrameGate.on_finalize_winner(600, false);
+			oneFrameGate.on_native_no_result_armed(600, false);
+			oneFrameGate.on_enter_result(600, false);
+			oneFrameGate.mark_native_fade_started();
+			// In-frame hook on frame 600 keeps its own candidate intact:
+			oneFrameGate.on_sim_frame_observed(600);
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				oneFrameGate.match_end_candidate_seen && oneFrameGate.native_no_result_armed &&
+				oneFrameGate.result_entered && oneFrameGate.native_fade_started,
+				"In-frame on_sim_frame_observed(K) must not cancel frame K's own candidate");
+			// 1-frame rollback restoring snapshot 600 (pre-frame-600 state) cancels EVERYTHING:
+			oneFrameGate.on_rollback_restore(600);
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				!oneFrameGate.match_end_candidate_seen &&
+				oneFrameGate.match_end_candidate_sim_frame == -1 &&
+				!oneFrameGate.native_no_result_armed &&
+				!oneFrameGate.result_entered &&
+				oneFrameGate.result_entered_sim_frame == -1 &&
+				!oneFrameGate.native_fade_started &&
+				!oneFrameGate.should_commit_match_result(600, false, true, false, false),
+				"1-frame rollback restore (target == K) must cancel speculative KO and result entry");
+			// After commit, rollback restore must NOT undo a committed result:
+			oneFrameGate.on_finalize_winner(700, false);
+			oneFrameGate.mark_match_result_committed();
+			oneFrameGate.on_rollback_restore(700);
+			FUZZ_CHECK("DomainC-NativeGameEnd", oneFrameGate.match_result_committed,
+				"Committed MatchResult must stay committed across any restore call");
+			REACHED(NativeGameEndSameFrame1fRollbackCancel);
+
+			// 7e. autoSkipResults=false Victory Screen path holds Slot 0x71 (slow(4)) until detach:
+			MatchEndResultGateState vsGate{};
+			vsGate.on_finalize_winner(800, false);
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				vsGate.on_match_end_banner_state(true, false, true, false, false, false, 804, 804, false) ==
+				UpdateResultAction::kHoldForRollbackDetach &&
+				vsGate.on_match_end_banner_state(true, false, true, false, false, false, 808, 808, false) ==
+				UpdateResultAction::kTriggerDetachAndHold &&
+				vsGate.on_match_end_banner_state(false, false, true, false, false, false, 808, 808, false) ==
+				UpdateResultAction::kRunRetailResult,
+				"autoSkipResults=false must hold Slot 0x71 in slow(4) until rollback detaches");
+			REACHED(NativeGameEndAutoSkipFalseSlot71Hold);
+
+			// 7f. Asymmetric skip_results=1 vs 0 post-KO desync fence:
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				!ShouldSuppressPostMatchDesync(false, 295, 300) &&
+				!ShouldSuppressPostMatchDesync(true, 295, 0) &&
+				!ShouldSuppressPostMatchDesync(true, 295, 295) &&
+				ShouldSuppressPostMatchDesync(true, 295, 296) &&
+				ShouldSuppressPostMatchDesync(true, 295, 300),
+				"Post-KO desync fence must preserve 0..K gameplay desyncs and suppress only confirmed F > K");
+			REACHED(NativeGameEndPostKoDesyncFence);
+
+			// 7g. Mid-GAME! peer disconnect during Slot 0x71:
+			MatchEndResultGateState dcGate{};
+			dcGate.on_finalize_winner(3000, false);
+			dcGate.on_native_no_result_armed(3000, false);
+			dcGate.mark_match_result_committed();
+			FUZZ_CHECK("DomainC-NativeGameEnd",
+				!dcGate.should_host_force_detach(true, true, false, false, true, false, 0u, 2500u) &&
+				dcGate.should_host_force_detach(true, true, false, false, true, true, 0u, 200u),
+				"Connected native GAME! must not premature-detach, while mid-GAME! peer drop detaches immediately");
+			REACHED(NativeGameEndMidGamePeerQuitHostDetach);
 		}
 	}
 

@@ -67,8 +67,34 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 	inline constexpr uint32_t kConnectOrderPeerFirstWaitMs = 1000u;
 	inline constexpr uint32_t kConnectFailedAfterMs = 4000u;
-	inline constexpr uint32_t kPreMmNatHeadstartMs = 450u;
+	inline constexpr uint32_t kPreMmNatHeadstartMs = 2000u;
 	inline constexpr uint32_t kPreMmProbe6WaitCapMs = 400u;
+
+	// Formats canonical client-bound SM46 token matching server/crates/common/src/probe6.rs
+	// ("cid_<16 lowercase hex>"), or returns empty string when clientId == 0.
+	std::string FormatProbe6ClientToken(uint64_t clientId);
+
+	// Resolves default SM46 IPv6 probe hostname for an MM server hostname:
+	// "mm.4glory.gg" -> "mm6.4glory.gg" (parallel to BrawlOnline mm6.brawlonline.net),
+	// with graceful runtime fallback to mmHost AAAA if mm6 has no AAAA record yet.
+	std::string ResolveDefaultProbe6Host(std::string_view mmHost);
+
+	// Chosen VPN network (ZeroTier / Tailscale) parser matching BrawlOnline OnlineSettings.cpp
+	// (Tailscale /32 in 100.64.0.0/10 -> /10; home internet adapter guard #133).
+	struct ChosenNetplayNetwork
+	{
+		std::string address;
+		uint32_t addressBe = 0u;
+		uint32_t networkHost = 0u;
+		uint32_t maskHost = 0u;
+		bool isHomeAdapter = false;
+
+		bool Valid() const noexcept { return maskHost != 0u && addressBe != 0u && !isHomeAdapter; }
+		bool Contains(uint32_t ipv4Be) const noexcept;
+	};
+
+	ChosenNetplayNetwork ParseNetplayNetworkCidr(std::string_view rawCidr,
+	                                             uint32_t internetLocalIpv4Be = 0u) noexcept;
 
 	// Pure pre-Frame-0 RTT wait budget and honest 2-leg vs 1-leg route RTT helpers.
 	uint32_t ComputePreMatchRttWaitMs(uint16_t activeRelayRttMs) noexcept;
@@ -81,9 +107,10 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 	struct ConnectOrderEndpoint
 	{
-		std::string peerKey;      // Stable peer identifier (connect code, uid, or slot tag)
+		std::string peerKey;        // Stable peer identifier (connect code, uid, or slot tag)
 		uint16_t observedPort = 0u; // Server-observed external UDP port
 		uint16_t localPort = 0u;    // Local/LAN UDP port
+		int slot = -1;              // Optional match slot for per-peer hold_peer_first_v4 targeting
 
 		bool PortChangedOnTheWay() const noexcept
 		{
@@ -169,9 +196,11 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		bool relayOnly = false;
 		bool enableNatTraversal = true;
 		// Optional explicit SM46 probe6 server (or FORGLORY_PROBE6_HOST/PORT env).
-		// When empty, auto-discovers AAAA for mmHost:mmPort on non-loopback hostnames.
+		// When empty, auto-discovers AAAA for mm6.4glory.gg (fallback mmHost) on non-loopback hostnames.
 		std::string probe6Host;
 		uint16_t probe6Port = 0u;
+		uint16_t preferredProbe6LocalPort = 0u;
+		uint64_t probe6ClientId = 0u;
 		// Deterministic loopback-safe test overrides for NatPortMapper (zero LAN multicast).
 		bool useTestNatOverrides = false;
 		wiiunet::NatMapperTestOverrides testNatOverrides{};
@@ -219,7 +248,12 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		Ipv6HandoverBinding ReleaseIpv6PortForBind();
 
 		// Re-arms SM46 probing when returning to matchmaking after a match ends.
-		void EnsureProbe6Active(uint64_t nowUs = 0u);
+		// When preferredLocalPort != 0, binds localRoute.addr:preferredLocalPort (shared v4 port).
+		void EnsureProbe6Active(uint64_t nowUs = 0u, uint16_t preferredLocalPort = 0u);
+
+		// Associates the active SM4M client_id with SM46 probes so mm server can record
+		// server-verified ipv6_seen[cid_<16 hex>] (100% wire-compatible with 0.3.18 servers).
+		void SetProbe6ClientId(uint64_t clientId);
 
 		// Unmaps any active UPnP/PCP/NAT-PMP mapping and stops background workers.
 		void UnmapUdpPort();
@@ -251,8 +285,16 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 		void NoteDirectConnectOutcome(std::string_view peerKey, bool directConnected);
 		void ClearDirectConnectFailures();
 
-		// Evaluates ConnectOrder across all remote peers and sets cfg.peerFirstHoldback
-		// when any peer pair has prior direct failures and LetsPeerSendFirst() selects us.
+		// Evaluates per-peer ConnectOrder across all remote peers and sets
+		// target.hold_peer_first_v4 strictly on each failing pair (never freezing
+		// unrelated peers in 3P/4P rooms, BrawlOnline #990).
+		bool ApplyConnectOrderToRelayTargets(std::vector<wiiunet::RelayPeerTarget>& targets,
+		                                     std::string_view matchId,
+		                                     const ConnectOrderEndpoint& self,
+		                                     const std::vector<ConnectOrderEndpoint>& remotes) const;
+
+		// Evaluates ConnectOrder across all remote peers, populates per-peer
+		// RelayPeerTarget::hold_peer_first_v4, and sets informational cfg.peerFirstHoldback.
 		bool ApplyConnectOrderToWiiuNetConfig(Rollback::WiiuNetConfig& cfg,
 		                                      std::string_view matchId,
 		                                      const ConnectOrderEndpoint& self,
@@ -293,12 +335,17 @@ namespace ForGloryOnline::CoreBackend::NatTraversal
 
 		bool m_explicitProbe6 = false;
 		std::string m_effectiveProbe6Host;
+		std::string m_autoProbe6FallbackHost;
+		bool m_autoProbe6TriedFallback = false;
 		uint16_t m_effectiveProbe6Port = 0u;
+		uint16_t m_preferredProbe6LocalPort = 0u;
+		uint64_t m_probe6ClientId = 0u;
 		bool m_probe6Skipped = true;
 		bool m_autoProbe6Pending = false;
 		bool m_probe6ServerCfProxy = false;
 		bool m_probe6ServerLoopback = false;
 		uint16_t m_lastProbe6BoundPort = 0u;
+		std::string m_lastProbe6BindHost;
 		wiiunet::Ipv6Endpoint m_localIpv6{};
 		bool m_ipv6PortReleasedForMatch = false;
 		uint64_t m_lastProbe6TxUs = 0u;

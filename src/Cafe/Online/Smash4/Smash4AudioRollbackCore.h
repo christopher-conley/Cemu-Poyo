@@ -51,15 +51,18 @@ namespace Smash4AudioRollback
 		inline constexpr uint32_t kNuscKeyOffVa = 0x03672538u;       // nusc::BankHandle::KeyOff
 		inline constexpr uint32_t kNuscSoundStopVa = 0x03678D0Cu;    // nusc::SoundHandle::Stop
 		inline constexpr uint32_t kNuscSoundKeyOffVa = 0x03678C9Cu;  // nusc::SoundHandle::KeyOff
+		inline constexpr uint32_t kNuscSoundPauseVa = 0x03678EA8u;   // nusc::SoundHandle::Pause ('paus')
 		inline constexpr uint32_t kNuscHandleBindVa = 0x03673424u;
 		inline constexpr uint32_t kNuscHandleReleaseVa = 0x036733C0u;
 		inline constexpr uint32_t kAppNusBankUnloadVa = 0x033EBC0Cu;
 		// Verified USA v304 app::BgmStream::Play (0x02A626C8): plays stage/menu BGM streams
-		// via 0x033F0F04/0x033F0C7C and stores the 12-byte nusc::SoundHandle at r3 + 0x08.
+		// via 0x033F0F04/0x033F0C7C -> nusc::Stream::Play* and stores the 12-byte
+		// nusc::SoundHandle at r3 + 0x08 (full struct fields updated across [0x00..0x33]).
 		// NOTE: 0x0312086C is app::SoundSeq::Play (fighter/stage/item SFX banks, NOT BGM!).
 		inline constexpr uint32_t kAppBgmStreamPlayVa = 0x02A626C8u;
 		inline constexpr uint32_t kAppBgmPlayVa = kAppBgmStreamPlayVa;
 		inline constexpr uint32_t kAppBgmStreamHandleOff = 0x08u;
+		inline constexpr uint32_t kAppBgmStreamStructSize = 0x34u;
 
 		inline constexpr std::array<uint32_t, 4> kSigNuscPlay = {
 			0x7C0802A6u, 0x9421FFE0u, 0x93C10018u, 0x93E1001Cu
@@ -79,6 +82,9 @@ namespace Smash4AudioRollback
 		inline constexpr std::array<uint32_t, 4> kSigNuscSoundKeyOff = {
 			0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x3FE08000u
 		};
+		inline constexpr std::array<uint32_t, 4> kSigNuscSoundPause = {
+			0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x3FC08000u
+		};
 		inline constexpr std::array<uint32_t, 4> kSigNuscHandleBind = {
 			0x7C0802A6u, 0x9421FFF0u, 0x93C10008u, 0x7C7E1B78u
 		};
@@ -93,7 +99,7 @@ namespace Smash4AudioRollback
 		};
 		inline constexpr std::array<uint32_t, 4> kSigAppBgmPlay = kSigAppBgmStreamPlay;
 
-		inline constexpr size_t kAudioHookCount = 10u;
+		inline constexpr size_t kAudioHookCount = 11u;
 		inline constexpr std::array<HookSpec, kAudioHookCount> kAudioHooks = {{
 			{ kNuscPlayVa, kSigNuscPlay, "nusc::Bank::Play" },
 			{ kNuscPlayExVa, kSigNuscPlayEx, "nusc::Bank::PlayEx" },
@@ -101,6 +107,7 @@ namespace Smash4AudioRollback
 			{ kNuscKeyOffVa, kSigNuscKeyOff, "nusc::BankHandle::KeyOff" },
 			{ kNuscSoundStopVa, kSigNuscSoundStop, "nusc::SoundHandle::Stop" },
 			{ kNuscSoundKeyOffVa, kSigNuscSoundKeyOff, "nusc::SoundHandle::KeyOff" },
+			{ kNuscSoundPauseVa, kSigNuscSoundPause, "nusc::SoundHandle::Pause" },
 			{ kNuscHandleBindVa, kSigNuscHandleBind, "nusc::Handle::Bind" },
 			{ kNuscHandleReleaseVa, kSigNuscHandleRelease, "nusc::Handle::Release" },
 			{ kAppNusBankUnloadVa, kSigAppNusBankUnload, "app::NusBankImpl::Unload" },
@@ -481,6 +488,7 @@ namespace Smash4AudioRollback
 		bool isKeyOff = false;
 		bool isBankHandle = false;
 		bool isDeferredBgm = false;
+		bool isPause = false;
 	};
 
 	struct Stats
@@ -543,6 +551,17 @@ namespace Smash4AudioRollback
 			uint32_t objPtr = 0u;
 			bool isBgm = false;
 			bool matched = false;
+		};
+
+		struct BgmStreamEntry
+		{
+			uint32_t bgmStreamVa = 0u;
+			uint32_t arg4Hash = 0u;
+			uint32_t arg5 = 0u;
+			uint32_t arg6 = 0u;
+			uint32_t objPtr = 0u;
+			bool matched = false;
+			std::array<uint8_t, V304::kAppBgmStreamStructSize> structBytes{};
 		};
 
 		void SetHooksVerified(bool verified) noexcept
@@ -814,6 +833,11 @@ namespace Smash4AudioRollback
 				for (SoundEntry& e : it->second)
 					e.matched = false;
 			}
+			for (auto it = m_bgmStreamHistory.lower_bound(targetFrame); it != m_bgmStreamHistory.end(); ++it)
+			{
+				for (BgmStreamEntry& e : it->second)
+					e.matched = false;
+			}
 
 			// Cancel speculative BGM Stop/KeyOff commands on discarded frames so live BGM never cuts out.
 			for (auto it = m_deferredBgmStops.lower_bound(targetFrame); it != m_deferredBgmStops.end();)
@@ -1006,12 +1030,15 @@ namespace Smash4AudioRollback
 				it = m_history.erase(it);
 			}
 
-			// Promote confirmed BGM Stop/KeyOff commands into m_pendingStops (transferring their pin refs).
+			for (auto it = m_bgmStreamHistory.begin(); it != m_bgmStreamHistory.end() && it->first <= confirmedFrame;)
+				it = m_bgmStreamHistory.erase(it);
+
+			// Promote confirmed BGM Stop/KeyOff/Pause commands into m_pendingStops (transferring their pin refs).
 			for (auto it = m_deferredBgmStops.begin(); it != m_deferredBgmStops.end() && it->first <= confirmedFrame;)
 			{
 				for (const PendingStopCmd& cmd : it->second)
 				{
-					const uint8_t bit = cmd.isKeyOff ? 2u : 1u;
+					const uint8_t bit = cmd.isPause ? 4u : (cmd.isKeyOff ? 2u : 1u);
 					auto smIt = m_stoppedMask.find(cmd.objPtr);
 					if (smIt != m_stoppedMask.end() && (smIt->second & bit) != 0u)
 					{
@@ -1255,6 +1282,207 @@ namespace Smash4AudioRollback
 			if (m_pinRefs.find(obj) != m_pinRefs.end())
 				m_stoppedMask[obj] |= bit;
 			return StopAction::AllowImmediate;
+		}
+
+		// Evaluates nusc::SoundHandle::Pause (0x03678EA8, FourCC 'paus'):
+		// - Speculative pause (pauseFlag != 0) on a known BGM handle is deferred until ConfirmFrame
+		//   so rolled-back frames never leave live BGM permanently paused in excluded NUSound2 RAM.
+		// - Unpause (pauseFlag == 0) cancels any pending deferred BGM pause and executes immediately.
+		StopAction EvaluatePause(uint8_t* base, MemValidFn memValid, void* user,
+		                         uint32_t handle, uint32_t pauseFlag,
+		                         uint32_t curThreadVa) noexcept
+		{
+			if (!IsActiveFast() || !base)
+				return StopAction::AllowImmediate;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user) || !CheckMem(memValid, user, handle, 12u))
+				return StopAction::AllowImmediate;
+			const uint32_t obj = ReadBe32(base, handle + 0u);
+			const uint32_t hgen = ReadBe32(base, handle + 4u);
+			if (hgen != m_sessionGen || !InHeapLocked(obj))
+				return StopAction::AllowImmediate;
+
+			if (pauseFlag == 0u)
+			{
+				for (auto it = m_deferredBgmStops.begin(); it != m_deferredBgmStops.end() && it->first <= m_curFrame;)
+				{
+					auto& vec = it->second;
+					size_t keep = 0u;
+					for (size_t i = 0u; i < vec.size(); ++i)
+					{
+						if (vec[i].isPause && vec[i].objPtr == obj)
+							ReleasePinRefLocked(base, vec[i].objPtr, true);
+						else
+							vec[keep++] = vec[i];
+					}
+					vec.resize(keep);
+					if (vec.empty())
+						it = m_deferredBgmStops.erase(it);
+					else
+						++it;
+				}
+				if (auto smIt = m_stoppedMask.find(obj); smIt != m_stoppedMask.end())
+					smIt->second &= static_cast<uint8_t>(~4u);
+				return StopAction::AllowImmediate;
+			}
+
+			if (IsBgmTargetLocked(base, memValid, user, obj, false) && m_curFrame > m_lastConfirmedFrame)
+			{
+				const auto smIt = m_stoppedMask.find(obj);
+				if (smIt != m_stoppedMask.end() && (smIt->second & 4u) != 0u)
+				{
+					++m_stats.suppressedStops;
+					return StopAction::Suppress;
+				}
+				for (const auto& [fIdx, vec] : m_deferredBgmStops)
+				{
+					if (fIdx > m_curFrame)
+						break;
+					for (const PendingStopCmd& existing : vec)
+					{
+						if (existing.isPause && existing.objPtr == obj && existing.fadeMs == pauseFlag)
+							return StopAction::DeferUntilConfirm;
+					}
+				}
+				AcquirePinRefLocked(base, obj, true);
+				m_deferredBgmStops[m_curFrame].push_back(PendingStopCmd{ obj, pauseFlag, false, false, true, true });
+				++m_stats.bgmStopsDeferred;
+				return StopAction::DeferUntilConfirm;
+			}
+			return StopAction::AllowImmediate;
+		}
+
+		// Deduplicates app::BgmStream::Play (0x02A626C8) across rollbacks: if this frame already
+		// created a live BGM stream via unhooked nusc::Stream::Play* (0x03673CA4/0x03673BC0),
+		// re-attach the live pinned SoundObj and restore BgmStream struct fields without re-running
+		// 0x033EFF70 (Pause+Stop) or destroying the active BGM stream.
+		bool OnBgmStreamPlayBegin(uint8_t* base, MemValidFn memValid, void* user,
+		                          uint32_t bgmStreamVa, uint32_t arg4, uint32_t arg5, uint32_t arg6,
+		                          uint32_t curThreadVa,
+		                          uint32_t& outMatchedObj,
+		                          std::array<uint8_t, V304::kAppBgmStreamStructSize>& outStructBytes) noexcept
+		{
+			outMatchedObj = 0u;
+			if (!IsActiveFast() || !base || bgmStreamVa == 0u)
+				return false;
+			std::lock_guard lk(m_mtx);
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) ||
+			    !NusGenValidLocked(base, memValid, user))
+				return false;
+			const auto hit = m_bgmStreamHistory.find(m_curFrame);
+			if (hit == m_bgmStreamHistory.end())
+				return false;
+			const uint32_t h4 = HashBgmStreamArg4(base, memValid, user, arg4);
+			for (BgmStreamEntry& e : hit->second)
+			{
+				if (!e.matched && e.bgmStreamVa == bgmStreamVa && e.arg4Hash == h4 &&
+				    e.arg5 == arg5 && e.arg6 == arg6 && InHeapLocked(e.objPtr) &&
+				    ReadBe32(base, e.objPtr + V304::kNusObjRefCountOff) > 0u)
+				{
+					e.matched = true;
+					outMatchedObj = e.objPtr;
+					outStructBytes = e.structBytes;
+					// If bgmStreamVa currently points to a different prior BGM stream (e.g.
+					// Hurry-Up track switch re-running on resim), re-queue deferred Stop for the
+					// superseded stream so both tracks never overlap after ConfirmFrame.
+					const uint32_t handleVa = bgmStreamVa + V304::kAppBgmStreamHandleOff;
+					if (CheckMem(memValid, user, handleVa, 12u))
+					{
+						const uint32_t prevObj = ReadBe32(base, handleVa + 0u);
+						const uint32_t prevGen = ReadBe32(base, handleVa + 4u);
+						const uint32_t prevMagic = ReadBe32(base, handleVa + 8u);
+						if (prevObj != 0u && prevObj != e.objPtr && prevGen == m_sessionGen &&
+						    prevMagic == V304::kNusHandleMagic && InHeapLocked(prevObj) &&
+						    m_curFrame > m_lastConfirmedFrame)
+						{
+							AcquirePinRefLocked(base, prevObj, true);
+							m_deferredBgmStops[m_curFrame].push_back(
+								PendingStopCmd{ prevObj, 0u, false, false, true, false });
+							++m_stats.bgmStopsDeferred;
+						}
+					}
+					if (const auto sit = m_history.find(m_curFrame); sit != m_history.end())
+					{
+						for (SoundEntry& se : sit->second)
+						{
+							if (!se.matched && se.objPtr == e.objPtr)
+							{
+								se.matched = true;
+								se.isBgm = true;
+								break;
+							}
+						}
+					}
+					RecordBgmObjLocked(base, e.objPtr, m_heapBase, m_heapEnd);
+					++m_stats.bgmPreserved;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Observes AND pins newly started app::BgmStream::Play SoundObjs so BeforeRestore can
+		// never drop refCount -> 0 when rolling back a mid-match stream start (e.g. stage intro
+		// BGM, pinch/Hurry-Up, or Sudden Death track switch).
+		void OnBgmStreamPlayAfterOrig(uint8_t* base, MemValidFn memValid, void* user,
+		                              uint32_t bgmStreamVa, uint32_t arg4, uint32_t arg5, uint32_t arg6,
+		                              uint32_t curThreadVa) noexcept
+		{
+			if (!base || bgmStreamVa == 0u ||
+			    static_cast<uint64_t>(bgmStreamVa) + V304::kAppBgmStreamStructSize > UINT32_MAX)
+				return;
+			std::lock_guard lk(m_mtx);
+			uint32_t sgen = 0u;
+			uint32_t heapBase = 0u;
+			uint32_t heapEnd = 0u;
+			if (!ReadNusHeapWindowLocked(base, memValid, user, sgen, heapBase, heapEnd))
+				return;
+			SyncObservedSessionGenLocked(sgen);
+			const uint32_t handleVa = bgmStreamVa + V304::kAppBgmStreamHandleOff;
+			if (!CheckMem(memValid, user, handleVa, 12u))
+				return;
+			const uint32_t obj = ReadBe32(base, handleVa + 0u);
+			const uint32_t hgen = ReadBe32(base, handleVa + 4u);
+			const uint32_t hmagic = ReadBe32(base, handleVa + 8u);
+			if (hgen != sgen || hmagic != V304::kNusHandleMagic || !AddrInHeapRange(obj, heapBase, heapEnd))
+				return;
+			RecordBgmObjLocked(base, obj, heapBase, heapEnd);
+
+			if (!m_active || !m_inFrame || IsExcludedThreadLocked(curThreadVa) || sgen != m_sessionGen)
+				return;
+			const uint32_t h4 = HashBgmStreamArg4(base, memValid, user, arg4);
+			AcquirePinRefLocked(base, obj, true);
+			m_history[m_curFrame].push_back(SoundEntry{ 0u, h4, obj, true, true });
+			BgmStreamEntry entry{};
+			entry.bgmStreamVa = bgmStreamVa;
+			entry.arg4Hash = h4;
+			entry.arg5 = arg5;
+			entry.arg6 = arg6;
+			entry.objPtr = obj;
+			entry.matched = true;
+			if (CheckMem(memValid, user, bgmStreamVa, V304::kAppBgmStreamStructSize))
+				std::memcpy(entry.structBytes.data(), base + bgmStreamVa, V304::kAppBgmStreamStructSize);
+			m_bgmStreamHistory[m_curFrame].push_back(entry);
+			++m_stats.playsRecorded;
+		}
+
+		// Erases unloaded menu/stage BGM banks from m_sessionBgmBanks even while rollback is
+		// inactive so later heap address reuse for SFX banks cannot misclassify SFX as BGM.
+		void OnInactiveBankUnload(const uint8_t* base, MemValidFn memValid, void* user, uint32_t bankImpl) noexcept
+		{
+			if (!base || bankImpl == 0u)
+				return;
+			std::lock_guard lk(m_mtx);
+			const uint64_t bankHdr64 = static_cast<uint64_t>(bankImpl) + V304::kAppNusBankImplHandleOff;
+			if (bankHdr64 > UINT32_MAX || !CheckMem(memValid, user, static_cast<uint32_t>(bankHdr64), 12u))
+				return;
+			const uint32_t bankObj = ReadBe32(base, static_cast<uint32_t>(bankHdr64));
+			if (bankObj != 0u)
+			{
+				m_sessionBgmBanks.erase(bankObj);
+				m_bgmBanks.erase(bankObj);
+			}
 		}
 
 		bool ShouldSuppressStopOrKeyOff(uint8_t* base, MemValidFn memValid, void* user,
@@ -1531,11 +1759,48 @@ namespace Smash4AudioRollback
 			}
 		}
 
+		static uint32_t HashBgmStreamArg4(const uint8_t* base, MemValidFn memValid, void* user, uint32_t arg4) noexcept
+		{
+			uint32_t h = 2166136261u;
+			if (base && arg4 != 0u && CheckMem(memValid, user, arg4, 1u))
+			{
+				bool looksLikeAscii = true;
+				uint32_t len = 0u;
+				for (; len < 64u; ++len)
+				{
+					const uint64_t a64 = static_cast<uint64_t>(arg4) + len;
+					if (a64 > UINT32_MAX || !CheckMem(memValid, user, static_cast<uint32_t>(a64), 1u))
+						break;
+					const uint8_t c = base[static_cast<uint32_t>(a64)];
+					if (c == 0u)
+						break;
+					if (c < 0x20u || c > 0x7Eu)
+					{
+						looksLikeAscii = false;
+						break;
+					}
+					h = (h ^ c) * 16777619u;
+				}
+				if (looksLikeAscii && len > 0u)
+					return h;
+			}
+			return arg4;
+		}
+
 		void PruneDeadSessionBgmLocked(const uint8_t* base, uint32_t heapBase, uint32_t heapEnd) noexcept
 		{
 			for (auto it = m_sessionBgmBanks.begin(); it != m_sessionBgmBanks.end();)
 			{
-				if (!AddrInHeapRange(*it, heapBase, heapEnd))
+				bool dead = !AddrInHeapRange(*it, heapBase, heapEnd, V304::kNusBankObjUnloadedFlagOff + 1u);
+				if (!dead && base)
+				{
+					const uint32_t refCnt = ReadBe32(base, *it + V304::kNusObjRefCountOff);
+					const uint8_t unloaded = base[*it + V304::kNusBankObjUnloadedFlagOff];
+					const uint32_t vtbl = ReadBe32(base, *it + V304::kNusObjVtableOff);
+					if (refCnt == 0u || unloaded != 0u || (vtbl != 0u && vtbl != V304::kNusBankObjVtableVa))
+						dead = true;
+				}
+				if (dead)
 					it = m_sessionBgmBanks.erase(it);
 				else
 					++it;
@@ -1797,6 +2062,7 @@ namespace Smash4AudioRollback
 			m_pinRefs.clear();
 			m_deltas.clear();
 			m_history.clear();
+			m_bgmStreamHistory.clear();
 			m_deferredBgmStops.clear();
 			m_deferredBgmBankUnloads.clear();
 			m_stoppedMask.clear();
@@ -1832,10 +2098,11 @@ namespace Smash4AudioRollback
 
 		std::map<int32_t, std::unordered_map<uint32_t, int32_t>> m_deltas;
 		std::map<int32_t, std::vector<SoundEntry>> m_history;
+		std::map<int32_t, std::vector<BgmStreamEntry>> m_bgmStreamHistory;
 		std::map<int32_t, std::vector<PendingStopCmd>> m_deferredBgmStops;
 		std::map<int32_t, std::vector<uint32_t>> m_deferredBgmBankUnloads;
 		std::unordered_map<uint32_t, uint32_t> m_pinRefs;
-		std::unordered_map<uint32_t, uint8_t> m_stoppedMask; // bit 0 = Stop, bit 1 = KeyOff
+		std::unordered_map<uint32_t, uint8_t> m_stoppedMask; // bit 0 = Stop, bit 1 = KeyOff, bit 2 = Pause
 		std::unordered_set<uint32_t> m_bgmBanks;
 		std::unordered_set<uint32_t> m_bgmObjs;
 		std::unordered_set<uint32_t> m_sessionBgmBanks;

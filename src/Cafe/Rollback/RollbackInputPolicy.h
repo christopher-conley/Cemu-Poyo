@@ -37,7 +37,8 @@ namespace Rollback
 	// without waiting for CompleteHandshake to flip IsNetConnected()=true, and before
 	// StepSession() delivers Frame 0), keep every active GC slot connected and neutral
 	// so guest PadManager never observes an HPAD unplug blackout or wall-clock race.
-	inline bool FillPreFrameZeroRollbackGcPorts(
+	inline bool FillPreFrameZeroRollbackAdapterGcPorts(
+		uint32_t adapterIndex,
 		bool isSessionRunning,
 		bool isNetConnected,
 		bool isGameplayRollbackEligible,
@@ -51,9 +52,10 @@ namespace Rollback
 		if (!isSessionRunning && !(netRollbackActive && isGameplayRollbackEligible))
 			return false;
 
-		if (netRollbackActive)
+		if (netRollbackActive && adapterIndex < 2u)
 		{
-			const uint8_t activeGcMask = static_cast<uint8_t>(netActiveSlotMask & gcModeSlotMask);
+			const uint8_t shift = static_cast<uint8_t>(adapterIndex * 4u);
+			const uint8_t activeGcMask = static_cast<uint8_t>((netActiveSlotMask & gcModeSlotMask) >> shift);
 			for (size_t p = 0; p < GameCube::kNumPorts; ++p)
 			{
 				if ((activeGcMask & (1u << p)) != 0u)
@@ -61,6 +63,43 @@ namespace Rollback
 			}
 		}
 		return true;
+	}
+
+	inline bool FillPreFrameZeroRollbackGcPorts(
+		bool isSessionRunning,
+		bool isNetConnected,
+		bool isGameplayRollbackEligible,
+		uint8_t netActiveSlotMask,
+		uint8_t gcModeSlotMask,
+		std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts,
+		bool isNetMatchLaunching = false) noexcept
+	{
+		return FillPreFrameZeroRollbackAdapterGcPorts(
+			0u, isSessionRunning, isNetConnected, isGameplayRollbackEligible,
+			netActiveSlotMask, gcModeSlotMask, outPorts, isNetMatchLaunching);
+	}
+
+	// Determines whether nn_hpad Adapter #2 (ggggChan == 1, channels 4..7) is active:
+	// - When rollback/netplay topology is active, adapter 1 is strictly driven by active
+	//   rollback GC slots 4..7 so a second physical USB adapter can never leak into 2P-4P
+	//   online matches while 5-8P online rooms stay 100% deterministic.
+	// - Outside rollback/netplay, adapter 1 is suppressed whenever OnlinePlugin blocks
+	//   secondary GC controllers (Online CSS, Stage Strike, Online modals, Practice queue)
+	//   so physical ports 4..7 never leak unblocked inputs into online menus, while offline
+	//   local 5-8P Smash remains 100% live whenever a second WUP-028 adapter is connected.
+	inline constexpr bool EvaluateHpadAdapter1Active(
+		bool rollbackTopologyActive,
+		uint8_t netActiveSlotMask,
+		uint8_t gcModeSlotMask,
+		bool emulationEnabled,
+		bool physicalAdapter1Connected,
+		bool blockSecondaryAdapter = false) noexcept
+	{
+		if (rollbackTopologyActive)
+			return ((netActiveSlotMask & gcModeSlotMask & 0xF0u) != 0u);
+		if (blockSecondaryAdapter)
+			return false;
+		return emulationEnabled && physicalAdapter1Connected;
 	}
 
 	// Returns true when live host KPAD channels must be suppressed (reported as
@@ -264,20 +303,39 @@ namespace Rollback
 
 	inline constexpr uint16_t EncodeMappedShoulderCode(uint16_t gcBit) noexcept
 	{
-		if (gcBit == GameCube::BTN_L) return 1u;
-		if (gcBit == GameCube::BTN_R) return 2u;
-		if (gcBit == GameCube::BTN_Z) return 3u;
-		return 0u;
+		switch (gcBit)
+		{
+		case GameCube::BTN_L:     return 1u;
+		case GameCube::BTN_R:     return 2u;
+		case GameCube::BTN_Z:     return 3u;
+		case GameCube::BTN_A:     return 4u;
+		case GameCube::BTN_B:     return 5u;
+		case GameCube::BTN_X:     return 6u;
+		case GameCube::BTN_Y:     return 7u;
+		case GameCube::BTN_UP:    return 8u;
+		case GameCube::BTN_DOWN:  return 9u;
+		case GameCube::BTN_LEFT:  return 10u;
+		case GameCube::BTN_RIGHT: return 11u;
+		default:                  return 0u;
+		}
 	}
 
 	inline constexpr uint16_t DecodeMappedShoulderCode(uint16_t code) noexcept
 	{
-		switch (code & 3u)
+		switch (code & 0xFu)
 		{
-		case 1u: return GameCube::BTN_L;
-		case 2u: return GameCube::BTN_R;
-		case 3u: return GameCube::BTN_Z;
-		default: return 0u;
+		case 1u:  return GameCube::BTN_L;
+		case 2u:  return GameCube::BTN_R;
+		case 3u:  return GameCube::BTN_Z;
+		case 4u:  return GameCube::BTN_A;
+		case 5u:  return GameCube::BTN_B;
+		case 6u:  return GameCube::BTN_X;
+		case 7u:  return GameCube::BTN_Y;
+		case 8u:  return GameCube::BTN_UP;
+		case 9u:  return GameCube::BTN_DOWN;
+		case 10u: return GameCube::BTN_LEFT;
+		case 11u: return GameCube::BTN_RIGHT;
+		default:  return 0u;
 		}
 	}
 
@@ -285,18 +343,18 @@ namespace Rollback
 	{
 		return static_cast<uint16_t>(
 			(EncodeMappedShoulderCode(r.gcBitForL)  << 0u) |
-			(EncodeMappedShoulderCode(r.gcBitForR)  << 2u) |
-			(EncodeMappedShoulderCode(r.gcBitForZL) << 4u) |
-			(EncodeMappedShoulderCode(r.gcBitForZR) << 6u));
+			(EncodeMappedShoulderCode(r.gcBitForR)  << 4u) |
+			(EncodeMappedShoulderCode(r.gcBitForZL) << 8u) |
+			(EncodeMappedShoulderCode(r.gcBitForZR) << 12u));
 	}
 
 	inline constexpr MappedShoulderRouting UnpackMappedShoulderRouting(uint16_t packed) noexcept
 	{
 		MappedShoulderRouting r{};
-		r.gcBitForL  = DecodeMappedShoulderCode((packed >> 0u) & 3u);
-		r.gcBitForR  = DecodeMappedShoulderCode((packed >> 2u) & 3u);
-		r.gcBitForZL = DecodeMappedShoulderCode((packed >> 4u) & 3u);
-		r.gcBitForZR = DecodeMappedShoulderCode((packed >> 6u) & 3u);
+		r.gcBitForL  = DecodeMappedShoulderCode((packed >> 0u) & 0xFu);
+		r.gcBitForR  = DecodeMappedShoulderCode((packed >> 4u) & 0xFu);
+		r.gcBitForZL = DecodeMappedShoulderCode((packed >> 8u) & 0xFu);
+		r.gcBitForZR = DecodeMappedShoulderCode((packed >> 12u) & 0xFu);
 		return r;
 	}
 
@@ -336,6 +394,53 @@ namespace Rollback
 		if (zrDown) btns |= routing.gcBitForZR;
 		if (minusDown) btns |= GameCube::BTN_Z;
 		return btns;
+	}
+
+	// Single-source-of-truth VPAD bitmask -> GameCube HPAD button bitmask projection
+	// honoring active MappedShoulderRouting (default retail Pro/GamePad parity:
+	// L -> GC L, R -> GC R, ZL -> GC Z, ZR -> GC Z, Minus -> GC Z; never mirrors ZL onto L).
+	inline constexpr uint16_t MapVpadButtonsToGcWithRouting(
+		uint32_t vpadBits,
+		const MappedShoulderRouting& routing) noexcept
+	{
+		uint16_t b = 0u;
+		if (vpadBits & 0x8000u) b |= GameCube::BTN_A;
+		if (vpadBits & 0x4000u) b |= GameCube::BTN_B;
+		if (vpadBits & 0x2000u) b |= GameCube::BTN_X;
+		if (vpadBits & 0x1000u) b |= GameCube::BTN_Y;
+		if (vpadBits & 0x0800u) b |= GameCube::BTN_LEFT;
+		if (vpadBits & 0x0400u) b |= GameCube::BTN_RIGHT;
+		if (vpadBits & 0x0200u) b |= GameCube::BTN_UP;
+		if (vpadBits & 0x0100u) b |= GameCube::BTN_DOWN;
+		if (vpadBits & 0x0008u) b |= GameCube::BTN_START;
+		b |= ApplyMappedShouldersToGcButtons(
+			(vpadBits & 0x0020u) != 0u, // L
+			(vpadBits & 0x0010u) != 0u, // R
+			(vpadBits & 0x0080u) != 0u, // ZL
+			(vpadBits & 0x0040u) != 0u, // ZR
+			(vpadBits & 0x0004u) != 0u, // Minus
+			routing);
+		return b;
+	}
+
+	// Canonical reverse mapping for Smash4CrossplayHpad -> VPAD bitmask matching default
+	// retail Pro/GamePad shoulder parity (GC L -> L, GC R -> R, GC Z -> ZR).
+	inline constexpr uint32_t MapGcButtonsToVpadDefault(uint16_t gcButtons) noexcept
+	{
+		uint32_t v = 0u;
+		if (gcButtons & GameCube::BTN_A)     v |= 0x8000u;
+		if (gcButtons & GameCube::BTN_B)     v |= 0x4000u;
+		if (gcButtons & GameCube::BTN_X)     v |= 0x2000u;
+		if (gcButtons & GameCube::BTN_Y)     v |= 0x1000u;
+		if (gcButtons & GameCube::BTN_LEFT)  v |= 0x0800u;
+		if (gcButtons & GameCube::BTN_RIGHT) v |= 0x0400u;
+		if (gcButtons & GameCube::BTN_UP)    v |= 0x0200u;
+		if (gcButtons & GameCube::BTN_DOWN)  v |= 0x0100u;
+		if (gcButtons & GameCube::BTN_START) v |= 0x0008u;
+		if (gcButtons & GameCube::BTN_L)     v |= 0x0020u;
+		if (gcButtons & GameCube::BTN_R)     v |= 0x0010u;
+		if (gcButtons & GameCube::BTN_Z)     v |= 0x0040u;
+		return v;
 	}
 
 	// Digital-only trigger byte helper for mapped controllers (VPAD / Pro / Classic / Wiimote).

@@ -912,6 +912,7 @@ namespace
 
 		s_fi.active = s4.chatActive;
 		s_fi.inMatch = (s4.state == Smash4Online::State::InMatchRollback);
+		s_fi.matchEnding = s4.matchEnding;
 		s_fi.onCss = s4.onOnlineCss;
 		s_fi.onStageSelect = (s4.state == Smash4Online::State::StageStriking)
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1043,28 +1044,31 @@ namespace
 		// Pure Wii U red has lower perceived luminance on dark charcoal than emerald; lift text slightly while keeping the pill border pure For Glory red.
 		const ImU32 modeTextCol = isRanked ? MixColor(pal.accentRanked, IM_COL32(255, 196, 196, 255), 0.34f) : modeAccent;
 		const char* cancelBtn = s4.localPadIsGc ? "START" : "+";
+		const float holdProg = std::clamp(s4.practiceCancelHoldProgress, 0.0f, 1.0f);
+		const bool showingHoldBar = (holdProg > 0.02f);
+		const char* cancelVerb = showingHoldBar ? "Holding " : "Hold ";
 		const float sz = v.smallSz * 0.90f;
 		const float modeSz = v.smallSz * 0.92f;
 		const float bSz = sz * 0.92f;
 		const float sepW = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, "  |  ").x;
 		const float wMode = v.big->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x;
 		const float wStatus = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x;
-		const float wHold = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, "Press ").x;
+		const float wHold = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelVerb).x;
 		const float wBtn = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, cancelBtn);
 		const float wTail = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x;
 		const float padX = 16.0f * v.sc;
 		const float pillW = wMode + sepW + wStatus + sepW + wHold + wBtn + wTail + padX * 2.0f;
 		const float badgeH = std::ceil(bSz * 1.32f);
-		const float pillH = badgeH + 14.0f * v.sc;
+		const float pillH = badgeH + 14.0f * v.sc + (showingHoldBar ? 3.0f * v.sc : 0.0f);
 		const float px0 = std::round(v.px(0.50f) - pillW * 0.5f);
 		const float py0 = std::round(v.py(0.032f));
 
 		AddTranslucentCard(v.dl, ImVec2(px0, py0), ImVec2(px0 + pillW, py0 + pillH), pillH * 0.5f, v.sc,
-			pal.cardFillSoft, FadeColor(modeAccent, 0.72f), 1.3f, 0.75f);
+			pal.cardFillSoft, FadeColor(showingHoldBar ? pal.accentRed : modeAccent, showingHoldBar ? 0.90f : 0.72f), 1.3f, 0.75f);
 
 		float tx = px0 + padX;
-		const float ty = py0 + (pillH - sz) * 0.5f;
-		const float mty = py0 + (pillH - modeSz) * 0.5f;
+		const float ty = py0 + (pillH - sz) * 0.5f - (showingHoldBar ? 1.0f * v.sc : 0.0f);
+		const float mty = py0 + (pillH - modeSz) * 0.5f - (showingHoldBar ? 1.0f * v.sc : 0.0f);
 		AddShadowText(v.dl, v.big, modeSz, ImVec2(tx, mty), modeTextCol, modeLbl.c_str(), nullptr, 220);
 		tx += wMode;
 		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, "  |  ");
@@ -1073,10 +1077,22 @@ namespace
 		tx += wStatus;
 		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, "  |  ");
 		tx += sepW;
-		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), pal.textSecondary, "Press ");
+		const ImU32 cancelTxtCol = showingHoldBar ? pal.accentCoral : pal.textSecondary;
+		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), cancelTxtCol, cancelVerb);
 		tx += wHold;
-		tx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(tx, py0 + (pillH - badgeH) * 0.5f), cancelBtn, pal.accentRed, pal.textPrimary);
-		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), pal.textSecondary, " to cancel");
+		tx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(tx, py0 + (pillH - badgeH) * 0.5f - (showingHoldBar ? 1.0f * v.sc : 0.0f)), cancelBtn, pal.accentRed, pal.textPrimary);
+		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), cancelTxtCol, " to cancel");
+		if (showingHoldBar)
+		{
+			const float progPad = pillH * 0.45f;
+			const float progW = std::max(8.0f, pillW - progPad * 2.0f);
+			const float barH = std::max(2.0f, 2.5f * v.sc);
+			const float barY0 = py0 + pillH - barH - 2.0f * v.sc;
+			v.dl->AddRectFilled(ImVec2(px0 + progPad, barY0), ImVec2(px0 + progPad + progW, barY0 + barH),
+				IM_COL32(255, 255, 255, 42), barH * 0.5f);
+			v.dl->AddRectFilled(ImVec2(px0 + progPad, barY0), ImVec2(px0 + progPad + progW * holdProg, barY0 + barH),
+				pal.accentRed, barH * 0.5f);
+		}
 	}
 
 	// BrawlOnline-parity TOP-LEFT minimal Ping HUD (default: green/yellow/red dot + "XX ms" only,

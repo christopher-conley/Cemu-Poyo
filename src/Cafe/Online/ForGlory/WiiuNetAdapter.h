@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -71,6 +72,7 @@ namespace Rollback
 		std::vector<wiiunet::RelayPeerTarget> relayPeerTargets;
 		std::string relayHost;
 		uint16_t relayPort = 0u;
+		std::vector<wiiunet::RelayRegionEndpoint> backupRelays;
 		uint64_t relayToken = 0u;
 		uint64_t connectToken = 0u;
 		uint32_t relayRoomId = 0u;
@@ -82,12 +84,15 @@ namespace Rollback
 		bool carrierChangedPortDslite = false;
 		bool peerFirstHoldback = false; // ConnectOrder (#990) failed-connect P2P order reversal holdback
 		uint32_t peerFirstWaitMs = 1000u;
+		uint64_t preOpenedRouterUs = 0u; // Pre-close TTL=2 opener timestamp from TakeCompletedMatch (#325/#739)
 		std::string matchIdStr;
 		std::string localPeerKey;
 		bool enableUpnpNatpmp = true;
 		bool enableLowTtlOpener = true;
 		bool enableLowPortPunch = true;
 		bool enablePortStridePrediction = true;
+		// Optional live persistent pre-match RelayClient adopted with zero unbind window.
+		std::shared_ptr<wiiunet::RelayClient> adoptedRelay;
 		wiiunet::NetImpairmentConfig impairment{};
 	};
 
@@ -311,18 +316,25 @@ namespace Rollback
 
 	// -------------------------------------------------------------------------
 	// P0-5: CrossplayDigestV2 sub-digest exchange & mismatch attribution mask
-	// (bit0=rng, bit1=glob, bit2=f0, bit3=f1)
+	// (bit0=rng, bit1=glob, bits 2..9 = f0..f7)
 	// -------------------------------------------------------------------------
 	inline constexpr uint8_t kSetupActionDesyncDigestV2 = 0x54u;
 	inline constexpr size_t kDesyncDigestV2WireBytes = 22u;
+	inline constexpr size_t kDesyncDigestV3WireBytes = 175u;
 
 	struct DesyncDigestV2Summary
 	{
 		int32_t frame = -1;
+		int32_t peerSlot = -1; // Authenticated sender slot (0..7) on receive
 		uint32_t rngCrc = 0u;
 		uint32_t globalCrc = 0u;
 		uint32_t f0Crc = 0u;
 		uint32_t f1Crc = 0u;
+		std::array<uint32_t, 8> fighterCrcs{};
+		std::array<std::array<uint16_t, 8>, 8> fighterSubCrc16{};
+		uint8_t slotCount = 2u;
+		bool hasExtendedSlots = false;
+		bool hasSubFields = false;
 		bool valid = false;
 	};
 
@@ -339,18 +351,64 @@ namespace Rollback
 			out[off + 2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
 			out[off + 3] = static_cast<uint8_t>(v & 0xFFu);
 		};
+		const uint32_t f0 = (d.hasExtendedSlots && d.f0Crc == 0u) ? d.fighterCrcs[0] : d.f0Crc;
+		const uint32_t f1 = (d.hasExtendedSlots && d.f1Crc == 0u) ? d.fighterCrcs[1] : d.f1Crc;
 		putBe32(2u, static_cast<uint32_t>(d.frame));
 		putBe32(6u, d.rngCrc);
 		putBe32(10u, d.globalCrc);
-		putBe32(14u, d.f0Crc);
-		putBe32(18u, d.f1Crc);
+		putBe32(14u, f0);
+		putBe32(18u, f1);
+		return true;
+	}
+
+	inline bool EncodeDesyncDigestV3Wire(const DesyncDigestV2Summary& d,
+	                                     std::array<uint8_t, kDesyncDigestV3WireBytes>& out) noexcept
+	{
+		if (!d.valid || d.frame < 0)
+			return false;
+		out.fill(0u);
+		out[0] = 'D';
+		out[1] = '3';
+		auto putBe32 = [&](size_t off, uint32_t v) noexcept {
+			out[off + 0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+			out[off + 1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+			out[off + 2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+			out[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+		};
+		auto putBe16 = [&](size_t off, uint16_t v) noexcept {
+			out[off + 0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+			out[off + 1] = static_cast<uint8_t>(v & 0xFFu);
+		};
+		putBe32(2u, static_cast<uint32_t>(d.frame));
+		putBe32(6u, d.rngCrc);
+		putBe32(10u, d.globalCrc);
+		const uint8_t slots = std::min<uint8_t>(d.slotCount, 8u);
+		out[14] = static_cast<uint8_t>((slots & 0x0Fu) | (d.hasSubFields ? 0x10u : 0x00u));
+		std::array<uint32_t, 8> fc = d.fighterCrcs;
+		if (!d.hasExtendedSlots)
+		{
+			fc[0] = d.f0Crc;
+			fc[1] = d.f1Crc;
+		}
+		else
+		{
+			if (d.f0Crc != 0u && fc[0] == 0u) fc[0] = d.f0Crc;
+			if (d.f1Crc != 0u && fc[1] == 0u) fc[1] = d.f1Crc;
+		}
+		for (size_t s = 0u; s < 8u; ++s)
+			putBe32(15u + s * 4u, fc[s]);
+		for (size_t s = 0u; s < 8u; ++s)
+		{
+			for (size_t k = 0u; k < 8u; ++k)
+				putBe16(47u + (s * 8u + k) * 2u, d.fighterSubCrc16[s][k]);
+		}
 		return true;
 	}
 
 	inline bool DecodeDesyncDigestV2Wire(const uint8_t* data, size_t len, DesyncDigestV2Summary& out) noexcept
 	{
 		out = DesyncDigestV2Summary{};
-		if (data == nullptr || len < kDesyncDigestV2WireBytes || data[0] != 'D' || data[1] != '2')
+		if (data == nullptr || len < kDesyncDigestV2WireBytes || data[0] != 'D')
 			return false;
 		auto getBe32 = [&](size_t off) noexcept -> uint32_t {
 			return (static_cast<uint32_t>(data[off + 0]) << 24u) |
@@ -358,6 +416,39 @@ namespace Rollback
 			       (static_cast<uint32_t>(data[off + 2]) << 8u) |
 			       static_cast<uint32_t>(data[off + 3]);
 		};
+		auto getBe16 = [&](size_t off) noexcept -> uint16_t {
+			return static_cast<uint16_t>((static_cast<uint16_t>(data[off + 0]) << 8u) |
+			                             static_cast<uint16_t>(data[off + 1]));
+		};
+		if (data[1] == '3' && len >= kDesyncDigestV3WireBytes)
+		{
+			const uint32_t rawFrame = getBe32(2u);
+			if (rawFrame > 10000000u)
+				return false;
+			out.frame = static_cast<int32_t>(rawFrame);
+			out.rngCrc = getBe32(6u);
+			out.globalCrc = getBe32(10u);
+			const uint8_t flags = data[14];
+			out.slotCount = std::min<uint8_t>(static_cast<uint8_t>(flags & 0x0Fu), 8u);
+			out.hasSubFields = ((flags & 0x10u) != 0u);
+			for (size_t s = 0u; s < 8u; ++s)
+				out.fighterCrcs[s] = getBe32(15u + s * 4u);
+			out.f0Crc = out.fighterCrcs[0];
+			out.f1Crc = out.fighterCrcs[1];
+			if (out.hasSubFields)
+			{
+				for (size_t s = 0u; s < 8u; ++s)
+				{
+					for (size_t k = 0u; k < 8u; ++k)
+						out.fighterSubCrc16[s][k] = getBe16(47u + (s * 8u + k) * 2u);
+				}
+			}
+			out.hasExtendedSlots = true;
+			out.valid = true;
+			return true;
+		}
+		if (data[1] != '2')
+			return false;
 		const uint32_t rawFrame = getBe32(2u);
 		if (rawFrame > 10000000u)
 			return false;
@@ -366,6 +457,11 @@ namespace Rollback
 		out.globalCrc = getBe32(10u);
 		out.f0Crc = getBe32(14u);
 		out.f1Crc = getBe32(18u);
+		out.fighterCrcs[0] = out.f0Crc;
+		out.fighterCrcs[1] = out.f1Crc;
+		out.slotCount = 2u;
+		out.hasExtendedSlots = false;
+		out.hasSubFields = false;
 		out.valid = true;
 		return true;
 	}
@@ -379,16 +475,62 @@ namespace Rollback
 			mask |= (1u << 0u);
 		if (localDigest.globalCrc != remoteDigest.globalCrc)
 			mask |= (1u << 1u);
-		if (localDigest.f0Crc != remoteDigest.f0Crc)
+		const bool extBoth = localDigest.hasExtendedSlots && remoteDigest.hasExtendedSlots;
+		if (localDigest.f0Crc != remoteDigest.f0Crc ||
+		    (extBoth && localDigest.fighterCrcs[0] != remoteDigest.fighterCrcs[0]))
 			mask |= (1u << 2u);
-		if (localDigest.f1Crc != remoteDigest.f1Crc)
+		if (localDigest.f1Crc != remoteDigest.f1Crc ||
+		    (extBoth && localDigest.fighterCrcs[1] != remoteDigest.fighterCrcs[1]))
 			mask |= (1u << 3u);
+		if (extBoth)
+		{
+			for (uint32_t s = 2u; s < 8u; ++s)
+			{
+				if (localDigest.fighterCrcs[s] != remoteDigest.fighterCrcs[s])
+					mask |= (1u << (s + 2u));
+			}
+		}
 		return mask;
+	}
+
+	inline constexpr uint8_t ComputeFighterSubFieldMismatchMask(
+		const DesyncDigestV2Summary& localDigest,
+		const DesyncDigestV2Summary& remoteDigest,
+		uint8_t slot) noexcept
+	{
+		if (!localDigest.hasSubFields || !remoteDigest.hasSubFields || slot >= 8u)
+			return 0u;
+		uint8_t mask = 0u;
+		for (uint8_t k = 0u; k < 8u; ++k)
+		{
+			if (localDigest.fighterSubCrc16[slot][k] != remoteDigest.fighterSubCrc16[slot][k])
+				mask |= static_cast<uint8_t>(1u << k);
+		}
+		return mask;
+	}
+
+	inline std::string FormatFighterSubFieldMismatchFlags(uint8_t subMask)
+	{
+		static constexpr const char* kNames[8] = {
+			"dmg", "ctrl", "pos", "stat", "kin", "gnd", "mot", "can"
+		};
+		std::string out;
+		for (uint8_t k = 0u; k < 8u; ++k)
+		{
+			if ((subMask & static_cast<uint8_t>(1u << k)) == 0u)
+				continue;
+			if (!out.empty())
+				out.push_back(',');
+			out.append(kNames[k]);
+		}
+		return out;
 	}
 
 	void ResetLastWiiuNetDesyncDiagnostics() noexcept;
 	bool GetLastWiiuNetDesyncFrame(int32_t& frameOut) noexcept;
+	bool GetLastWiiuNetDesyncPeerSlot(int32_t& peerSlotOut) noexcept;
 	bool GetLastWiiuNetRemoteDesyncDigest(DesyncDigestV2Summary& out) noexcept;
+	bool GetLastWiiuNetRemoteDesyncDigestForPeer(int32_t peerSlot, DesyncDigestV2Summary& out) noexcept;
 
 	// Local pre-wire GC Trigger Fix policy (hard-locked OFF on Vanilla; updated by ForGlorySmash4Extensions).
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept;
@@ -626,6 +768,9 @@ namespace Rollback
 		uint16_t ActiveRelayRttMs() const noexcept;
 		wiiunet::NatMappingStatus RelayNatMappingStatus() const noexcept;
 		wiiunet::RelayStats RelayStats() const noexcept;
+		void DowngradeQos() noexcept;
+		bool QosIsActive() const noexcept;
+		uint32_t QosTrackedDestCount() const noexcept;
 		const std::string& EffectiveBindHost() const noexcept { return m_effectiveBindHost; }
 		WiiuNetWireMode Mode() const noexcept { return m_cfg.mode; }
 		const WiiuNetConfig& Config() const noexcept { return m_cfg; }
@@ -658,13 +803,32 @@ namespace Rollback
 		bool PollLoopWatchdog(uint64_t nowUs, wiiunet::LoopStallReport* outReport = nullptr) noexcept;
 		bool ConsumeLoopWatchStallLog(uint64_t nowUs, std::string& outLine) noexcept;
 
-		// Inspection & test hooks for hold_rx / PacedSleepLead.
+		// Inspection & test hooks for hold_rx / PacedSleepLead / Frame-0 barrier / ping-spike hygiene.
 		size_t DeferredRxCount() const noexcept { return m_deferredRxCount; }
 		bool HoldRxActive() const noexcept { return m_holdRxActive; }
 		void SetDeferLateRxMsOverride(double ms) noexcept { m_deferLateRxMsOverride = ms; }
+		bool Frame0BarrierCompleted() const noexcept { return m_frame0BarrierCompleted; }
+		uint64_t Frame0BarrierWaitUs() const noexcept { return m_lastFrame0BarrierWaitUs; }
+		uint64_t StalePingPongDroppedCount() const noexcept { return m_stalePingPongDropped; }
+		uint64_t PreFrame0InputSuppressedCount() const noexcept { return m_preFrame0InputSuppressed; }
+
+		// Explicit authenticated kGameSetupAction kind confirming a peer actually reached
+		// StepSession(frame 0) (not merely pre-seeded neutral delay frames [0..localDelay-1]).
+		static constexpr uint8_t kSetupActionFrame0Ready = 0xFCu;
+		// Local thread stall threshold (>= 120 ms between PollNetwork calls: BattleScene load,
+		// BaseSnapshot restore, RollbackCow::Init, shader sync stall) above which queued kernel
+		// kPing/kPong packets carry artificial local queue age and must be drained without
+		// echoing or poisoning RTT/jitter.
+		static constexpr uint64_t kLocalStallPingDrainThresholdUs = 120'000ull;
 
 		// Arms a one-shot Frame-0 Ready Barrier before stepping Frame 0 (matches 4glory-jit live_rollback).
-		void ArmFrame0ReadyBarrier() noexcept { m_frame0BarrierPending = true; }
+		void ArmFrame0ReadyBarrier() noexcept
+		{
+			m_frame0BarrierPending = true;
+			m_frame0BarrierCompleted = false;
+			m_frame0BarrierDoneUs = 0u;
+			m_lastFrame0BarrierWaitUs = 0u;
+		}
 
 		// Submits local input, steps wiiunet::RollbackSession (with bounded disconnect/stall watchdog),
 		// invokes onLoad on rollback target, and populates ordered advance ops in outOps (zero-alloc if pre-reserved).
@@ -755,15 +919,23 @@ namespace Rollback
 		size_t DrainDeferredRx() noexcept;
 		void EnqueueDeferredRx(uint64_t arrivalUs, int fromSlot, const uint8_t* data, size_t len) noexcept;
 		void FlushOutbox(uint64_t nowUs) noexcept;
+		void SendFrame0ReadySignal(uint64_t nowUs) noexcept;
+		bool AllRemotePeersFrame0Ready() const noexcept;
+		bool ShouldDropInboundPingPong(const wiiunet::WirePacket& wp, uint64_t nowUs, bool postLocalStallDrain) const noexcept;
+		void DeliverFilteredInboundDatagram(const uint8_t* data, size_t len, uint64_t nowUs, int fromSlot, bool postLocalStallDrain) noexcept;
 		void UpdateDisconnectedFlag() noexcept;
 		uint8_t InputSizeBytes() const noexcept;
 		const wiiunet::InputClassifierVTable* ActiveClassifier() const noexcept;
 
+		std::shared_ptr<wiiunet::RelayClient> SnapshotRelay() const noexcept;
+
 		WiiuNetConfig m_cfg{};
 		wiiunet::RollbackSession m_session;
 		wiiunet::RollbackTransport m_transport;
-		wiiunet::RelayClient m_relay;
+		mutable std::mutex m_relayPtrMtx;
+		std::shared_ptr<wiiunet::RelayClient> m_relay;
 		std::atomic<bool> m_relayActive{false};
+		bool m_qosDowngradedForStall = false;
 		wiiunet::HandshakeResult m_handshake{};
 		wiiunet::GenericFollowUpThrottle m_earlyThrottle{};
 		wiiunet::GenericEarlySendDamper m_earlyDamper{};
@@ -795,6 +967,16 @@ namespace Rollback
 		uint64_t m_nextFrameWallUs = 0u;
 		uint64_t m_framesSimulated = 0u;
 		bool m_frame0BarrierPending = false;
+		bool m_inFrame0Barrier = false;
+		bool m_frame0BarrierCompleted = false;
+		bool m_frame0LiveInputSubmitted = false;
+		uint64_t m_frame0BarrierDoneUs = 0u;
+		uint64_t m_lastFrame0BarrierWaitUs = 0u;
+		uint64_t m_lastPollNetworkUs = 0u;
+		uint64_t m_stalePingPongDropped = 0u;
+		uint64_t m_preFrame0InputSuppressed = 0u;
+		std::array<bool, wiiunet::kMaxPlayers> m_peerFrame0Ready{};
+		std::array<int32_t, wiiunet::kMaxPlayers> m_preMatchSeededMaxFrame{};
 		std::atomic<uint64_t> m_stallStartUs{0u};
 		std::atomic<uint64_t> m_postMatchStallTimeoutUs{0u};
 		uint64_t m_stallWaits = 0u;

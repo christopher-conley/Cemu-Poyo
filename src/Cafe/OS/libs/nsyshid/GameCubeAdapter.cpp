@@ -37,11 +37,12 @@ namespace nsyshid
 		std::mutex g_activeAdapterMutex;
 		std::weak_ptr<GameCubeAdapterDevice> g_activeAdapter;
 
-		// Host-only 16-entry per-port sub-frame ring buffer for live nn_hpad HPADRead
+		// Host-only 16-entry per-port sub-frame ring buffer for live nn_hpad HPADRead across
+		// Adapter 0 (channels 0..3) and Adapter 1 (channels 4..7).
 		// (NEVER serialized in rollback savestates; flushed on rollback start & shutdown).
 		std::mutex g_subframeRingMutex;
 		std::atomic<bool> g_subframeRingHasData{false};
-		std::array<GameCube::SubframeRing<GameCube::PadStatus, GameCubeAdapterDevice::kSubframeRingCapacity>, GameCube::kNumPorts> g_subframeRings{};
+		std::array<GameCube::SubframeRing<GameCube::PadStatus, GameCubeAdapterDevice::kSubframeRingCapacity>, GameCubeAdapterDevice::kTotalGcPorts> g_subframeRings{};
 
 		std::mutex g_reportHookMutex;
 		bool g_hpadHookInstalled = false;
@@ -375,14 +376,54 @@ namespace nsyshid
 		if (const char* e = std::getenv("CEMU_GC_P1_SCRIPT"); e && e[0])
 			return true;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		// Auto-attach emulated WUP-028 if a physical USB GameCube adapter is currently connected.
+		// Auto-attach emulated WUP-028 if any physical USB GameCube adapter (0 or 1) is connected.
 		if (!IsPhysicalGcUsbDisabledByEnv())
 		{
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
 				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				if (prov->is_connected(0))
+				if (prov->is_connected(0) || prov->is_connected(1))
 					return true;
+			}
+		}
+#endif
+		return false;
+	}
+
+	bool GameCubeAdapterDevice::IsPhysicalAdapterConnected(uint32 adapterIndex)
+	{
+		if (adapterIndex >= kMaxSupportedAdapters)
+			return false;
+		if (RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
+		{
+			auto& vhub = RollbackHarness::GetVirtualControllerHub();
+			const uint32 base = adapterIndex * static_cast<uint32>(GameCube::kNumPorts);
+			for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+			{
+				RollbackHarness::VirtualDeviceKind vkind = RollbackHarness::VirtualDeviceKind::None;
+				bool vconn = false;
+				Rollback::PadInput vpad{};
+				GameCube::PadStatus vgc{};
+				GameCube::PadStatus vorig{};
+				if (vhub.TrySampleVirtualGcPort(
+				        static_cast<int32_t>(base + p),
+				        Rollback::GetBootSwapCount(),
+				        Rollback::GetSimFrame(),
+				        Rollback::IsSessionRunning(),
+				        vkind, vconn, vpad, vgc, vorig) &&
+				    vconn)
+				{
+					return true;
+				}
+			}
+		}
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (!IsPhysicalGcUsbDisabledByEnv())
+		{
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				return prov->is_connected(adapterIndex);
 			}
 		}
 #endif
@@ -536,7 +577,7 @@ namespace nsyshid
 
 	void GameCubeAdapterDevice::PushSubframeSample(uint32 port, const GameCube::PadStatus& pad) noexcept
 	{
-		if (port >= GameCube::kNumPorts)
+		if (port >= kTotalGcPorts)
 			return;
 		std::scoped_lock lk(g_subframeRingMutex);
 		g_subframeRings[port].Push(pad);
@@ -545,7 +586,7 @@ namespace nsyshid
 
 	size_t GameCubeAdapterDevice::DrainSubframeRing(uint32 port, GameCube::PadStatus* outOldestFirst, size_t maxOut) noexcept
 	{
-		if (port >= GameCube::kNumPorts || !outOldestFirst || maxOut == 0u)
+		if (port >= kTotalGcPorts || !outOldestFirst || maxOut == 0u)
 			return 0u;
 		if (!g_subframeRingHasData.load(std::memory_order_acquire))
 			return 0u;
@@ -591,7 +632,7 @@ namespace nsyshid
 		if (Rollback::IsNetConnected() || RollbackHarness::IsRunning())
 		{
 			auto& vhub = RollbackHarness::GetVirtualControllerHub();
-			for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+			for (uint32 p = 0; p < kTotalGcPorts; ++p)
 			{
 				if (vhub.HasRawWup028Slot(static_cast<int>(p)))
 					continue;
@@ -607,20 +648,23 @@ namespace nsyshid
 	                                               const GameCube::PadStatus& status,
 	                                               GameCube::Clock::time_point timestamp)
 	{
-		const bool virtualRawPort = (adapter_index == 0u && port < GameCube::kNumPorts) &&
+		const bool validPort = (adapter_index < kMaxSupportedAdapters && port < GameCube::kNumPorts);
+		const uint32 chan = adapter_index * static_cast<uint32>(GameCube::kNumPorts) + port;
+		const bool virtualRawPort = validPort &&
 		                            RollbackHarness::IsVirtualControllerActive() &&
-		                            RollbackHarness::GetVirtualControllerHub().HasRawWup028Slot(static_cast<int>(port));
+		                            RollbackHarness::GetVirtualControllerHub().HasRawWup028Slot(static_cast<int>(chan));
 		if (IsPhysicalGcUsbDisabledByEnv() && !virtualRawPort)
 			return;
 		const NetReportHook netHook = g_netReportHook.load(std::memory_order_acquire);
-		const bool pushRing = (adapter_index == 0u && port < GameCube::kNumPorts && IsLiveSubframeRingAllowed());
+		const bool pushRing = (validPort && IsLiveSubframeRingAllowed());
 		if (!pushRing && !netHook)
 			return;
 
 		GameCube::PadStatus processed = status;
-		if (adapter_index == 0u && port < GameCube::kNumPorts)
+		if (validPort)
 		{
 			const bool needNetPort = (netHook != nullptr) &&
+				(adapter_index == 0u) &&
 				(!Rollback::IsNetConnected() || port == Rollback::GetLocalGCPhysicalPort());
 			if (!pushRing && !needNetPort)
 				return;
@@ -628,7 +672,7 @@ namespace nsyshid
 			GameCube::PadStatus orig = GameCube::PadStatus::Neutral();
 			if (virtualRawPort)
 			{
-				(void)RollbackHarness::GetVirtualControllerHub().TryGetRawWup028Origin(static_cast<int>(port), orig);
+				(void)RollbackHarness::GetVirtualControllerHub().TryGetRawWup028Origin(static_cast<int>(chan), orig);
 			}
 			else
 			{
@@ -636,22 +680,23 @@ namespace nsyshid
 				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 				{
 					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-					orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
+					orig = prov->origin(adapter_index, port).value_or(GameCube::PadStatus::Neutral());
 				}
 #endif
 			}
 			NormalizeLocalPhysicalPad(processed, orig);
 			if (pushRing)
-				PushSubframeSample(port, processed);
+				PushSubframeSample(chan, processed);
 		}
 		if (netHook)
 			netHook(adapter_index, port, processed, timestamp);
 	}
 
-	bool GameCubeAdapterDevice::SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
+	bool GameCubeAdapterDevice::SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
 	{
-		if (port >= GameCube::kNumPorts)
+		if (adapterIndex >= kMaxSupportedAdapters || port >= GameCube::kNumPorts)
 			return false;
+		const uint32 chan = adapterIndex * static_cast<uint32>(GameCube::kNumPorts) + port;
 
 		// Zero-bleed VirtualControllerHub fast-path (strictly inert unless armed via --harness-port).
 		if (RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
@@ -662,7 +707,7 @@ namespace nsyshid
 			GameCube::PadStatus vgc{};
 			GameCube::PadStatus vorig = GameCube::PadStatus::Neutral();
 			if (RollbackHarness::GetVirtualControllerHub().TrySampleVirtualGcPort(
-			        static_cast<int32_t>(port),
+			        static_cast<int32_t>(chan),
 			        Rollback::GetBootSwapCount(),
 			        Rollback::GetSimFrame(),
 			        Rollback::IsSessionRunning(),
@@ -697,11 +742,11 @@ namespace nsyshid
 		// When an online/gameplay-rollback player is actively using VPAD or KPAD (Pro/Classic/
 		// Wiimote/Keyboard), sample their mapped controller BEFORE checking physical WUP-028 so an
 		// idle GameCube controller plugged into port 0 can never hijack them online.
-		const bool preferMappedFirst = Rollback::ShouldPreferMappedOverPhysicalGc(
+		const bool preferMappedFirst = (adapterIndex == 0u) && Rollback::ShouldPreferMappedOverPhysicalGc(
 			allowMappedFallback,
 			Rollback::IsNetConnected() || OnlinePlugin::IsGameplayRollbackEligible(),
 			static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource()));
-		if (preferMappedFirst && SampleFromMappedController(port, outPad))
+		if (preferMappedFirst && SampleFromMappedController(chan, outPad))
 			return true;
 
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
@@ -710,14 +755,14 @@ namespace nsyshid
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
 				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				if (prov->is_connected(0))
+				if (prov->is_connected(adapterIndex))
 				{
-					if (prov->device_connected(0, port))
+					if (prov->device_connected(adapterIndex, port))
 					{
-						GameCube::PadStatus raw = prov->input(0, port);
+						GameCube::PadStatus raw = prov->input(adapterIndex, port);
 						if (!raw.IsConnected())
 							return false;
-						const GameCube::PadStatus orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
+						const GameCube::PadStatus orig = prov->origin(adapterIndex, port).value_or(GameCube::PadStatus::Neutral());
 						NormalizeLocalPhysicalPad(raw, orig);
 						outPad = raw;
 						return true;
@@ -725,7 +770,7 @@ namespace nsyshid
 					// PhobGCC / rectangle all-zero boot-frame rejection: do not fall back to a
 					// mapped controller while physical port is booting; propagate bootZeroInvalid
 					// so nn_hpad HPADRead reports retail error = -6.
-					if (prov->peek(0, port).bootZeroInvalid)
+					if (prov->peek(adapterIndex, port).bootZeroInvalid)
 					{
 						outPad = GameCube::PadStatus{};
 						outPad.bootZeroInvalid = true;
@@ -736,8 +781,13 @@ namespace nsyshid
 		}
 #endif
 		if (allowMappedFallback && !preferMappedFirst)
-			return SampleFromMappedController(port, outPad);
+			return SampleFromMappedController(chan, outPad);
 		return false;
+	}
+
+	bool GameCubeAdapterDevice::SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
+	{
+		return SampleLocalHostPadForAdapter(0u, port, outPad, allowMappedFallback);
 	}
 
 	GameCubeAdapterDevice::GameCubeAdapterDevice()
@@ -773,7 +823,9 @@ namespace nsyshid
 				if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 				{
 					auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-					prov->reset_rumble(0);
+					for (uint32 a = 0; a < kMaxSupportedAdapters; ++a)
+						if (prov->is_connected(a))
+							prov->reset_rumble(a);
 				}
 			}
 #endif
@@ -785,25 +837,29 @@ namespace nsyshid
 		return m_isOpened.load(std::memory_order_acquire);
 	}
 
-	void GameCubeAdapterDevice::SampleEffectivePorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts)
+	void GameCubeAdapterDevice::SampleEffectiveAdapterPorts(uint32 adapterIndex, std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts)
 	{
 		outPorts.fill(GameCube::PadStatus{});
+		if (adapterIndex >= kMaxSupportedAdapters)
+			return;
+		const uint32 baseChan = adapterIndex * static_cast<uint32>(GameCube::kNumPorts);
 
-		// 1. Deterministic rollback session inputs take top priority for ports 0..3 when active.
-		//    Skip rollback override for raw WUP-028 virtual slots outside active netplay/lockstep
-		//    so wup028_raw exercises NormalizeLocalPhysicalPad / bootZeroInvalid / subframe rings.
+		// 1. Deterministic rollback session inputs take top priority for slots [baseChan..baseChan+3]
+		//    when active. Skip rollback override for raw WUP-028 virtual slots outside active netplay/
+		//    lockstep so wup028_raw exercises NormalizeLocalPhysicalPad / bootZeroInvalid / subframe rings.
 		bool anyRollbackGC = false;
 		const bool vctrlArmed = RollbackHarness::IsVirtualControllerActive();
 		const bool inLockstep = Rollback::IsNetConnected() || Rollback::IsSessionRunning();
 		for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
 		{
+			const int32_t chan = static_cast<int32_t>(baseChan + p);
 			if (!inLockstep && vctrlArmed &&
-			    RollbackHarness::GetVirtualControllerHub().HasRawWup028Slot(static_cast<int>(p)))
+			    RollbackHarness::GetVirtualControllerHub().HasRawWup028Slot(chan))
 			{
 				continue;
 			}
 			GameCube::PadStatus rbPad{};
-			if (Rollback::TryGetRollbackGCInput(static_cast<int32_t>(p), rbPad))
+			if (Rollback::TryGetRollbackGCInput(chan, rbPad))
 			{
 				outPorts[p] = rbPad;
 				anyRollbackGC = true;
@@ -811,38 +867,43 @@ namespace nsyshid
 		}
 		if (anyRollbackGC)
 		{
-			if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
+			if (adapterIndex == 0u && !Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
 				OnlinePlugin::FilterGCAdapterPorts(outPorts);
 			return;
 		}
 
-		// 2. Headless script inputs (CEMU_GC_SCRIPT / CEMU_GC_P{0..3}_SCRIPT)
-		const auto& script = GetScriptTable();
-		if (script.hasAny)
+		// 2. Headless script inputs (CEMU_GC_SCRIPT / CEMU_GC_P{0..3}_SCRIPT, adapter 0)
+		if (adapterIndex == 0u)
 		{
-			const uint64_t f = FrameTelemetry::CurrentFrame();
-			for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+			const auto& script = GetScriptTable();
+			if (script.hasAny)
 			{
-				if (!script.portPresent[p])
-					continue;
-				auto it = script.frames[p].find(f);
-				if (it != script.frames[p].end())
-					outPorts[p] = it->second;
-				else
-					outPorts[p] = GameCube::PadStatus::Neutral();
+				const uint64_t f = FrameTelemetry::CurrentFrame();
+				for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+				{
+					if (!script.portPresent[p])
+						continue;
+					auto it = script.frames[p].find(f);
+					if (it != script.frames[p].end())
+						outPorts[p] = it->second;
+					else
+						outPorts[p] = GameCube::PadStatus::Neutral();
+				}
+				return;
 			}
-			return;
 		}
 
 		// 3. During rollback netplay or active simulation lockstep, never sample non-deterministic host USB
 		//    if no script/rollback GC input is active. Keep active rollback GC slots connected and neutral
 		//    across pre-Frame-0 launch (after CompleteHandshake sets IsNetConnected()=true and before
 		//    StepSession() delivers Frame 0) so guest PadManager never sees an HPAD unplug blackout.
-		//    Outside active lockstep (e.g. free-running Online menus/CSS/SSS), allow live GC controllers!
+		//    Outside active lockstep (e.g. free-running Online menus/CSS/SSS or offline 8P Smash),
+		//    allow live GC controllers on BOTH Adapter #1 (ports 0..3) and Adapter #2 (ports 4..7)!
 		const bool netMatchLaunchOrActive =
 			Rollback::IsPreFrameZeroRollbackIsolationActive() ||
 			OnlinePlugin::IsMatchActiveForSlot(0xFFu);
-		if (Rollback::FillPreFrameZeroRollbackGcPorts(
+		if (Rollback::FillPreFrameZeroRollbackAdapterGcPorts(
+		        adapterIndex,
 		        Rollback::IsSessionRunning(),
 		        Rollback::IsNetConnected(),
 		        OnlinePlugin::IsGameplayRollbackEligible(),
@@ -855,19 +916,29 @@ namespace nsyshid
 		}
 
 		// 4. Live play: prefer physical USB WUP-028 adapter ports; optionally map Cemu controllers on empty ports.
+		//    Suppress live physical Adapter #2 (ports 4..7) during Online CSS / Stage Strike / modals / Practice
+		//    so secondary plugged-in controllers never leak unblocked inputs into online menus.
+		if (adapterIndex == 1u && OnlinePlugin::ShouldBlockSecondaryGcAdapter())
+			return;
 		const bool mapFallback = GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers;
 		for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
 		{
 			GameCube::PadStatus pad{};
-			if (SampleLocalHostPad(p, pad, mapFallback))
+			if (SampleLocalHostPadForAdapter(adapterIndex, p, pad, mapFallback))
 				outPorts[p] = pad;
 		}
-		OnlinePlugin::FilterGCAdapterPorts(outPorts);
+		if (adapterIndex == 0u)
+			OnlinePlugin::FilterGCAdapterPorts(outPorts);
+	}
+
+	void GameCubeAdapterDevice::SampleEffectivePorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts)
+	{
+		SampleEffectiveAdapterPorts(0u, outPorts);
 	}
 
 	void GameCubeAdapterDevice::ForwardPortRumble(uint32 port, bool rumble)
 	{
-		if (port >= GameCube::kNumPorts)
+		if (port >= kTotalGcPorts)
 			return;
 		// Never buzz physical hardware motors during rollback re-simulation or automated/scripted runs.
 		if (IsPhysicalGcUsbDisabledByEnv() || ShouldSuppressHostRumble())
@@ -878,13 +949,26 @@ namespace nsyshid
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{
 			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			if (prov->is_connected(0))
+			if (Rollback::IsNetConnected())
 			{
-				const uint32 hostPort = Rollback::IsNetConnected() ? Rollback::GetLocalGCPhysicalPort() : port;
-				if (hostPort < GameCube::kNumPorts)
+				if (prov->is_connected(0))
 				{
-					const bool portEnabled = GetConfig().emulated_usb_devices.gamecube_adapter_rumble[hostPort];
-					prov->set_rumble_state(0, hostPort, portEnabled && rumble);
+					const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
+					if (hostPort < GameCube::kNumPorts)
+					{
+						const bool portEnabled = GetConfig().emulated_usb_devices.gamecube_adapter_rumble[hostPort];
+						prov->set_rumble_state(0, hostPort, portEnabled && rumble);
+					}
+				}
+			}
+			else
+			{
+				const uint32 adapterIdx = port / static_cast<uint32>(GameCube::kNumPorts);
+				const uint32 localPort = port % static_cast<uint32>(GameCube::kNumPorts);
+				if (adapterIdx < kMaxSupportedAdapters && prov->is_connected(adapterIdx))
+				{
+					const bool portEnabled = GetConfig().emulated_usb_devices.gamecube_adapter_rumble[localPort];
+					prov->set_rumble_state(adapterIdx, localPort, portEnabled && rumble);
 				}
 			}
 		}
@@ -939,8 +1023,9 @@ namespace nsyshid
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{
 			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			if (prov->is_connected(0))
-				prov->reset_rumble(0);
+			for (uint32 a = 0; a < kMaxSupportedAdapters; ++a)
+				if (prov->is_connected(a))
+					prov->reset_rumble(a);
 		}
 #endif
 	}

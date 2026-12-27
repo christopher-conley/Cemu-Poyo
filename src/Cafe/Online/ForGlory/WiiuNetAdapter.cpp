@@ -1,4 +1,5 @@
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "wiiunet/crc32.h"
 
 #include <algorithm>
@@ -17,9 +18,11 @@ namespace Rollback
 		{
 			std::mutex mtx;
 			int32_t desyncFrame = -1;
+			int32_t desyncPeerSlot = -1;
 			bool hasDesyncFrame = false;
-			DesyncDigestV2Summary remoteDigest{};
-			bool hasRemoteDigest = false;
+			std::array<DesyncDigestV2Summary, wiiunet::kMaxPlayers> remoteDigestsBySlot{};
+			std::array<bool, wiiunet::kMaxPlayers> hasRemoteDigestBySlot{};
+			int32_t lastRemoteDigestSlot = -1;
 		};
 
 		LastWiiuNetDesyncDiagStore& DesyncDiagStore() noexcept
@@ -28,7 +31,7 @@ namespace Rollback
 			return s_store;
 		}
 
-		void RecordLatchedDesyncFrame(int32_t frame) noexcept
+		void RecordLatchedDesyncInfo(int32_t frame, int32_t peerSlot) noexcept
 		{
 			if (frame < 0)
 				return;
@@ -37,20 +40,29 @@ namespace Rollback
 			if (!st.hasDesyncFrame)
 			{
 				st.desyncFrame = frame;
+				st.desyncPeerSlot = (peerSlot >= 0 && peerSlot < wiiunet::kMaxPlayers) ? peerSlot : -1;
 				st.hasDesyncFrame = true;
+			}
+			else if (st.desyncPeerSlot < 0 && peerSlot >= 0 && peerSlot < wiiunet::kMaxPlayers)
+			{
+				st.desyncPeerSlot = peerSlot;
 			}
 		}
 
-		void RecordRemoteDesyncDigest(const DesyncDigestV2Summary& digest) noexcept
+		void RecordRemoteDesyncDigest(int32_t fromSlot, const DesyncDigestV2Summary& digest) noexcept
 		{
-			if (!digest.valid)
+			if (!digest.valid || fromSlot < 0 || fromSlot >= wiiunet::kMaxPlayers)
 				return;
+			DesyncDigestV2Summary stamped = digest;
+			stamped.peerSlot = fromSlot;
+			const size_t idx = static_cast<size_t>(fromSlot);
 			auto& st = DesyncDiagStore();
 			std::lock_guard lk(st.mtx);
-			if (!st.hasRemoteDigest || digest.frame == st.desyncFrame)
+			if (!st.hasRemoteDigestBySlot[idx] || !st.hasDesyncFrame || stamped.frame == st.desyncFrame)
 			{
-				st.remoteDigest = digest;
-				st.hasRemoteDigest = true;
+				st.remoteDigestsBySlot[idx] = stamped;
+				st.hasRemoteDigestBySlot[idx] = true;
+				st.lastRemoteDigestSlot = fromSlot;
 			}
 		}
 
@@ -68,43 +80,13 @@ namespace Rollback
 
 		uint16_t MapVpadButtonsToSmash4Hpad(uint32_t vpadBits) noexcept
 		{
-			uint16_t h = 0u;
-			if (vpadBits & 0x8000u) h |= wiiunet::smash4::kBtnA;
-			if (vpadBits & 0x4000u) h |= wiiunet::smash4::kBtnB;
-			if (vpadBits & 0x2000u) h |= wiiunet::smash4::kBtnX;
-			if (vpadBits & 0x1000u) h |= wiiunet::smash4::kBtnY;
-			if (vpadBits & 0x0800u) h |= wiiunet::smash4::kBtnLeft;
-			if (vpadBits & 0x0400u) h |= wiiunet::smash4::kBtnRight;
-			if (vpadBits & 0x0200u) h |= wiiunet::smash4::kBtnUp;
-			if (vpadBits & 0x0100u) h |= wiiunet::smash4::kBtnDown;
-			if (vpadBits & 0x0008u) h |= wiiunet::smash4::kBtnStart;
-			// Canonical shoulder mapping matching GameCubeAdapter::SampleFromMappedController,
-			// RollbackNet::VpadMaskToGCButtons, and ProjectActiveControllerKeyConfigToGc:
-			//   R (0x0010) | Minus (0x0004) -> GC Z (kc[0x02] <- proR)
-			//   ZR (0x0040)                 -> GC R (kc[0x01] <- proZR)
-			//   ZL (0x0080) | L (0x0020)    -> GC L (kc[0x00] <- proZL / proL)
-			if (vpadBits & (0x0010u | 0x0004u)) h |= wiiunet::smash4::kBtnZ;
-			if (vpadBits & 0x0040u)             h |= wiiunet::smash4::kBtnR;
-			if (vpadBits & (0x0080u | 0x0020u)) h |= wiiunet::smash4::kBtnL;
-			return h;
+			return Rollback::MapVpadButtonsToGcWithRouting(
+				vpadBits, Rollback::GetActiveMappedShoulderRouting());
 		}
 
 		uint32_t MapSmash4HpadToVpadButtons(uint16_t hpadBits) noexcept
 		{
-			uint32_t v = 0u;
-			if (hpadBits & wiiunet::smash4::kBtnA)     v |= 0x8000u;
-			if (hpadBits & wiiunet::smash4::kBtnB)     v |= 0x4000u;
-			if (hpadBits & wiiunet::smash4::kBtnX)     v |= 0x2000u;
-			if (hpadBits & wiiunet::smash4::kBtnY)     v |= 0x1000u;
-			if (hpadBits & wiiunet::smash4::kBtnLeft)  v |= 0x0800u;
-			if (hpadBits & wiiunet::smash4::kBtnRight) v |= 0x0400u;
-			if (hpadBits & wiiunet::smash4::kBtnUp)    v |= 0x0200u;
-			if (hpadBits & wiiunet::smash4::kBtnDown)  v |= 0x0100u;
-			if (hpadBits & wiiunet::smash4::kBtnStart) v |= 0x0008u;
-			if (hpadBits & wiiunet::smash4::kBtnZ)     v |= 0x0010u;
-			if (hpadBits & wiiunet::smash4::kBtnR)     v |= 0x0040u;
-			if (hpadBits & wiiunet::smash4::kBtnL)     v |= 0x0020u;
-			return v;
+			return Rollback::MapGcButtonsToVpadDefault(hpadBits);
 		}
 		inline float SanitizeFiniteFloat(float v, float lo, float hi) noexcept
 		{
@@ -225,9 +207,11 @@ namespace Rollback
 		auto& st = DesyncDiagStore();
 		std::lock_guard lk(st.mtx);
 		st.desyncFrame = -1;
+		st.desyncPeerSlot = -1;
 		st.hasDesyncFrame = false;
-		st.remoteDigest = DesyncDigestV2Summary{};
-		st.hasRemoteDigest = false;
+		st.remoteDigestsBySlot.fill(DesyncDigestV2Summary{});
+		st.hasRemoteDigestBySlot.fill(false);
+		st.lastRemoteDigestSlot = -1;
 	}
 
 	bool GetLastWiiuNetDesyncFrame(int32_t& frameOut) noexcept
@@ -240,14 +224,53 @@ namespace Rollback
 		return true;
 	}
 
+	bool GetLastWiiuNetDesyncPeerSlot(int32_t& peerSlotOut) noexcept
+	{
+		auto& st = DesyncDiagStore();
+		std::lock_guard lk(st.mtx);
+		if (!st.hasDesyncFrame || st.desyncPeerSlot < 0)
+			return false;
+		peerSlotOut = st.desyncPeerSlot;
+		return true;
+	}
+
+	bool GetLastWiiuNetRemoteDesyncDigestForPeer(int32_t peerSlot, DesyncDigestV2Summary& out) noexcept
+	{
+		if (peerSlot < 0 || peerSlot >= wiiunet::kMaxPlayers)
+			return false;
+		auto& st = DesyncDiagStore();
+		std::lock_guard lk(st.mtx);
+		const size_t idx = static_cast<size_t>(peerSlot);
+		if (!st.hasRemoteDigestBySlot[idx] || !st.remoteDigestsBySlot[idx].valid)
+			return false;
+		out = st.remoteDigestsBySlot[idx];
+		return true;
+	}
+
 	bool GetLastWiiuNetRemoteDesyncDigest(DesyncDigestV2Summary& out) noexcept
 	{
 		auto& st = DesyncDiagStore();
 		std::lock_guard lk(st.mtx);
-		if (!st.hasRemoteDigest || !st.remoteDigest.valid)
-			return false;
-		out = st.remoteDigest;
-		return true;
+		// When a desync peer slot is latched (especially 3P-8P rooms), strictly return ONLY
+		// that divergent peer's digest so a matching peer's 0xFF broadcast never masks it.
+		if (st.hasDesyncFrame && st.desyncPeerSlot >= 0 && st.desyncPeerSlot < wiiunet::kMaxPlayers)
+		{
+			const size_t idx = static_cast<size_t>(st.desyncPeerSlot);
+			if (!st.hasRemoteDigestBySlot[idx] || !st.remoteDigestsBySlot[idx].valid)
+				return false;
+			out = st.remoteDigestsBySlot[idx];
+			return true;
+		}
+		if (st.lastRemoteDigestSlot >= 0 && st.lastRemoteDigestSlot < wiiunet::kMaxPlayers)
+		{
+			const size_t idx = static_cast<size_t>(st.lastRemoteDigestSlot);
+			if (st.hasRemoteDigestBySlot[idx] && st.remoteDigestsBySlot[idx].valid)
+			{
+				out = st.remoteDigestsBySlot[idx];
+				return true;
+			}
+		}
+		return false;
 	}
 
 	void SetLocalGcTriggerFixPolicy(bool effectiveEnabled, uint8_t threshold) noexcept
@@ -371,6 +394,10 @@ namespace Rollback
 				                                              0, wiiunet::smash4::kTriggerMax));
 				pad.tr = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lrint(SanitizeFiniteFloat(in.triggerR, 0.0f, 1.0f) * wiiunet::smash4::kTriggerMax)),
 				                                              0, wiiunet::smash4::kTriggerMax));
+				if ((pad.buttons & wiiunet::smash4::kBtnL) != 0u && pad.tl < wiiunet::smash4::kTriggerMax)
+					pad.tl = wiiunet::smash4::kTriggerMax;
+				if ((pad.buttons & wiiunet::smash4::kBtnR) != 0u && pad.tr < wiiunet::smash4::kTriggerMax)
+					pad.tr = wiiunet::smash4::kTriggerMax;
 				wiiunet::smash4::apply_local_gc_trigger_fix(
 					pad,
 					IsLocalGcTriggerFixEffective(),
@@ -608,14 +635,16 @@ namespace Rollback
 			}
 		}
 
-		const bool hasRelayEndpoint = (!m_cfg.relayHost.empty() && m_cfg.relayPort != 0u);
-		if (hasRelayEndpoint || hasAnyDirectIpv6Target)
+		const bool hasRelayEndpoint =
+			(!m_cfg.relayHost.empty() && m_cfg.relayPort != 0u) || !m_cfg.backupRelays.empty();
+		if (hasRelayEndpoint || hasAnyDirectIpv6Target || m_cfg.adoptedRelay)
 		{
 			wiiunet::RelayConfig rcfg{};
 			rcfg.bind_host = m_effectiveBindHost;
 			rcfg.external_port = m_cfg.listenPort;
 			rcfg.relay_host = m_cfg.relayHost;
 			rcfg.relay_port = m_cfg.relayPort;
+			rcfg.backup_relays = m_cfg.backupRelays;
 			rcfg.match_id = m_cfg.relayRoomId ? m_cfg.relayRoomId : m_cfg.sessionId;
 			rcfg.relay_token = m_cfg.relayToken;
 			rcfg.relay_expiry_s = m_cfg.relayExpiryS;
@@ -625,8 +654,13 @@ namespace Rollback
 			rcfg.mm_observed_ipv4_be = m_cfg.relayOnly ? 0u : m_cfg.mmObservedIpv4Be;
 			rcfg.mm_observed_port = m_cfg.relayOnly ? 0u : m_cfg.mmObservedPort;
 			rcfg.peer_connect_tokens = m_cfg.peerConnectTokens;
-			rcfg.carrier_changed_port_dslite = !m_cfg.relayOnly && (m_cfg.carrierChangedPortDslite || m_cfg.peerFirstHoldback);
+			// Strict BrawlOnline #800/#990 separation: global carrier_changed_port_dslite is ONLY
+			// for genuine DS-Lite AFTR (router_has_no_ipv4 && !mapped). Per-peer ConnectOrder (#990)
+			// flows strictly on each RelayPeerTarget::hold_peer_first_v4 so 1 failed pair in a 3P/4P
+			// room never freezes punches to unrelated peers!
+			rcfg.carrier_changed_port_dslite = !m_cfg.relayOnly && m_cfg.carrierChangedPortDslite;
 			rcfg.peer_first_wait_ms = m_cfg.peerFirstWaitMs;
+			rcfg.pre_opened_router_us = m_cfg.relayOnly ? 0u : m_cfg.preOpenedRouterUs;
 			rcfg.enable_upnp_natpmp = !m_cfg.relayOnly && m_cfg.enableUpnpNatpmp;
 			rcfg.enable_low_ttl_opener = !m_cfg.relayOnly && m_cfg.enableLowTtlOpener;
 			rcfg.enable_low_port_punch = !m_cfg.relayOnly && m_cfg.enableLowPortPunch;
@@ -634,6 +668,7 @@ namespace Rollback
 
 			bool hasAnyDirectPeer = false;
 			bool hasAnyIpv6Peer = false;
+			bool anyPerPeerHoldSet = false;
 			for (int s = 0; s < rcfg.num_players; ++s)
 			{
 				if (s == m_cfg.localSlot)
@@ -663,6 +698,8 @@ namespace Rollback
 							}
 						}
 					}
+					if (tgt.hold_peer_first_v4)
+						anyPerPeerHoldSet = true;
 					if (!tgt.ipv6_host.empty() && tgt.ipv6_port != 0u)
 						hasAnyIpv6Peer = true;
 					if ((!tgt.external_host.empty() && tgt.external_port != 0u) ||
@@ -673,6 +710,12 @@ namespace Rollback
 					}
 				}
 				rcfg.peers.push_back(std::move(tgt));
+			}
+			// Legacy 2P-only fallback when a caller sets peerFirstHoldback without per-target flags.
+			if (!m_cfg.relayOnly && m_cfg.peerFirstHoldback && !anyPerPeerHoldSet &&
+			    rcfg.num_players == 2 && rcfg.peers.size() == 1u)
+			{
+				rcfg.peers[0].hold_peer_first_v4 = true;
 			}
 
 			if (!m_cfg.relayOnly)
@@ -693,57 +736,91 @@ namespace Rollback
 			else
 				rcfg.policy = wiiunet::RelayPolicy::kAuto;
 
-			if (!m_relay.open(rcfg, outErr))
+			std::shared_ptr<wiiunet::RelayClient> relay;
+			bool adoptedLive = false;
+			if (m_cfg.adoptedRelay)
 			{
-				// Fallback to an ephemeral port if the reserved/previous UDP port cannot be rebound immediately.
-				if (rcfg.external_port != 0u || rcfg.external_port6 != 0u)
+				auto candidate = std::move(m_cfg.adoptedRelay);
+				if (candidate->matches_session(rcfg.match_id, rcfg.local_slot, rcfg.num_players, rcfg.policy))
 				{
-					const bool lostReservedV4Port = (rcfg.external_port != 0u);
-					rcfg.external_port = 0u;
-					rcfg.external_port6 = 0u;
-					if (lostReservedV4Port && !m_cfg.relayOnly && m_effectiveBindHost != "127.0.0.1" &&
-					    !wiiunet::nat_traversal_env_disabled())
+					relay = std::move(candidate);
+					adoptedLive = true;
+				}
+				else
+				{
+					candidate->close();
+				}
+			}
+
+			if (!adoptedLive)
+			{
+				relay = std::make_shared<wiiunet::RelayClient>();
+				if (!relay->open(rcfg, outErr))
+				{
+					// Fallback to an ephemeral port if the reserved/previous UDP port cannot be rebound immediately.
+					if (rcfg.external_port != 0u || rcfg.external_port6 != 0u)
 					{
-						rcfg.enable_upnp_natpmp = true;
+						const bool lostReservedV4Port = (rcfg.external_port != 0u);
+						rcfg.external_port = 0u;
+						rcfg.external_port6 = 0u;
+						if (lostReservedV4Port && !m_cfg.relayOnly && m_effectiveBindHost != "127.0.0.1" &&
+						    !wiiunet::nat_traversal_env_disabled())
+						{
+							rcfg.enable_upnp_natpmp = true;
+						}
+						outErr.clear();
+						if (!relay->open(rcfg, outErr))
+						{
+							relay->close();
+							m_lastError = outErr;
+							return false;
+						}
 					}
-					outErr.clear();
-					if (!m_relay.open(rcfg, outErr))
+					else
 					{
-						m_relay.close();
+						relay->close();
 						m_lastError = outErr;
 						return false;
 					}
 				}
-				else
+				relay->attach_loop_watch(&m_loopWatch);
+				if (!relay->start(outErr))
 				{
-					m_relay.close();
+					relay->attach_loop_watch(nullptr);
+					relay->close();
 					m_lastError = outErr;
 					return false;
 				}
 			}
-			m_relay.attach_loop_watch(&m_loopWatch);
-			if (!m_relay.start(outErr))
+			else
 			{
-				m_relay.attach_loop_watch(nullptr);
-				m_relay.close();
-				m_lastError = outErr;
-				return false;
+				relay->attach_loop_watch(&m_loopWatch);
+			}
+
+			{
+				std::lock_guard rlk(m_relayPtrMtx);
+				m_relay = relay;
 			}
 			m_relayActive.store(true, std::memory_order_release);
+			m_qosDowngradedForStall = false;
 
-			const auto bridgePeers = m_relay.bridge_endpoints();
+			const auto bridgePeers = relay->bridge_endpoints();
 			if (!m_transport.open("127.0.0.1", 0u, bridgePeers, m_cfg.impairment, outErr))
 			{
-				m_relay.attach_loop_watch(nullptr);
-				m_relay.close();
+				relay->attach_loop_watch(nullptr);
+				relay->close();
+				{
+					std::lock_guard rlk(m_relayPtrMtx);
+					m_relay.reset();
+				}
 				m_relayActive.store(false, std::memory_order_release);
 				m_lastError = outErr;
 				return false;
 			}
-			m_relay.set_local_transport_port(m_transport.bound_port());
+			relay->set_local_transport_port(m_transport.bound_port());
 			if (attemptGen != 0u && IsAttemptCanceled(attemptGen))
 			{
-				CloseSocketsForReopen(/*sendDisconnectBurst=*/false);
+				CloseSocketsForReopen(/*sendDisconnectBurst=*/true);
 				outErr = "connection canceled";
 				m_lastError = outErr;
 				return false;
@@ -882,6 +959,16 @@ namespace Rollback
 		m_hasLastEarly = false;
 		m_framesSimulated = 0u;
 		m_frame0BarrierPending = false;
+		m_inFrame0Barrier = false;
+		m_frame0BarrierCompleted = false;
+		m_frame0LiveInputSubmitted = false;
+		m_frame0BarrierDoneUs = 0u;
+		m_lastFrame0BarrierWaitUs = 0u;
+		m_lastPollNetworkUs = 0u;
+		m_stalePingPongDropped = 0u;
+		m_preFrame0InputSuppressed = 0u;
+		m_peerFrame0Ready.fill(false);
+		m_preMatchSeededMaxFrame.fill(-1);
 		m_stallStartUs.store(0u, std::memory_order_release);
 		m_stallWaits = 0u;
 		m_suggestionsSent = 0u;
@@ -920,29 +1007,47 @@ namespace Rollback
 		return true;
 	}
 
+	std::shared_ptr<wiiunet::RelayClient> WiiuNetAdapter::SnapshotRelay() const noexcept
+	{
+		std::lock_guard rlk(m_relayPtrMtx);
+		return m_relay;
+	}
+
 	uint16_t WiiuNetAdapter::ExternalBoundPort() const noexcept
 	{
 		if (m_relayActive.load(std::memory_order_acquire))
-			return m_relay.external_bound_port();
+		{
+			if (auto r = SnapshotRelay())
+				return r->external_bound_port();
+		}
 		return m_transport.bound_port();
 	}
 
 	uint16_t WiiuNetAdapter::ExternalBoundPort6() const noexcept
 	{
 		if (m_relayActive.load(std::memory_order_acquire))
-			return m_relay.external_bound_port6();
+		{
+			if (auto r = SnapshotRelay())
+				return r->external_bound_port6();
+		}
 		return 0u;
 	}
 
 	bool WiiuNetAdapter::RelayRegistered() const noexcept
 	{
-		return m_relayActive.load(std::memory_order_acquire) && m_relay.relay_registered();
+		if (!m_relayActive.load(std::memory_order_acquire))
+			return false;
+		auto r = SnapshotRelay();
+		return r && r->relay_registered();
 	}
 
 	wiiunet::RelayRouteKind WiiuNetAdapter::PeerRoute(int remoteSlot) const noexcept
 	{
 		if (m_relayActive.load(std::memory_order_acquire))
-			return m_relay.peer_route(remoteSlot);
+		{
+			if (auto r = SnapshotRelay())
+				return r->peer_route(remoteSlot);
+		}
 		if (m_connected.load(std::memory_order_acquire))
 			return wiiunet::RelayRouteKind::kDirectP2P;
 		return wiiunet::RelayRouteKind::kUnconnected;
@@ -950,42 +1055,82 @@ namespace Rollback
 
 	bool WiiuNetAdapter::PeerUsingIpv6(int remoteSlot) const noexcept
 	{
-		return m_relayActive.load(std::memory_order_acquire) && m_relay.peer_using_ipv6(remoteSlot);
+		if (!m_relayActive.load(std::memory_order_acquire))
+			return false;
+		auto r = SnapshotRelay();
+		return r && r->peer_using_ipv6(remoteSlot);
 	}
 
 	uint16_t WiiuNetAdapter::PeerDirectRttMs(int remoteSlot) const noexcept
 	{
 		if (m_relayActive.load(std::memory_order_acquire))
-			return m_relay.peer_direct_rtt_ms(remoteSlot);
+		{
+			if (auto r = SnapshotRelay())
+				return r->peer_direct_rtt_ms(remoteSlot);
+		}
 		return 0xFFFFu;
 	}
 
 	uint16_t WiiuNetAdapter::PeerRelayedRttMs(int remoteSlot) const noexcept
 	{
 		if (m_relayActive.load(std::memory_order_acquire))
-			return m_relay.peer_relayed_rtt_ms(remoteSlot);
+		{
+			if (auto r = SnapshotRelay())
+				return r->peer_relayed_rtt_ms(remoteSlot);
+		}
 		return 0xFFFFu;
 	}
 
 	uint16_t WiiuNetAdapter::ActiveRelayRttMs() const noexcept
 	{
 		if (m_relayActive.load(std::memory_order_acquire))
-			return m_relay.active_relay_rtt_ms();
+		{
+			if (auto r = SnapshotRelay())
+				return r->active_relay_rtt_ms();
+		}
 		return 0xFFFFu;
 	}
 
 	wiiunet::NatMappingStatus WiiuNetAdapter::RelayNatMappingStatus() const noexcept
 	{
 		if (m_relayActive.load(std::memory_order_acquire))
-			return m_relay.nat_mapping_status();
+		{
+			if (auto r = SnapshotRelay())
+				return r->nat_mapping_status();
+		}
 		return wiiunet::NatMappingStatus{};
 	}
 
 	wiiunet::RelayStats WiiuNetAdapter::RelayStats() const noexcept
 	{
 		if (m_relayActive.load(std::memory_order_acquire))
-			return m_relay.stats();
+		{
+			if (auto r = SnapshotRelay())
+				return r->stats();
+		}
 		return wiiunet::RelayStats{};
+	}
+
+	void WiiuNetAdapter::DowngradeQos() noexcept
+	{
+		if (auto r = SnapshotRelay())
+			r->downgrade_qos();
+	}
+
+	bool WiiuNetAdapter::QosIsActive() const noexcept
+	{
+		if (!m_relayActive.load(std::memory_order_acquire))
+			return false;
+		auto r = SnapshotRelay();
+		return r && r->qos_is_active();
+	}
+
+	uint32_t WiiuNetAdapter::QosTrackedDestCount() const noexcept
+	{
+		if (!m_relayActive.load(std::memory_order_acquire))
+			return 0u;
+		auto r = SnapshotRelay();
+		return r ? r->qos_tracked_dest_count() : 0u;
 	}
 
 	size_t WiiuNetAdapter::FlushMatchEndInputTail(uint32_t tailFrames) noexcept
@@ -1051,11 +1196,20 @@ namespace Rollback
 			(void)SendDisconnectBurst(kDisconnectBurstCount);
 		}
 		m_transport.close();
-		m_relay.attach_loop_watch(nullptr);
-		if (m_relayActive.exchange(false, std::memory_order_acq_rel))
+		std::shared_ptr<wiiunet::RelayClient> relayToClose;
 		{
-			m_relay.close();
+			std::lock_guard rlk(m_relayPtrMtx);
+			relayToClose = std::move(m_relay);
 		}
+		m_cfg.adoptedRelay.reset();
+		const bool wasRelayActive = m_relayActive.exchange(false, std::memory_order_acq_rel);
+		if (relayToClose)
+		{
+			relayToClose->attach_loop_watch(nullptr);
+			if (wasRelayActive || relayToClose->is_open())
+				relayToClose->close();
+		}
+		m_qosDowngradedForStall = false;
 		m_deferredRxHead = 0u;
 		m_deferredRxCount = 0u;
 		m_holdRxActive = false;
@@ -1065,6 +1219,15 @@ namespace Rollback
 		m_prepaidResimStartUs = 0u;
 		m_prepaidResimFrames = 0u;
 		m_framesSimulated = 0u;
+		m_frame0BarrierPending = false;
+		m_inFrame0Barrier = false;
+		m_frame0BarrierCompleted = false;
+		m_frame0LiveInputSubmitted = false;
+		m_frame0BarrierDoneUs = 0u;
+		m_lastFrame0BarrierWaitUs = 0u;
+		m_lastPollNetworkUs = 0u;
+		m_peerFrame0Ready.fill(false);
+		m_preMatchSeededMaxFrame.fill(-1);
 		m_stallWaits = 0u;
 	}
 
@@ -1161,16 +1324,196 @@ namespace Rollback
 		return true;
 	}
 
+	void WiiuNetAdapter::SendFrame0ReadySignal(uint64_t nowUs) noexcept
+	{
+		const uint8_t payload[1] = { static_cast<uint8_t>(std::clamp(m_cfg.localDelay, 0, 255)) };
+		(void)SendGameSetupAction(
+			kSetupActionFrame0Ready,
+			0xFFu,
+			std::span<const uint8_t>(payload, 1u),
+			m_matchIndex,
+			nowUs);
+	}
+
+	bool WiiuNetAdapter::AllRemotePeersFrame0Ready() const noexcept
+	{
+		if (!m_session.all_remote_peers_confirmed_frame(0))
+			return false;
+		const auto st = m_session.stats();
+		const int n = std::clamp(m_cfg.numPlayers, 2, wiiunet::kMaxPlayers);
+		for (int s = 0; s < n; ++s)
+		{
+			if (s == m_cfg.localSlot)
+				continue;
+			const auto& peer = st.peers[static_cast<size_t>(s)];
+			if (!peer.connected || peer.disconnected)
+				continue;
+			if (m_peerFrame0Ready[static_cast<size_t>(s)])
+				continue;
+			// Backward-compatible check for older peers (e.g. 0.3.18) that leaked
+			// pre-seeded neutral delay frames [0..peerDelay-1] during ConnectPreMatch:
+			// require at least one frame strictly beyond the leaked pre-match frame.
+			if (peer.last_confirmed_frame <= m_preMatchSeededMaxFrame[static_cast<size_t>(s)])
+				return false;
+		}
+		return true;
+	}
+
+	bool WiiuNetAdapter::ShouldDropInboundPingPong(const wiiunet::WirePacket& wp,
+	                                               uint64_t /*nowUs*/,
+	                                               bool postLocalStallDrain) const noexcept
+	{
+		if (wp.type == wiiunet::PacketType::kPing)
+		{
+			// Drop locally-queued kPing packets drained right after a >=120 ms local
+			// stall (BattleScene load, BaseSnapshot restore, RollbackCow::Init, shader
+			// sync compile) so we never echo a stale timestamp and poison our peer's RTT.
+			return postLocalStallDrain;
+		}
+		if (wp.type == wiiunet::PacketType::kPong)
+		{
+			// Drop locally-stalled pongs, pongs arriving while waiting in frame0_barrier
+			// on a loading peer, and stale pongs echoed from pings sent before frame0_barrier
+			// completed (eliminating artificial 500-1500 ms match-start ping/jitter spikes).
+			if (postLocalStallDrain || m_inFrame0Barrier)
+				return true;
+			if (m_frame0BarrierDoneUs != 0u && wp.timestamp_us < m_frame0BarrierDoneUs)
+				return true;
+		}
+		return false;
+	}
+
+	void WiiuNetAdapter::DeliverFilteredInboundDatagram(const uint8_t* data,
+	                                                    size_t len,
+	                                                    uint64_t nowUs,
+	                                                    int fromSlot,
+	                                                    bool postLocalStallDrain) noexcept
+	{
+		if (!data || len == 0u)
+			return;
+		if (len >= wiiunet::kWireHeaderBytes + wiiunet::kWireCrcBytes)
+		{
+			const auto pktType = static_cast<wiiunet::PacketType>(data[5]);
+			if (pktType == wiiunet::PacketType::kPing)
+			{
+				if (postLocalStallDrain)
+				{
+					++m_stalePingPongDropped;
+					return;
+				}
+			}
+			else if (pktType == wiiunet::PacketType::kPong)
+			{
+				if (postLocalStallDrain || m_inFrame0Barrier)
+				{
+					++m_stalePingPongDropped;
+					return;
+				}
+				if (m_frame0BarrierDoneUs != 0u)
+				{
+					wiiunet::WirePacket wp{};
+					if (wiiunet::decode_wire_packet(std::span<const uint8_t>(data, len), wp, InputSizeBytes(), ActiveClassifier()) &&
+					    ShouldDropInboundPingPong(wp, nowUs, postLocalStallDrain))
+					{
+						++m_stalePingPongDropped;
+						return;
+					}
+				}
+			}
+			else if (pktType == wiiunet::PacketType::kBundle &&
+			         (postLocalStallDrain || m_inFrame0Barrier ||
+			          (m_frame0BarrierDoneUs != 0u && nowUs < m_frame0BarrierDoneUs + 3'000'000ull)))
+			{
+				std::array<wiiunet::WirePacket, wiiunet::kMaxBundledMessages> subPkts{};
+				size_t subCount = 0u;
+				if (wiiunet::decode_wire_bundle(std::span<const uint8_t>(data, len), subPkts, subCount, InputSizeBytes(), ActiveClassifier()) &&
+				    subCount > 0u)
+				{
+					bool droppedAny = false;
+					for (size_t i = 0u; i < subCount; ++i)
+					{
+						if (ShouldDropInboundPingPong(subPkts[i], nowUs, postLocalStallDrain))
+						{
+							++m_stalePingPongDropped;
+							droppedAny = true;
+						}
+					}
+					if (!droppedAny)
+					{
+						m_session.on_packet_received(std::span<const uint8_t>(data, len), nowUs, fromSlot);
+						return;
+					}
+					std::array<uint8_t, wiiunet::kMaxDatagramBytes> subBuf{};
+					for (size_t i = 0u; i < subCount; ++i)
+					{
+						if (ShouldDropInboundPingPong(subPkts[i], nowUs, postLocalStallDrain))
+							continue;
+						size_t subLen = 0u;
+						if (wiiunet::encode_wire_packet(subPkts[i], subBuf, subLen, InputSizeBytes()))
+							m_session.on_packet_received(std::span<const uint8_t>(subBuf.data(), subLen), nowUs, fromSlot);
+					}
+					return;
+				}
+			}
+		}
+		m_session.on_packet_received(std::span<const uint8_t>(data, len), nowUs, fromSlot);
+	}
+
 	void WiiuNetAdapter::FlushOutbox(uint64_t nowUs) noexcept
 	{
 		struct FlushCtx
 		{
-			wiiunet::RollbackTransport* transport;
+			WiiuNetAdapter* self;
 			uint64_t nowUs;
-		} ctx{&m_transport, nowUs};
+		} ctx{this, nowUs};
 		m_session.drain_outgoing_cb(&ctx, [](void* raw, int targetSlot, const uint8_t* data, size_t len) {
 			auto* c = static_cast<FlushCtx*>(raw);
-			c->transport->send_to_slot(targetSlot, data, len, c->nowUs);
+			auto* self = c->self;
+			const bool filterInputs = !self->m_frame0LiveInputSubmitted;
+			const bool filterPings = self->m_inFrame0Barrier;
+			if ((filterInputs || filterPings) && data && len >= wiiunet::kWireHeaderBytes + wiiunet::kWireCrcBytes)
+			{
+				const auto type = static_cast<wiiunet::PacketType>(data[5]);
+				if (filterInputs && (type == wiiunet::PacketType::kInput || type == wiiunet::PacketType::kEarlyInput))
+				{
+					++self->m_preFrame0InputSuppressed;
+					return;
+				}
+				if (filterPings && type == wiiunet::PacketType::kPing)
+				{
+					++self->m_stalePingPongDropped;
+					return;
+				}
+				if (type == wiiunet::PacketType::kBundle)
+				{
+					std::array<wiiunet::WirePacket, wiiunet::kMaxBundledMessages> subPkts{};
+					size_t subCount = 0u;
+					if (wiiunet::decode_wire_bundle(std::span<const uint8_t>(data, len), subPkts, subCount, self->InputSizeBytes(), self->ActiveClassifier()) &&
+					    subCount > 0u)
+					{
+						std::array<uint8_t, wiiunet::kMaxDatagramBytes> subBuf{};
+						for (size_t i = 0u; i < subCount; ++i)
+						{
+							const auto st = subPkts[i].type;
+							if (filterInputs && (st == wiiunet::PacketType::kInput || st == wiiunet::PacketType::kEarlyInput))
+							{
+								++self->m_preFrame0InputSuppressed;
+								continue;
+							}
+							if (filterPings && st == wiiunet::PacketType::kPing)
+							{
+								++self->m_stalePingPongDropped;
+								continue;
+							}
+							size_t subLen = 0u;
+							if (wiiunet::encode_wire_packet(subPkts[i], subBuf, subLen, self->InputSizeBytes()))
+								self->m_transport.send_to_slot(targetSlot, subBuf.data(), subLen, c->nowUs);
+						}
+						return;
+					}
+				}
+			}
+			self->m_transport.send_to_slot(targetSlot, data, len, c->nowUs);
 		});
 		m_transport.flush_outgoing(nowUs);
 	}
@@ -1189,12 +1532,17 @@ namespace Rollback
 		if (!holdRx && m_deferredRxCount > 0u)
 			(void)DrainDeferredRx();
 
+		const bool postLocalStallDrain =
+			(m_lastPollNetworkUs != 0u && nowUs > m_lastPollNetworkUs &&
+			 (nowUs - m_lastPollNetworkUs) >= kLocalStallPingDrainThresholdUs);
+
 		struct RecvCtx
 		{
 			WiiuNetAdapter* self;
 			uint64_t nowUs;
 			bool holdRx;
-		} rctx{this, nowUs, holdRx};
+			bool postLocalStallDrain;
+		} rctx{this, nowUs, holdRx, postLocalStallDrain};
 
 		const size_t rxCount = m_transport.drain_recv_cb(&rctx, [](void* raw, const uint8_t* data, size_t len, int fromSlot) {
 			auto* c = static_cast<RecvCtx*>(raw);
@@ -1259,7 +1607,16 @@ namespace Rollback
 						{
 							DesyncDigestV2Summary rem{};
 							if (DecodeDesyncDigestV2Wire(wp.setup_payload.data(), wp.setup_payload_len, rem))
-								RecordRemoteDesyncDigest(rem);
+								RecordRemoteDesyncDigest(fromSlot, rem);
+							return;
+						}
+						if (wp.setup_action_kind == kSetupActionFrame0Ready)
+						{
+							if (fromSlot >= 0 && fromSlot < wiiunet::kMaxPlayers &&
+							    wp.setup_match_index == self->m_matchIndex)
+							{
+								self->m_peerFrame0Ready[static_cast<size_t>(fromSlot)] = true;
+							}
 							return;
 						}
 						if (self->m_rxSetupActions.size() < 64u)
@@ -1283,8 +1640,10 @@ namespace Rollback
 				self->EnqueueDeferredRx(c->nowUs, fromSlot, data, len);
 				return;
 			}
-			self->m_session.on_packet_received(std::span<const uint8_t>(data, len), c->nowUs, fromSlot);
+			self->DeliverFilteredInboundDatagram(data, len, c->nowUs, fromSlot, c->postLocalStallDrain);
 		});
+
+		m_lastPollNetworkUs = nowUs;
 
 		if (rxCount > 0u)
 			m_loopWatch.record_net_rx(nowUs);
@@ -1507,18 +1866,25 @@ namespace Rollback
 			m_pendingLiveDueUs = 0u;
 		}
 
+		const bool isFirstLiveSubmit = !m_frame0LiveInputSubmitted;
+		m_frame0LiveInputSubmitted = true;
 		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlob(localInput, m_cfg.mode, m_cfg.gcMode);
 		m_session.submit_local_input(localBlob, nowUs);
 		m_lastSentLocal = localBlob;
 		m_hasLastEarly = false;
 		FlushOutbox(nowUs);
+		if (isFirstLiveSubmit)
+			SendFrame0ReadySignal(nowUs);
 
 		// Frame-0 Ready Barrier (matching 4glory-jit live_rollback.cpp:2690-2766):
-		// wait until all remote peers confirm frame 0 before starting the 59.94 Hz pacing clock
-		// so asymmetric g_cow.Init / save0 load latency never triggers a Frame 0..8 rollback storm.
+		// wait until all remote peers actually enter Frame 0 (confirmed frame 0 AND either
+		// explicit kSetupActionFrame0Ready or a frame beyond any pre-seeded delay leak from
+		// older 0.3.18 peers) before starting the 59.94 Hz pacing clock so asymmetric
+		// BattleScene / g_cow.Init load latency never triggers a Frame 11 rollback-wall freeze.
 		if (m_frame0BarrierPending && m_framesSimulated == 0u && blockingWait)
 		{
 			m_frame0BarrierPending = false;
+			m_inFrame0Barrier = true;
 			m_loopWatch.set_phase("frame0_barrier");
 			const uint64_t barrierStartUs = NowUs();
 			m_stallStartUs.store(barrierStartUs, std::memory_order_release);
@@ -1526,20 +1892,40 @@ namespace Rollback
 				? m_cfg.disconnectTimeoutUs
 				: 7'000'000ull;
 			bool barrierTimedOut = false;
+			uint64_t lastReadyResendUs = barrierStartUs;
+			uint64_t lastWatchBeatUs = barrierStartUs;
 			while (!m_stopRequested.load(std::memory_order_acquire) &&
-			       !m_session.all_remote_peers_confirmed_frame(0))
+			       !AllRemotePeersFrame0Ready())
 			{
 				const uint64_t curUs = NowUs();
+				// BrawlOnline #770: downgrade Voice QoS DSCP to BestEffort if countdown/Frame-0
+				// peer wait reaches >= 500ms so DSCP-policing routers stop dropping packets.
+				if (!m_qosDowngradedForStall && curUs > barrierStartUs && (curUs - barrierStartUs) >= 500'000ull)
+				{
+					m_qosDowngradedForStall = true;
+					DowngradeQos();
+				}
 				if (curUs > barrierStartUs && (curUs - barrierStartUs) >= barrierTimeoutUs)
 				{
 					barrierTimedOut = true;
 					break;
 				}
+				if (curUs >= lastReadyResendUs + 25'000ull)
+				{
+					SendFrame0ReadySignal(curUs);
+					lastReadyResendUs = curUs;
+				}
+				if (curUs >= lastWatchBeatUs + 50'000ull)
+				{
+					m_loopWatch.beat(curUs, 0u, 0u, "frame0_barrier");
+					lastWatchBeatUs = curUs;
+				}
 				PollNetwork(curUs, /*holdRx=*/false);
-				if (m_session.all_remote_peers_confirmed_frame(0) || m_session.any_peer_disconnected())
+				if (AllRemotePeersFrame0Ready() || m_session.any_peer_disconnected())
 					break;
 				m_transport.wait_readable(1);
 			}
+			m_inFrame0Barrier = false;
 			m_stallStartUs.store(0u, std::memory_order_release);
 			if (m_session.any_peer_disconnected() || barrierTimedOut)
 			{
@@ -1547,7 +1933,12 @@ namespace Rollback
 				m_lastError = barrierTimedOut ? "frame 0 barrier timeout" : "remote peer disconnected at frame 0";
 				return false;
 			}
-			m_nextFrameWallUs = NowUs();
+			const uint64_t doneUs = NowUs();
+			m_nextFrameWallUs = doneUs;
+			m_frame0BarrierDoneUs = doneUs;
+			m_frame0BarrierCompleted = true;
+			m_lastFrame0BarrierWaitUs = (doneUs >= barrierStartUs) ? (doneUs - barrierStartUs) : 0u;
+			m_loopWatch.beat(doneUs, 0u, 0u, "frame0_ready");
 		}
 
 		m_loopWatch.set_phase("step_wait");
@@ -1606,6 +1997,13 @@ namespace Rollback
 				stallingRecorded = true;
 				m_stallStartUs.store(stallStartUs, std::memory_order_release);
 				m_stallWaits++;
+			}
+			// BrawlOnline #770: downgrade Voice QoS DSCP to BestEffort when mid-match peer
+			// input wait reaches >= 500ms (independent of relay control ping/ack traffic).
+			if (!m_qosDowngradedForStall && curUs > stallStartUs && (curUs - stallStartUs) >= 500'000ull)
+			{
+				m_qosDowngradedForStall = true;
+				DowngradeQos();
 			}
 			const uint64_t postMatchCapUs = m_postMatchStallTimeoutUs.load(std::memory_order_acquire);
 			const uint64_t effectiveTimeoutUs =
@@ -1755,6 +2153,13 @@ namespace Rollback
 		m_hasLastEarly = false;
 		m_framesSimulated = 0u;
 		m_frame0BarrierPending = false;
+		m_inFrame0Barrier = false;
+		m_frame0BarrierCompleted = false;
+		m_frame0LiveInputSubmitted = false;
+		m_frame0BarrierDoneUs = 0u;
+		m_lastFrame0BarrierWaitUs = 0u;
+		m_peerFrame0Ready.fill(false);
+		m_preMatchSeededMaxFrame.fill(-1);
 		m_stallStartUs.store(0u, std::memory_order_release);
 		m_stallWaits = 0u;
 		m_suggestionsSent = 0u;
@@ -1770,6 +2175,7 @@ namespace Rollback
 		m_prepaidResimFrames = 0u;
 		const uint64_t nowUs = NowUs();
 		m_nextFrameWallUs = nowUs;
+		m_lastPollNetworkUs = nowUs;
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("next_match");
 		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
@@ -1815,25 +2221,28 @@ namespace Rollback
 		// NEVER use 1-leg ActiveRelayRttMs() and NEVER accept 0ms!
 		if (m_relayActive.load(std::memory_order_acquire))
 		{
-			float worstRelayRtt = 0.0f;
-			for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
+			if (auto r = SnapshotRelay())
 			{
-				if (i == m_cfg.localSlot)
-					continue;
-				const auto route = m_relay.peer_route(i);
-				uint16_t rttMs = 0xFFFFu;
-				if (route == wiiunet::RelayRouteKind::kDirectP2P || route == wiiunet::RelayRouteKind::kDirectIPv6)
+				float worstRelayRtt = 0.0f;
+				for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
 				{
-					rttMs = m_relay.peer_direct_rtt_ms(i);
+					if (i == m_cfg.localSlot)
+						continue;
+					const auto route = r->peer_route(i);
+					uint16_t rttMs = 0xFFFFu;
+					if (route == wiiunet::RelayRouteKind::kDirectP2P || route == wiiunet::RelayRouteKind::kDirectIPv6)
+					{
+						rttMs = r->peer_direct_rtt_ms(i);
+					}
+					else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
+					{
+						rttMs = r->peer_relayed_rtt_ms(i);
+					}
+					if (rttMs != 0xFFFFu && rttMs > 0u)
+						worstRelayRtt = std::max(worstRelayRtt, static_cast<float>(rttMs));
 				}
-				else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
-				{
-					rttMs = m_relay.peer_relayed_rtt_ms(i);
-				}
-				if (rttMs != 0xFFFFu && rttMs > 0u)
-					worstRelayRtt = std::max(worstRelayRtt, static_cast<float>(rttMs));
+				return worstRelayRtt;
 			}
-			return worstRelayRtt;
 		}
 		return 0.0f;
 	}
@@ -1905,7 +2314,34 @@ namespace Rollback
 			if (std::isfinite(avgDiff) && avgDiff > jitterEst)
 				jitterEst = avgDiff;
 		}
+		// Record any pre-seeded delay frames leaked by older (0.3.18) peers during
+		// pre-match probing so frame0_barrier cannot be bypassed before the peer loads.
+		if (!m_frame0LiveInputSubmitted)
+		{
+			const auto preSt = m_session.stats();
+			const int n = std::clamp(m_cfg.numPlayers, 2, wiiunet::kMaxPlayers);
+			for (int s = 0; s < n; ++s)
+			{
+				if (s == m_cfg.localSlot)
+					continue;
+				const int32_t cf = preSt.peers[static_cast<size_t>(s)].last_confirmed_frame;
+				if (cf >= 0 && cf <= 6)
+					m_preMatchSeededMaxFrame[static_cast<size_t>(s)] = std::max(m_preMatchSeededMaxFrame[static_cast<size_t>(s)], cf);
+			}
+		}
 		outJitterMs = (std::isfinite(jitterEst) && jitterEst > 0.0f) ? jitterEst : 0.0f;
+		// Prefer the median of clean probe samples when >= 3 samples arrived so a single
+		// handshake-era load hitch does not bias pre-match RTT or Auto Input Delay upward.
+		if (sampleCount >= 3)
+		{
+			float sorted[6]{};
+			for (int i = 0; i < sampleCount; ++i)
+				sorted[i] = samples[i];
+			std::sort(sorted, sorted + sampleCount);
+			const float med = sorted[sampleCount / 2];
+			if (med > 0.0f && std::isfinite(med))
+				return med;
+		}
 		const float finalRtt = SampleVerifiedPeerRttMs();
 		if (finalRtt > 0.0f && std::isfinite(finalRtt))
 			return finalRtt;
@@ -2062,6 +2498,10 @@ namespace Rollback
 		const uint64_t nowUs = NowUs();
 		m_nextFrameWallUs = nowUs;
 		m_frame0BarrierPending = true;
+		m_inFrame0Barrier = false;
+		m_frame0BarrierCompleted = false;
+		m_frame0BarrierDoneUs = 0u;
+		m_lastFrame0BarrierWaitUs = 0u;
 		m_deferredRxHead = 0u;
 		m_deferredRxCount = 0u;
 		m_holdRxActive = false;
@@ -2197,7 +2637,7 @@ namespace Rollback
 		}
 		const auto& di = m_session.desync_info();
 		if (di.detected)
-			RecordLatchedDesyncFrame(di.frame);
+			RecordLatchedDesyncInfo(di.frame, di.peer_slot);
 		out.desyncsDetected = di.detected ? 1u : 0u;
 		return out;
 	}

@@ -1478,6 +1478,14 @@ namespace ForGloryOnline::Extensions
 		return st.rankedSss.is_active();
 	}
 
+	bool IsRankedSssWaitingPeerTimedOut() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		return st.rankedSss.waiting_peer_timed_out();
+	}
+
 	bool HasRankedSssSetState() noexcept
 	{
 		auto& st = State();
@@ -2908,5 +2916,132 @@ namespace ForGloryOnline::Extensions
 			}
 		}
 		return true;
+	}
+
+	namespace
+	{
+		bool ResolveLiveSystemDataBuffer(const uint8_t*& outBuf, size_t& outLen) noexcept
+		{
+			outBuf = nullptr;
+			outLen = 0u;
+			auto readBe32 = [](uint32_t va, uint32_t& v) noexcept -> bool {
+				if (!memory_isAddressRangeAccessible(va, 4u))
+					return false;
+				const uint8_t* p = reinterpret_cast<const uint8_t*>(memory_getPointerFromVirtualOffset(va));
+				v = (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
+				    (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+				return true;
+			};
+			uint32_t saveMgr = 0u;
+			uint32_t sysVa = 0u;
+			if (!readBe32(smash4_online::plugins::save_layout::kSaveManagerPtrVa, saveMgr) ||
+			    saveMgr < 0x10000000u ||
+			    !readBe32(saveMgr, sysVa) ||
+			    sysVa < 0x10000000u ||
+			    !memory_isAddressRangeAccessible(sysVa, smash4_online::plugins::save_layout::kSystemDataSize))
+			{
+				return false;
+			}
+			outBuf = reinterpret_cast<const uint8_t*>(memory_getPointerFromVirtualOffset(sysVa));
+			outLen = smash4_online::plugins::save_layout::kSystemDataSize;
+			return true;
+		}
+	} // namespace
+
+	bool IsSystemDataMiiSlotMatchingClass(uint32_t miiSlot, uint8_t expectedClass) noexcept
+	{
+		const uint8_t* sysBuf = nullptr;
+		size_t sysLen = 0u;
+		if (!ResolveLiveSystemDataBuffer(sysBuf, sysLen))
+			return (miiSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots);
+		return ForGloryOnline::Hygiene::IsSystemDataMiiEntryMatchingClass(sysBuf, sysLen, miiSlot, expectedClass);
+	}
+
+	uint32_t PopulateEntry92MiiFieldsFromSystemData(uint8_t* entry92,
+	                                                uint32_t cssSlotIdx,
+	                                                uint8_t fighterId,
+	                                                uint32_t preferredMiiSlot,
+	                                                uint32_t fallbackLiveMiiSlot,
+	                                                bool allowCustomSize,
+	                                                bool injectGuestMiiManager) noexcept
+	{
+		if (fighterId < 1u || fighterId > 3u || !entry92)
+			return ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+
+		const uint8_t* sysBuf = nullptr;
+		size_t sysLen = 0u;
+		const bool hasSys = ResolveLiveSystemDataBuffer(sysBuf, sysLen);
+		const uint32_t resolvedSlot = ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(
+			fighterId,
+			preferredMiiSlot,
+			fallbackLiveMiiSlot,
+			[&](uint32_t candSlot, uint8_t expectedClass) noexcept {
+				return hasSys
+					? ForGloryOnline::Hygiene::IsSystemDataMiiEntryMatchingClass(sysBuf, sysLen, candSlot, expectedClass)
+					: (candSlot < ForGloryOnline::Hygiene::kMaxValidMiiSaveSlots);
+			});
+
+		ForGloryOnline::Hygiene::CssMiiSelectionFields fields{};
+		if (hasSys && ForGloryOnline::Hygiene::ExtractCssMiiSelectionFieldsFromSystemData(
+		                  sysBuf, sysLen, fighterId, cssSlotIdx, resolvedSlot, fields))
+		{
+			ForGloryOnline::Hygiene::ApplyCssMiiSelectionFieldsToEntry92(entry92, fields);
+			if (injectGuestMiiManager && cssSlotIdx < 8u)
+			{
+				smash4_online::CustomMiiSyncRecord rec{};
+				std::array<uint8_t, 4> entrySpecials{ 0u, 0u, 0u, 0u };
+				if (smash4_online::extract_mii_from_system_data_slot(
+				        sysBuf, sysLen, resolvedSlot, rec, entrySpecials))
+				{
+					std::array<bool, 8> act{};
+					std::array<uint8_t, 8> fids{};
+					std::array<bool, 8> hasMii{};
+					std::array<smash4_online::CustomMiiSyncRecord, 8> miis{};
+					act[cssSlotIdx] = true;
+					fids[cssSlotIdx] = fighterId;
+					hasMii[cssSlotIdx] = true;
+					miis[cssSlotIdx] = rec;
+					(void)InjectGuestMiiManagerSlots(act, fids, hasMii, miis, allowCustomSize);
+				}
+			}
+			return resolvedSlot;
+		}
+
+		// Fallback when SaveData is unreadable: stamp slotId (+0x3C) and resolved Mii slot (+0x40).
+		const uint32_t slotId = (cssSlotIdx < 4u) ? cssSlotIdx : 0xFFu;
+		entry92[0x3Cu] = static_cast<uint8_t>((slotId >> 24u) & 0xFFu);
+		entry92[0x3Du] = static_cast<uint8_t>((slotId >> 16u) & 0xFFu);
+		entry92[0x3Eu] = static_cast<uint8_t>((slotId >> 8u) & 0xFFu);
+		entry92[0x3Fu] = static_cast<uint8_t>(slotId & 0xFFu);
+		entry92[0x40u] = static_cast<uint8_t>((resolvedSlot >> 24u) & 0xFFu);
+		entry92[0x41u] = static_cast<uint8_t>((resolvedSlot >> 16u) & 0xFFu);
+		entry92[0x42u] = static_cast<uint8_t>((resolvedSlot >> 8u) & 0xFFu);
+		entry92[0x43u] = static_cast<uint8_t>(resolvedSlot & 0xFFu);
+		return resolvedSlot;
+	}
+
+	uint32_t RestoreCustomMiiToGuestCssSlot(uint32_t cssSlotIdx,
+	                                        uint8_t fighterId,
+	                                        uint32_t rememberedMiiSlot,
+	                                        bool allowCustomSize,
+	                                        bool injectGuestMiiManager) noexcept
+	{
+		if (cssSlotIdx >= 8u || fighterId < 1u || fighterId > 3u)
+			return ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+		const uint32_t selVa = smash4_online::guest_layout::kAddrLocalCssBlock +
+		                       cssSlotIdx * static_cast<uint32_t>(smash4_online::guest_layout::kLocalCssSlotStride) +
+		                       static_cast<uint32_t>(smash4_online::guest_layout::kLocalCssFighterSelOff);
+		if (!memory_isAddressRangeAccessible(selVa, 0x44u))
+			return ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+		uint8_t* entry92 = reinterpret_cast<uint8_t*>(memory_getPointerFromVirtualOffset(selVa));
+		const uint32_t liveMiiSlot =
+			(static_cast<uint32_t>(entry92[0x40u]) << 24u) |
+			(static_cast<uint32_t>(entry92[0x41u]) << 16u) |
+			(static_cast<uint32_t>(entry92[0x42u]) << 8u) |
+			static_cast<uint32_t>(entry92[0x43u]);
+		Rollback::EnsureWritable(entry92, 0x44u);
+		return PopulateEntry92MiiFieldsFromSystemData(
+			entry92, cssSlotIdx, fighterId, rememberedMiiSlot, liveMiiSlot,
+			allowCustomSize, injectGuestMiiManager);
 	}
 } // namespace ForGloryOnline::Extensions

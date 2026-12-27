@@ -124,13 +124,25 @@ bool parse_soap_response(std::string_view http_raw, SoapResponse& out);
 
 inline constexpr uint32_t kDefaultUpnpSsdpDiscoveryTimeoutMs = 2000u;
 
-inline constexpr std::array<const char*, 5> kUpnpSsdpSearchTargets = {
+inline constexpr std::array<const char*, 6> kUpnpSsdpSearchTargets = {
     "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
     "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
     "urn:schemas-upnp-org:service:WANIPConnection:1",
+    "urn:schemas-upnp-org:service:WANIPConnection:2",
     "urn:schemas-upnp-org:service:WANPPPConnection:1",
     "upnp:rootdevice",
 };
+
+// Sets IP_MULTICAST_IF on an IPv4 UDP socket to steer SSDP multicast out the
+// active LAN adapter toward the gateway (prevents WSL2/Hyper-V/Docker/VPN misrouting).
+// Takes native socket handle cast to uintptr_t so nat_traversal.h stays Winsock-header-free.
+bool set_ipv4_multicast_interface(uintptr_t native_sock, uint32_t local_ipv4_be);
+// Enumerates active local RFC1918 LAN IPv4 addresses (network byte order).
+std::vector<uint32_t> enumerate_rfc1918_ipv4_interfaces();
+// Builds ordered unique outbound SSDP interface list: gateway-facing local IPv4 first,
+// followed by remaining active RFC1918 LAN interfaces for multi-NIC fallback.
+std::vector<uint32_t> build_upnp_ssdp_interface_plan(uint32_t local_toward_gw_be,
+                                                     const std::vector<uint32_t>& active_rfc1918_be);
 
 // Live bounded-timeout UPnP IGD operations (never call on loopback/test targets).
 bool upnp_discover_igd(IgdServiceInfo& out_service,
@@ -325,6 +337,13 @@ public:
     // when NAT traversal is disabled via environment.
     void start_boot_discovery_async();
     bool boot_discovery_done() const;
+    // Returns true once boot discovery finished AND confirmed neither UPnP IGD nor
+    // gateway UDP 5351 (PCP/NAT-PMP) is present (enables 0ms immediate pre-MM return).
+    bool boot_confirmed_no_mapper() const;
+
+    // Loopback-safe test helpers for shared boot discovery cache isolation.
+    static void reset_shared_boot_cache_for_test();
+    static void set_shared_boot_cache_no_mapper_for_test(bool no_mapper);
 
     // Launches non-blocking 3-way parallel UPnP IGD + PCP + NAT-PMP discovery and maps
     // `internal_port` (UDP). Strictly no-op if `target_ipv4_be` is loopback,
@@ -437,6 +456,9 @@ public:
 
     bool is_open() const;
     uint16_t bound_port() const;
+    // Exact local IPv6 address bound by open() (e.g. localRoute.addr, "::1", or "::")
+    // so RelayClient binds the exact same source IPv6 address (prevents RFC 4941 mismatch).
+    std::string bound_bind_host() const;
     const std::string& token() const;
     bool server_is_cloudflare_proxy() const;
 
@@ -484,7 +506,8 @@ NatPunchPlan build_nat_punch_plan(uint32_t peer_ipv4_be,
                                   bool enable_low_ports,
                                   bool enable_stride_prediction,
                                   bool relay_only,
-                                  int32_t observed_stride = 0);
+                                  int32_t observed_stride = 0,
+                                  bool allow_birthday_spray = true);
 
 // Mid-match IPv4 <-> IPv6 dual-stack failover state machine (BrawlOnline UpdatePaths):
 // - Both peers exchange periodic path-health notes (every 250 ms) carrying

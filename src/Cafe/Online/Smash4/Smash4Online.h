@@ -416,10 +416,79 @@ namespace Smash4Online
 	inline constexpr int32_t kMaxResultDetachWaitFrames = 30;
 	inline constexpr uint32_t kMinPostDetachResultTicks = 10u;
 	inline constexpr uint32_t kMaxPostDetachAutoSkipTicks = 300u;
+	inline constexpr uint32_t kVanillaGameEndSlowMoFrames = 110u;
+	inline constexpr uint32_t kNativeNoResultFadeMaxTicks = 24u;
 	inline constexpr uint64_t kMatchEndHostStallDetachMs = 1000u;
 	inline constexpr uint64_t kMatchEndHostResultEnteredFallbackMs = 1500u;
-	inline constexpr uint64_t kMatchEndHostWallClockFallbackMs = 4000u;
+	inline constexpr uint64_t kMatchEndHostWallClockFallbackMs = 5000u;
 	inline constexpr uint32_t kMatchEndTailFlushFrames = 8u;
+
+	// Exact mirror of retail BattleController::NeedsSuddenDeath (0x02FD1934) for MeleeLocalSequenceScene (mode 0/1).
+	// Prevents arming MatchRuleSetup+0x18 bit 16 on Sudden Death ties (which would double-trigger 0x02FD29C0).
+	inline constexpr bool IsRetailNeedsSuddenDeath(uint32_t rulesA14,
+	                                               uint32_t flags18,
+	                                               uint32_t inSuddenDeath58,
+	                                               bool isTeamBattle,
+	                                               uint8_t numWinners,
+	                                               uint8_t numWinTeams) noexcept
+	{
+		// PPC bit 11 (0x00100000): Sudden Death disabled / disallowed
+		if ((rulesA14 & 0x00100000u) != 0u)
+			return false;
+		// PPC bit 10 (0x00200000) && bit 26 (0x00000020): special mode without Sudden Death
+		if (((rulesA14 & 0x00200000u) != 0u) && ((rulesA14 & 0x00000020u) != 0u))
+			return false;
+		// 0x02FD1998: rlwinm r11, flags18, 28, 30, 31 == 1
+		if (((flags18 >> 4u) & 0x3u) == 1u)
+			return false;
+		// 0x02FD1A10: ruleSetup+0x58 != 0 means already in Sudden Death
+		if (inSuddenDeath58 != 0u)
+			return false;
+		return isTeamBattle ? (numWinTeams > 1u) : (numWinners > 1u);
+	}
+
+	// Arm retail Smash 4's built-in no-results GAME!/TIME! path (MatchRuleSetup+0x18 bit 16 = 0x8000)
+	// ONLY on online matches with autoSkipResults enabled when not aborting, not Salty Runback, and
+	// not entering Sudden Death. Offline Local VS / Training stay 100% untouched.
+	inline constexpr bool ShouldArmNativeNoResultGameEnd(bool startNetSession,
+	                                                     bool autoSkipResults,
+	                                                     bool abortingToCss,
+	                                                     bool saltyRunback,
+	                                                     bool needsSuddenDeath) noexcept
+	{
+		return startNetSession && autoSkipResults && !abortingToCss && !saltyRunback && !needsSuddenDeath;
+	}
+
+	// Keep retail BattleController::State_MatchEndWait (0x02FD7A34) in smooth slow(4) for at least
+	// Vanilla Local VS's exact 110 frames (1.83s, matching xscene_result.xtal wait(30) + wait(80)),
+	// then fall through to retail BattleHud::getActiveBanner() == -1 so banners are never cut short.
+	inline constexpr bool ShouldHoldNativeNoResultWait(bool nativeNoResultArmed,
+	                                                   bool abortingToCss,
+	                                                   bool saltyRunback,
+	                                                   uint32_t bcEndWaitFrames) noexcept
+	{
+		return nativeNoResultArmed && !abortingToCss && !saltyRunback &&
+		       (bcEndWaitFrames < kVanillaGameEndSlowMoFrames);
+	}
+
+	// Suppress strictly post-KO desync alerts (desyncFrame > matchEndCandidateSimFrame) AFTER the
+	// match outcome at matchEndCandidateSimFrame is already confirmed, protecting asymmetric
+	// skip_results=1 vs skip_results=0 pairs without weakening gameplay desync detection on 0..K.
+	inline constexpr bool ShouldSuppressPostMatchDesync(bool matchResultCommitted,
+	                                                    int32_t matchEndCandidateSimFrame,
+	                                                    int32_t desyncFrame) noexcept
+	{
+		return matchResultCommitted &&
+		       matchEndCandidateSimFrame >= 0 &&
+		       desyncFrame > matchEndCandidateSimFrame;
+	}
+
+	// Clear leaked disable_display_buffer_swap ([0x10423DCC]+0x2048, retail 0x03301314) on onExitResult
+	// so video swaps can never stay frozen through scene teardown into CSS.
+	inline constexpr bool ShouldClearDisplayBufferSwapDisable(uint32_t disableFlag) noexcept
+	{
+		return disableFlag != 0u;
+	}
 
 	inline constexpr bool ShouldDeferMatchResultLatch(uint8_t endReason,
 	                                                  uint8_t numWinners,
@@ -468,9 +537,12 @@ namespace Smash4Online
 		bool match_end_candidate_seen = false;
 		int32_t match_end_candidate_sim_frame = -1;
 		bool match_result_committed = false;
+		bool native_no_result_armed = false;
+		bool native_fade_started = false;
 		bool result_entered = false;
 		int32_t result_entered_sim_frame = -1;
 		bool detach_requested = false;
+		uint32_t pre_result_slot71_wait_ticks = 0u;
 		uint32_t pre_detach_wait_ticks = 0u;
 		uint32_t post_detach_update_ticks = 0u;
 		bool auto_skip_finished = false;
@@ -486,9 +558,12 @@ namespace Smash4Online
 			match_end_candidate_seen = false;
 			match_end_candidate_sim_frame = -1;
 			match_result_committed = false;
+			native_no_result_armed = false;
+			native_fade_started = false;
 			result_entered = false;
 			result_entered_sim_frame = -1;
 			detach_requested = false;
+			pre_result_slot71_wait_ticks = 0u;
 			pre_detach_wait_ticks = 0u;
 			post_detach_update_ticks = 0u;
 			auto_skip_finished = false;
@@ -500,7 +575,8 @@ namespace Smash4Online
 			host_detach_triggered = false;
 		}
 
-		// Cancel unconfirmed speculative match-end / result-entry state if rollback rewound earlier.
+		// Cancel unconfirmed speculative match-end / result-entry state during in-frame hooks
+		// when current_sim_frame is strictly earlier than the recorded speculative frame.
 		constexpr void on_sim_frame_observed(int32_t current_sim_frame) noexcept
 		{
 			if (match_end_candidate_seen && !match_result_committed &&
@@ -508,6 +584,8 @@ namespace Smash4Online
 			{
 				match_end_candidate_seen = false;
 				match_end_candidate_sim_frame = -1;
+				native_no_result_armed = false;
+				pre_result_slot71_wait_ticks = 0u;
 			}
 			if (result_entered && !detach_requested &&
 			    current_sim_frame >= 0 && current_sim_frame < result_entered_sim_frame)
@@ -515,6 +593,31 @@ namespace Smash4Online
 				result_entered = false;
 				result_entered_sim_frame = -1;
 				pre_detach_wait_ticks = 0u;
+				native_fade_started = false;
+			}
+		}
+
+		// Cancel unconfirmed speculative match-end / result-entry state right BEFORE CoW
+		// restores snapshot target_sim_frame. Snapshots are captured BEFORE target_sim_frame
+		// runs (saveFrame = prev + 1), so a 1-frame rollback with target_sim_frame == K
+		// reverts all guest mutations performed on frame K (<=, NOT <).
+		constexpr void on_rollback_restore(int32_t target_sim_frame) noexcept
+		{
+			if (match_end_candidate_seen && !match_result_committed &&
+			    target_sim_frame >= 0 && target_sim_frame <= match_end_candidate_sim_frame)
+			{
+				match_end_candidate_seen = false;
+				match_end_candidate_sim_frame = -1;
+				native_no_result_armed = false;
+				pre_result_slot71_wait_ticks = 0u;
+			}
+			if (result_entered && !detach_requested &&
+			    target_sim_frame >= 0 && target_sim_frame <= result_entered_sim_frame)
+			{
+				result_entered = false;
+				result_entered_sim_frame = -1;
+				pre_detach_wait_ticks = 0u;
+				native_fade_started = false;
 			}
 		}
 
@@ -527,6 +630,21 @@ namespace Smash4Online
 				match_end_candidate_seen = true;
 				match_end_candidate_sim_frame = current_sim_frame;
 			}
+		}
+
+		constexpr void on_native_no_result_armed(int32_t current_sim_frame, bool /*is_resimulating*/) noexcept
+		{
+			native_no_result_armed = true;
+			if (!match_end_candidate_seen && !match_result_committed && current_sim_frame >= 0)
+			{
+				match_end_candidate_seen = true;
+				match_end_candidate_sim_frame = current_sim_frame;
+			}
+		}
+
+		constexpr void mark_native_fade_started() noexcept
+		{
+			native_fade_started = true;
 		}
 
 		constexpr void on_enter_result(int32_t current_sim_frame, bool is_resimulating) noexcept
@@ -641,6 +759,52 @@ namespace Smash4Online
 			return false;
 		}
 
+		// Evaluated inside BattleController::State_MatchEndBanner (0x02FD77EC, Slot 0x71).
+		// - On the native no-results path (native_no_result_armed == true): returns kRunRetailResult
+		//   immediately so 0x02FD29C0 ("GAME!"/"TIME!" + announcer + slow(4)) fires on Frame 1 with 0ms stall!
+		// - On the Victory Results path (autoSkipResults == false, !native_no_result_armed): holds
+		//   Slot 0x71 with slow(4) STILL ACTIVE until rollback detaches (eliminating the 1x full-speed
+		//   HUD-less stall that previously occurred when 0x02FF8898(1) cleared slow(4) before HookUpdateResult).
+		constexpr UpdateResultAction on_match_end_banner_state(bool rollback_active,
+		                                                       bool is_resimulating,
+		                                                       bool start_net_session,
+		                                                       bool aborting_to_css,
+		                                                       bool salty_runback,
+		                                                       bool needs_sudden_death,
+		                                                       int32_t current_sim_frame,
+		                                                       int32_t confirmed_sim_frame,
+		                                                       bool peer_disconnected = false) noexcept
+		{
+			if (peer_disconnected)
+				peer_disconnected_during_result = true;
+			if (native_no_result_armed || aborting_to_css || salty_runback || needs_sudden_death ||
+			    !rollback_active || !start_net_session)
+			{
+				return UpdateResultAction::kRunRetailResult;
+			}
+			if (detach_requested)
+				return UpdateResultAction::kTriggerDetachAndHold;
+			if (!is_resimulating && !match_end_candidate_seen)
+			{
+				match_end_candidate_seen = true;
+				match_end_candidate_sim_frame = current_sim_frame;
+			}
+			if (!is_resimulating && pre_result_slot71_wait_ticks < static_cast<uint32_t>(kMaxResultDetachWaitFrames))
+				++pre_result_slot71_wait_ticks;
+			const int32_t anchor = match_end_candidate_seen ? match_end_candidate_sim_frame : current_sim_frame;
+			const bool peer_acked = (confirmed_sim_frame >= anchor + kResultDetachPeerAckBufferFrames);
+			const bool sim_ceiling_hit = (current_sim_frame >= anchor + kMaxResultDetachWaitFrames);
+			const bool tick_ceiling_hit = (pre_result_slot71_wait_ticks >= static_cast<uint32_t>(kMaxResultDetachWaitFrames));
+			const bool peer_gone_or_no_contest =
+				peer_disconnected_during_result || (end_reason == kEndReasonNoContest);
+			if (!is_resimulating && (peer_acked || sim_ceiling_hit || tick_ceiling_hit || peer_gone_or_no_contest))
+			{
+				detach_requested = true;
+				return UpdateResultAction::kTriggerDetachAndHold;
+			}
+			return UpdateResultAction::kHoldForRollbackDetach;
+		}
+
 		constexpr UpdateResultAction on_update_result(bool rollback_active,
 		                                              bool is_resimulating,
 		                                              bool start_net_session,
@@ -652,7 +816,8 @@ namespace Smash4Online
 		                                              bool wipe_still_pending,
 		                                              bool wipe_started_flag,
 		                                              bool script_loaded,
-		                                              bool peer_disconnected = false) noexcept
+		                                              bool peer_disconnected = false,
+		                                              bool native_fade_complete = true) noexcept
 		{
 			if (peer_disconnected)
 				peer_disconnected_during_result = true;
@@ -674,7 +839,12 @@ namespace Smash4Online
 					return UpdateResultAction::kTriggerDetachAndHold;
 				if (!is_resimulating && pre_detach_wait_ticks < static_cast<uint32_t>(kMaxResultDetachWaitFrames))
 					++pre_detach_wait_ticks;
-				const int32_t anchor = result_entered ? result_entered_sim_frame : current_sim_frame;
+				// When native Slot 0x71 GAME! already played (~110f past KO), anchor on the KO frame
+				// so confirmed_sim_frame >= anchor + 8 is already satisfied and detach completes in 0ms!
+				const int32_t anchor =
+					(native_no_result_armed && match_end_candidate_seen && match_end_candidate_sim_frame >= 0)
+						? match_end_candidate_sim_frame
+						: (result_entered ? result_entered_sim_frame : current_sim_frame);
 				const bool peer_acked = (confirmed_sim_frame >= anchor + kResultDetachPeerAckBufferFrames);
 				const bool sim_ceiling_hit = (current_sim_frame >= anchor + kMaxResultDetachWaitFrames);
 				const bool tick_ceiling_hit = (pre_detach_wait_ticks >= static_cast<uint32_t>(kMaxResultDetachWaitFrames));
@@ -690,6 +860,12 @@ namespace Smash4Online
 
 			if (!is_resimulating && post_detach_update_ticks < kMaxPostDetachAutoSkipTicks)
 				++post_detach_update_ticks;
+			if (native_no_result_armed)
+			{
+				if (native_fade_complete || post_detach_update_ticks >= kNativeNoResultFadeMaxTicks)
+					auto_skip_finished = true;
+				return UpdateResultAction::kRunRetailResult;
+			}
 			if (should_force_finish_after_banner(auto_skip_results, peer_disconnected) &&
 			    is_auto_skip_ready(post_detach_update_ticks, wipe_still_pending, wipe_started_flag, script_loaded))
 			{
@@ -706,12 +882,22 @@ namespace Smash4Online
 		                                                       bool wipe_still_pending,
 		                                                       bool wipe_started_flag,
 		                                                       bool script_loaded,
-		                                                       bool peer_disconnected = false) const noexcept
+		                                                       bool peer_disconnected = false,
+		                                                       bool native_fade_complete = true) const noexcept
 		{
 			if (aborting_to_css || salty_runback)
 				return IsResultFinishedAction::kReturnTrue;
 			if (rollback_active && start_net_session)
 				return IsResultFinishedAction::kReturnFalse;
+			if (native_no_result_armed)
+			{
+				if (auto_skip_finished || native_fade_complete ||
+				    post_detach_update_ticks >= kNativeNoResultFadeMaxTicks)
+				{
+					return IsResultFinishedAction::kReturnTrue;
+				}
+				return IsResultFinishedAction::kReturnFalse;
+			}
 			if (!should_force_finish_after_banner(auto_skip_results, peer_disconnected))
 				return IsResultFinishedAction::kRunOriginal;
 			if (auto_skip_finished ||
@@ -1241,6 +1427,7 @@ namespace Smash4Online
 		bool onOnlineCss = false;      // True when live on CharacterSelectBaseScene inside an Online session
 		bool inRoomMode = false;       // True for 4-panel Room CSS
 		bool inPracticeQueue = false;  // True while practicing in Online Training (PracticeScene) during queue
+		float practiceCancelHoldProgress = 0.0f; // 0.0..1.0 Hold-START cancel progress in PracticeScene
 		bool cssLocked = false;        // True while searching or locked-in ready on CSS (edits blocked)
 		bool localCoinPlaced = false;  // True when P1 has coin placed on a fighter (not held in hand)
 		uint8_t localFighterId = 0xFF;
@@ -1286,6 +1473,7 @@ namespace Smash4Online
 		std::string quickChatErrorNotice;
 		std::vector<BrawlOnlineCore::ChatMessageView> recentChatLines;
 		bool chatActive = false;
+		bool matchEnding = false;
 		bool chatIsRoom = false;
 		bool chatIsSpectate = false;
 		uint64_t chatSerial = 0;
@@ -1537,6 +1725,17 @@ namespace Smash4Online
 		       buttons != 0u;
 	}
 
+	// Returns true ONLY when FilterGCAdapterPorts must neutralize secondary GameCube ports
+	// (online CSS, modal prompts, or online stage strike). Offline local 2P-8P Smash always
+	// returns false so ports 2..8 remain completely unblocked.
+	inline constexpr bool ShouldFilterGcAdapterBlockSecondaryPorts(
+		bool onlineCssSession,
+		bool modalPromptOpen,
+		bool inStageStrike) noexcept
+	{
+		return onlineCssSession || modalPromptOpen || inStageStrike;
+	}
+
 	inline constexpr bool ShouldInjectCssAutoJoinA(LocalPadSource callSrc,
 	                                               uint32_t callGcPort,
 	                                               LocalPadSource primarySrc,
@@ -1613,15 +1812,63 @@ namespace Smash4Online
 		const std::array<uint8_t, 4> want = { srcL, srcR, srcZL, srcZR };
 		for (uint8_t act : want)
 		{
+			if (act == 0x0Du)
+				continue;
 			if (act == outGcL || act == outGcR || act == outGcZ)
 				continue;
-			if (outGcZ == outGcR || outGcZ == outGcL)
+			if (outGcZ == 0x0Du || outGcZ == outGcR || outGcZ == outGcL)
 				outGcZ = act;
-			else if (outGcR == outGcL)
+			else if (outGcR == 0x0Du || outGcR == outGcL)
 				outGcR = act;
+			else if (outGcL == 0x0Du)
+				outGcL = act;
 		}
 		(void)defL;
 		(void)defR;
+	}
+
+	// When all 4 source shoulders bind 4 distinct actions (exceeding the 3 GC shoulder slots L/R/Z),
+	// keep actions unique to shoulders inside {kc[0x00], kc[0x01], kc[0x02]} by spilling a shoulder
+	// action that ALSO exists on a face/D-pad button in kc[0x03..0x0A] onto that face/D-pad button.
+	// Never alters <= 3-action shoulder layouts.
+	inline void SpillFourthShoulderToFaceOrDpadSlot(
+		std::array<uint8_t, 60>& kc,
+		uint8_t srcL,
+		uint8_t srcR,
+		uint8_t srcZL,
+		uint8_t srcZR) noexcept
+	{
+		constexpr std::array<uint8_t, 7> kExtraKcIdx = {
+			0x09u, 0x0Au, 0x06u, 0x07u, 0x03u, 0x04u, 0x05u
+		};
+		auto onExtraButton = [&](uint8_t act) noexcept -> bool {
+			for (uint8_t idx : kExtraKcIdx)
+			{
+				if (kc[idx] == act)
+					return true;
+			}
+			return false;
+		};
+		const std::array<uint8_t, 4> want = { srcL, srcR, srcZL, srcZR };
+		for (uint8_t act : want)
+		{
+			if (act == 0x0Du) // Smash 4 "None" (unbound) maps cleanly to 0u in ComputeMappedShoulderRouting
+				continue;
+			if (act == kc[0x00u] || act == kc[0x01u] || act == kc[0x02u])
+				continue;
+			if (onExtraButton(act))
+				continue;
+			// Prefer spilling Z, then R, then L when its current action is already duplicated on a face/D-pad button.
+			constexpr std::array<uint8_t, 3> kGcShoulderIdx = { 0x02u, 0x01u, 0x00u };
+			for (uint8_t sIdx : kGcShoulderIdx)
+			{
+				if (onExtraButton(kc[sIdx]))
+				{
+					kc[sIdx] = act;
+					break;
+				}
+			}
+		}
 	}
 
 	inline Rollback::MappedShoulderRouting ComputeMappedShoulderRouting(
@@ -1641,10 +1888,33 @@ namespace Smash4Online
 			if (gcBit == GameCube::BTN_R) return gcR;
 			return gcZ;
 		};
+		struct FallbackSlot
+		{
+			uint8_t kcIdx;
+			uint16_t gcBit;
+		};
+		constexpr std::array<FallbackSlot, 7> kExtraSlots = {{
+			{ 0x09u, GameCube::BTN_Y },
+			{ 0x0Au, GameCube::BTN_X },
+			{ 0x06u, GameCube::BTN_A },
+			{ 0x07u, GameCube::BTN_B },
+			{ 0x03u, GameCube::BTN_UP },
+			{ 0x04u, GameCube::BTN_LEFT },
+			{ 0x05u, GameCube::BTN_DOWN },
+		}};
 		auto pickSlot = [&](uint8_t wantAct, uint16_t pref, uint16_t alt1, uint16_t alt2) noexcept -> uint16_t {
+			// Explicit Smash 4 "None" action (0x0D) emits 0u (no GC button) directly rather than
+			// aliasing onto another shoulder or synthesizing a dummy trigger press.
+			if (wantAct == 0x0Du)
+				return 0u;
 			if (actionForBit(pref) == wantAct) return pref;
 			if (actionForBit(alt1) == wantAct) return alt1;
 			if (actionForBit(alt2) == wantAct) return alt2;
+			for (const auto& extra : kExtraSlots)
+			{
+				if (projectedKc[extra.kcIdx] == wantAct)
+					return extra.gcBit;
+			}
 			return pref;
 		};
 
@@ -1719,6 +1989,7 @@ namespace Smash4Online
 			kc[0x09u] = kc[0x39u]; // Y -> GC Y
 			kc[0x0Au] = kc[0x38u]; // X -> GC X
 			kc[0x0Bu] = kc[0x3Au]; // Tap Jump
+			SpillFourthShoulderToFaceOrDpadSlot(kc, kc[0x2Fu], kc[0x30u], kc[0x2Eu], kc[0x31u]);
 			if ((kc[0x3Bu] & 0x20u) != 0u)
 				kc[0x3Bu] |= 0x40u;
 			else
@@ -1740,6 +2011,7 @@ namespace Smash4Online
 		kc[0x09u] = kc[0x2Cu]; // Y -> GC Y (PadGc bit 8 -> 0x030C8388 -> kc[0x09])
 		kc[0x0Au] = kc[0x2Bu]; // X -> GC X (PadGc bit 7 -> 0x030C83A0 -> kc[0x0A])
 		kc[0x0Bu] = kc[0x2Du]; // Tap Jump
+		SpillFourthShoulderToFaceOrDpadSlot(kc, kc[0x21u], kc[0x22u], kc[0x23u], kc[0x24u]);
 		if ((kc[0x3Bu] & 0x10u) != 0u)
 			kc[0x3Bu] |= 0x40u;
 		else
@@ -1843,6 +2115,7 @@ namespace Smash4Online
 	                     uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
+	bool ShouldBlockSecondaryGcAdapter();
 
 	void OpenCodePrompt(CodePromptKind kind);
 	void ChooseWithFriendsOption(int optionIndex); // 0=Direct 1v1, 1=Create Room, 2=Join Room
@@ -3459,6 +3732,188 @@ namespace Smash4Online
 		return LaunchMeleeTransitionAction::FallbackLaunchDirect;
 	}
 
+	// ---- CSS transition portrait isolation & match-launch curtain policy ----
+	// Bounded failsafe ceiling for the dark matte transition cover between
+	// RestoreBaseSnapshot and BattleScene::OnSimStart so the curtain can never stick.
+	inline constexpr uint64_t kMatchLaunchCurtainMaxHoldMs = 4000u;
+
+	// When entering native StageSelectScene via TriggerNativeCssExit, live CSS remains
+	// visible during the ~30-frame Ready-To-Fight exit animation. Defer InjectPreBuildMatchSetup
+	// until MeleeLocalSequenceScene::EnterState(2) (after CSS finalizes) so match-slot writes
+	// (especially Guest localSlot=1 receiving Host's fighter in slot 0, or Random resolution)
+	// never flash a wrong character portrait on CSS before leaving.
+	inline constexpr bool ShouldDeferPreBuildMatchSetupForSssTransition(SssTransitionAction action) noexcept
+	{
+		return action == SssTransitionAction::TriggerNativeCssExit;
+	}
+
+	// When popping restored BaseSnapshot CSS to enter MeleeLocalSequenceScene state 3,
+	// defer SyncNativeRules + InjectPreBuildMatchSetup + BuildMatchFromCss into HookLaunchMelee
+	// (after CharacterSelectNormalScene finalizes) so restored CSS never repaints mismatched portraits.
+	inline constexpr bool ShouldDeferMatchPreBuildUntilLaunchMelee(LaunchMeleeTransitionAction action) noexcept
+	{
+		return action == LaunchMeleeTransitionAction::PopTopAndRequestState3 ||
+		       action == LaunchMeleeTransitionAction::RequestState3Direct;
+	}
+
+	// Suppress CharaFace portrait updates and stale BaseSnapshot CSS widget refreshes while
+	// leaving CSS for Match Launch, Waiting Room staging, or Stage Select exit.
+	inline constexpr bool ShouldSuppressCssVisualRefreshDuringTransition(
+		State curState,
+		bool pendingForceLaunchGuest,
+		bool awaitingEnterState3,
+		bool awaitingPracticeLaunch,
+		bool pendingSssPreBuildSetup) noexcept
+	{
+		return curState == State::LaunchingMatch ||
+		       pendingForceLaunchGuest ||
+		       awaitingEnterState3 ||
+		       awaitingPracticeLaunch ||
+		       pendingSssPreBuildSetup;
+	}
+
+	// Automatically disarm the match-launch transition curtain on every lifecycle phase
+	// other than LaunchingMatch (covers launch complete, disconnect, LRAS, abort, cancel, shutdown).
+	inline constexpr bool ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase nextPhase) noexcept
+	{
+		return nextPhase != MatchLifecyclePhase::LaunchingMatch;
+	}
+
+	// Also disarm the match-launch transition curtain if SceneManager transitions to any
+	// scene outside the CSS -> MeleeScene launch path.
+	inline constexpr bool ShouldDisarmMatchLaunchCurtainOnScene(std::string_view sceneName) noexcept
+	{
+		return sceneName != "MeleeScene" &&
+		       sceneName != "CharacterSelectNormalScene" &&
+		       sceneName != "MeleeLocalSequenceScene";
+	}
+
+	// ---- Free P1 CSS hand & locked-state input/action policy ----
+	// Backing out from Online CSS (via Back arrow click or Hold-B) is permitted in all idle,
+	// searching, paired-rematch, and Room states, and strictly blocked during Ranked Bo3
+	// mid-set character pick or active match/stage transitions.
+	inline constexpr bool CanBackOutFromOnlineCss(
+		State curState,
+		BrawlOnlineCore::SearchMode mode,
+		bool inRoom,
+		bool pairedRematchActive,
+		bool charPickActive) noexcept
+	{
+		if (curState == State::LaunchingMatch || curState == State::StageStriking)
+			return false;
+		if (inRoom || pairedRematchActive)
+			return true;
+		if (curState == State::RankedCharPick ||
+		    (charPickActive && mode == BrawlOnlineCore::SearchMode::Ranked))
+			return false;
+		return true;
+	}
+
+	// Prevent accidental fighter clicks/swaps while locked, searching, or transitioning off CSS.
+	inline constexpr bool CanClickFighterOnOnlineCss(
+		bool isOnlineCss,
+		bool locked,
+		State curState) noexcept
+	{
+		if (!isOnlineCss)
+			return true;
+		if (locked || curState == State::LaunchingMatch ||
+		    curState == State::StageStriking || curState == State::Searching)
+			return false;
+		return true;
+	}
+
+	enum class CssUnselectFighterAction : uint8_t
+	{
+		RunOriginal = 0,
+		UnreadyAndAllowUnselect,
+		BlockWithError,
+	};
+
+	// When the player clicks their own placed coin with their free P1 hand while locked/ready,
+	// Ranked Bo3 locked picks and active match transitions are blocked with error SFX, while
+	// Unranked/Direct rematch, Room Ready, and Searching cleanly unready/cancel and pick up the coin.
+	inline constexpr CssUnselectFighterAction ResolveCssUnselectFighterAction(
+		bool isOnlineCss,
+		bool locked,
+		State curState,
+		BrawlOnlineCore::SearchMode mode,
+		bool inRoom,
+		bool pairedRematchActive,
+		bool charPickMyLocked) noexcept
+	{
+		if (!isOnlineCss)
+			return CssUnselectFighterAction::RunOriginal;
+		if (curState == State::LaunchingMatch || curState == State::StageStriking)
+			return CssUnselectFighterAction::BlockWithError;
+		if (!inRoom && !pairedRematchActive && charPickMyLocked &&
+		    (curState == State::RankedCharPick || mode == BrawlOnlineCore::SearchMode::Ranked))
+			return CssUnselectFighterAction::BlockWithError;
+		if (locked || curState == State::Searching)
+			return CssUnselectFighterAction::UnreadyAndAllowUnselect;
+		return CssUnselectFighterAction::RunOriginal;
+	}
+
+	struct LockedCssInputPolicyResult
+	{
+		bool passthroughSubWidget = false;
+		bool preserveAnalogStick = false;
+		bool allowButtonA = false;
+		bool stripCostumeAndMenuButtons = false;
+		bool allowHoldBBackOut = false;
+		bool allowShortBUnready = false;
+	};
+
+	// Matches retail Smash 4 CSS hand freedom after picking/locking a fighter:
+	// - During an active CSS exit/match transition (LaunchingMatch / StageStriking / pop),
+	//   fail completely closed (no A clicks, no stick, no unready/back-out, no sub-widget).
+	// - When a native CSS sub-widget (nametag dropdown / Name Entry / Mii picker) is open,
+	//   pass all inputs through natively so stick/D-pad/A/B operate the dialog normally.
+	// - Otherwise keep left analog stick (lx/ly) and A clicks live so P1 can move freely,
+	//   open their nametag box, click the Back arrow, click Room controls, or pick up their coin,
+	//   while stripping costume-cycling/start buttons (X/Y/L/R/ZL/ZR/Plus/Minus) until unreadied.
+	inline constexpr LockedCssInputPolicyResult EvaluateLockedCssInputPolicy(
+		bool subWidgetOpen,
+		bool inActiveTransition,
+		bool canBackOut,
+		bool canUnready,
+		bool bHeldLongEnough) noexcept
+	{
+		if (inActiveTransition)
+			return { false, false, false, true, false, false };
+		if (subWidgetOpen)
+			return { true, true, true, false, false, false };
+		return {
+			false,
+			true,
+			true,
+			true,
+			canBackOut && bHeldLongEnough,
+			canUnready
+		};
+	}
+
+	// A readied Room Host clicking btn_03 (Rules) must automatically unready BEFORE entering
+	// RuleSequenceScene so guests readying up cannot launch a match out from under native Rules.
+	inline constexpr bool ShouldUnreadyHostBeforeEnteringNativeRules(
+		bool inRoom,
+		bool isHost,
+		bool wasRoomReady) noexcept
+	{
+		return inRoom && isHost && wasRoomReady;
+	}
+
+	// Re-snapshot and transmit S4CP when the player edits their nametag/controls via their
+	// free CSS hand after already locking in during Paired Rematch or Ranked Bo3 CharPick.
+	inline constexpr bool ShouldResyncS4cpOnLockedNameTagChange(
+		bool charPickActive,
+		bool pairedRematchActive,
+		bool charPickMyLocked,
+		bool nameTagChanged) noexcept
+	{
+		return nameTagChanged && charPickMyLocked && (charPickActive || pairedRematchActive);
+	}
+
 	// PracticeScene waiting-room staging atomicity: once MainLoopSeam has popped CSS to stage
 	// PracticeScene (awaitingPracticeLaunch) OR entered PracticeScene (inPracticeQueue), CSS is
 	// no longer live and BaseSnapshot MUST be restored before entering StageSelect or Match.
@@ -3468,11 +3923,11 @@ namespace Smash4Online
 	}
 
 	// PracticeScene START/+ search-cancel detector:
-	// Waits for initial START release from CSS, then cancels cleanly on either a short hold
-	// (>= 12 frames ~200ms) OR a deliberate press-and-release (>= 2 frames), preventing
-	// accidental 1-frame noise while ensuring both taps and holds cancel reliably.
-	inline constexpr int kPracticeCancelHoldThresholdFrames = 12;
-	inline constexpr int kPracticeCancelTapMinFrames = 2;
+	// Waits for initial START release from CSS, then requires a deliberate continuous Hold START
+	// (>= 36 frames = 0.60s at 60fps) to leave the Online Training waiting room so accidental
+	// brief START taps never cancel matchmaking.
+	inline constexpr int kPracticeCancelHoldThresholdFrames = 36;
+	inline constexpr int kPracticeCancelTapMinFrames = kPracticeCancelHoldThresholdFrames;
 
 	// Input router guard: block CSS/menu routing while returning from a match, pending match exit,
 	// or inside a real MeleeScene outside active rollback - NEVER block PracticeScene waiting room!
@@ -3771,9 +4226,17 @@ namespace Smash4Online
 			}
 			return false;
 		}
-		const bool tapped = (holdFrames >= kPracticeCancelTapMinFrames);
 		holdFrames = 0;
-		return tapped;
+		return false;
+	}
+
+	inline constexpr float ComputePracticeCancelHoldProgress(int holdFrames) noexcept
+	{
+		if (holdFrames <= 0 || kPracticeCancelHoldThresholdFrames <= 0)
+			return 0.0f;
+		if (holdFrames >= kPracticeCancelHoldThresholdFrames)
+			return 1.0f;
+		return static_cast<float>(holdFrames) / static_cast<float>(kPracticeCancelHoldThresholdFrames);
 	}
 
 	// Allows active secondary KPAD/VPAD channels (e.g. XInput configured on Controller 2+)
@@ -5418,6 +5881,148 @@ namespace Smash4Online
 			return true;
 		const uint8_t bit = static_cast<uint8_t>(1u << slotIdx);
 		return ((curMask ^ prevMask) & bit) != 0u;
+	}
+
+	// Verified USA v304 MenuSequenceScene::executeTransition (0x02C881D4) mode IDs &
+	// MenuButtonSequenceScene::openView (0x029ACE04) / switchView (0x029ACEA4) view IDs:
+	//   MenuSequenceScene mode 2  -> Main Menu (viewId=0, MenuViewMainScene 0x1010E208)
+	//   MenuSequenceScene mode 3  -> Local Smash (viewId=1, MenuViewSmashScene; retail return for MeleeLocalSequenceScene)
+	//   MenuSequenceScene mode 4  -> Online Menu (viewId=2, MenuViewWifiScene 0x1010F20C)
+	//   MenuSequenceScene mode 35 -> MeleeLocalSequenceScene (repurposed for Online CSS)
+	inline constexpr uint32_t kMenuSeqModeMain = 2u;
+	inline constexpr uint32_t kMenuSeqModeLocalSmash = 3u;
+	inline constexpr uint32_t kMenuSeqModeOnlineWifi = 4u;
+	inline constexpr uint32_t kMenuSeqModeMeleeLocalCss = 35u;
+	inline constexpr uint32_t kMenuViewIdMain = 0u;
+	inline constexpr uint32_t kMenuViewIdLocalSmash = 1u;
+	inline constexpr uint32_t kMenuViewIdOnlineWifi = 2u;
+	inline constexpr uint32_t kMenuViewIdWifiFriends = 3u;
+	inline constexpr uint32_t kMenuViewIdWifiAnyone = 4u;
+	inline constexpr uint32_t kVtblMenuViewMain = 0x1010E208u;
+	inline constexpr uint32_t kVtblMenuViewWifi = 0x1010F20Cu;
+	inline constexpr uint32_t kVtblMenuViewWifiFriends = 0x1010EFE0u;
+	inline constexpr uint32_t kVtblMenuViewWifiAnyone = 0x1010F05Cu;
+
+	// When exiting Online CSS (0x020523B8 Hold-B / Back arrow or room-reject), retail Smash 4
+	// MenuSequenceScene::onEnter (0x02C84234) maps prevScene == "MeleeLocalSequenceScene" ->
+	// mode=3 (Local Smash). Redirect strictly to mode=4 (MenuViewWifiScene) while leaving
+	// genuine offline Smash returns (returnToOnlineMenu == false) untouched.
+	inline constexpr uint32_t ResolveMenuSeqReturnMode(
+		uint32_t currentMenuSeqMode,
+		bool returnToOnlineMenu) noexcept
+	{
+		if (returnToOnlineMenu &&
+		    (currentMenuSeqMode == kMenuSeqModeLocalSmash || currentMenuSeqMode == kMenuSeqModeMain))
+		{
+			return kMenuSeqModeOnlineWifi;
+		}
+		return currentMenuSeqMode;
+	}
+
+	struct MenuButtonOpenViewDecision
+	{
+		uint32_t targetViewId = 0u;
+		bool clearBootToOnlineWantWifiView = false;
+		bool clearReturnToOnlineMenuOnExit = false;
+		bool redirectedFromBoot = false;
+		bool redirectedFromOnlineCssExit = false;
+	};
+
+	// Resolves target viewId in MenuButtonSequenceScene::openView (0x029ACE04):
+	//   - Boot-to-Online rewrites cold-boot Main Menu (viewId=0) -> Online Menu (viewId=2).
+	//   - Online CSS exit return rewrites Local Smash (viewId=1) or Main Menu (viewId=0) ->
+	//     Online Menu (viewId=2), and consumes the one-shot flag once viewId=2 opens.
+	//   - Genuine offline Smash returns (returnToOnlineMenuOnExit == false) pass through untouched.
+	inline constexpr MenuButtonOpenViewDecision ResolveMenuButtonOpenViewDecision(
+		uint32_t requestedViewId,
+		bool bootToOnlineWantWifiView,
+		bool returnToOnlineMenuOnExit) noexcept
+	{
+		MenuButtonOpenViewDecision out{};
+		out.targetViewId = requestedViewId;
+		if (bootToOnlineWantWifiView && requestedViewId == kMenuViewIdMain)
+		{
+			out.targetViewId = kMenuViewIdOnlineWifi;
+			out.clearBootToOnlineWantWifiView = true;
+			out.redirectedFromBoot = true;
+			return out;
+		}
+		if (returnToOnlineMenuOnExit &&
+		    (requestedViewId == kMenuViewIdLocalSmash ||
+		     requestedViewId == kMenuViewIdMain ||
+		     requestedViewId == kMenuViewIdOnlineWifi))
+		{
+			out.targetViewId = kMenuViewIdOnlineWifi;
+			out.clearReturnToOnlineMenuOnExit = true;
+			out.redirectedFromOnlineCssExit = (requestedViewId != kMenuViewIdOnlineWifi);
+			return out;
+		}
+		return out;
+	}
+
+	// Keeps g_activeMenuViewId synchronized with live view vtables across in-place
+	// MenuButtonSequenceScene::switchView (0x029ACEA4) calls, which never invoke openView
+	// (0x029ACE04), so backing out from MenuViewWifiScene to Main Menu / Local Smash never
+	// leaks a stale viewId=2 into OnlineSessionBoundary.
+	inline constexpr int32_t SyncActiveMenuViewIdFromLiveVtbl(
+		uint32_t liveViewVtbl,
+		int32_t prevViewId) noexcept
+	{
+		if (liveViewVtbl == kVtblMenuViewMain)
+			return static_cast<int32_t>(kMenuViewIdMain);
+		if (liveViewVtbl == kVtblMenuViewWifi)
+			return static_cast<int32_t>(kMenuViewIdOnlineWifi);
+		if (liveViewVtbl == kVtblMenuViewWifiFriends)
+			return static_cast<int32_t>(kMenuViewIdWifiFriends);
+		if (liveViewVtbl == kVtblMenuViewWifiAnyone)
+			return static_cast<int32_t>(kMenuViewIdWifiAnyone);
+		if (liveViewVtbl != 0u &&
+		    (prevViewId == static_cast<int32_t>(kMenuViewIdOnlineWifi) ||
+		     prevViewId == static_cast<int32_t>(kMenuViewIdWifiFriends) ||
+		     prevViewId == static_cast<int32_t>(kMenuViewIdWifiAnyone)))
+		{
+			return -1;
+		}
+		return prevViewId;
+	}
+
+	// Retail MenuSequenceScene::onEnter (0x02C860C0 -> 0x02C840CC(0)) clears kVaGlobalModeId
+	// to 0 on menu return. Never restore a polluted 0x01 (Regular 4P Smash) onto menus.
+	inline constexpr uint32_t ResolveRestoredGlobalModeOnMenuExit(
+		std::string_view curScene,
+		uint32_t savedGlobalMode) noexcept
+	{
+		if (curScene == "MenuSequenceScene" || curScene == "MenuButtonSequenceScene")
+			return 0u;
+		return savedGlobalMode;
+	}
+
+	// Native Main Menu -> Online ("Connect to 4Glory?" / "Connect to BrawlOnline?") Yes/No gate.
+	// Clicking Online (btnId=1) on MenuViewMainScene (vtbl=0x1010E208) presents the native
+	// PopupManager Yes/No dialog when not blocked by service maintenance.
+	inline constexpr bool ShouldPromptConnectToOnlineOnMainMenuClick(
+		uint32_t viewVtbl,
+		uint32_t globalButtonId,
+		bool hasNativePopup,
+		bool maintenanceActive) noexcept
+	{
+		return hasNativePopup &&
+		       !maintenanceActive &&
+		       viewVtbl == kVtblMenuViewMain &&
+		       globalButtonId == 1u;
+	}
+
+	enum class ConnectOnlinePopupOutcome : uint8_t
+	{
+		StayOnMainMenu = 0,
+		OpenOnlineMenu = 1,
+	};
+
+	inline constexpr ConnectOnlinePopupOutcome ResolveConnectOnlinePopupOutcome(uint32_t popupResult) noexcept
+	{
+		return (popupResult == 0u)
+			? ConnectOnlinePopupOutcome::OpenOnlineMenu
+			: ConnectOnlinePopupOutcome::StayOnMainMenu;
 	}
 
 	// Shutdown / reset state on emulator exit.

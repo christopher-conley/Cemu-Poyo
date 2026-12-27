@@ -549,6 +549,430 @@ namespace
 
 		std::filesystem::remove_all(tmpRoot, ec);
 	}
+
+	void TestSuite10_CssPortraitTransitionIsolationAndCurtainFailsafe()
+	{
+		using namespace Smash4Online;
+		using namespace Smash4Online::Addresses;
+
+		// 1. Defer InjectPreBuildMatchSetup on TriggerNativeCssExit so live CSS never flashes
+		// Host's slot-0 fighter on Guest localSlot=1 (or Random resolution) during Ready-To-Fight exit.
+		CHECK(ShouldDeferPreBuildMatchSetupForSssTransition(SssTransitionAction::TriggerNativeCssExit),
+			"TriggerNativeCssExit must defer InjectPreBuildMatchSetup until EnterState(2)");
+		CHECK(!ShouldDeferPreBuildMatchSetupForSssTransition(SssTransitionAction::PopTopSceneAndState2),
+			"PopTopSceneAndState2 keeps immediate InjectPreBuildMatchSetup");
+		CHECK(!ShouldDeferPreBuildMatchSetupForSssTransition(SssTransitionAction::RequestState2Direct),
+			"RequestState2Direct keeps immediate InjectPreBuildMatchSetup");
+		CHECK(!ShouldDeferPreBuildMatchSetupForSssTransition(SssTransitionAction::None),
+			"None action does not defer SSS setup");
+
+		// 2. Defer SyncNativeRules + InjectPreBuildMatchSetup + BuildMatchFromCss into HookLaunchMelee
+		// when popping restored BaseSnapshot CSS to enter state 3.
+		CHECK(ShouldDeferMatchPreBuildUntilLaunchMelee(LaunchMeleeTransitionAction::PopTopAndRequestState3),
+			"PopTopAndRequestState3 must defer pre-build setup until HookLaunchMelee");
+		CHECK(ShouldDeferMatchPreBuildUntilLaunchMelee(LaunchMeleeTransitionAction::RequestState3Direct),
+			"RequestState3Direct must defer pre-build setup until HookLaunchMelee");
+		CHECK(!ShouldDeferMatchPreBuildUntilLaunchMelee(LaunchMeleeTransitionAction::FallbackLaunchDirect),
+			"FallbackLaunchDirect runs immediate pre-build setup");
+		CHECK(!ShouldDeferMatchPreBuildUntilLaunchMelee(LaunchMeleeTransitionAction::None),
+			"None launch action does not defer");
+
+		// 3. Suppress CharaFace portrait & stale CSS widget refreshes during any CSS exit/launch window,
+		// while staying completely transparent during normal interactive CSS, Searching, and RankedCharPick.
+		CHECK(!ShouldSuppressCssVisualRefreshDuringTransition(State::LocalCssIdle, false, false, false, false),
+			"LocalCssIdle allows live CSS portrait/widget updates");
+		CHECK(!ShouldSuppressCssVisualRefreshDuringTransition(State::Searching, false, false, false, false),
+			"Searching on live CSS allows portrait/widget updates");
+		CHECK(!ShouldSuppressCssVisualRefreshDuringTransition(State::RankedCharPick, false, false, false, false),
+			"RankedCharPick allows live CSS portrait/widget updates");
+		CHECK(ShouldSuppressCssVisualRefreshDuringTransition(State::LaunchingMatch, false, false, false, false),
+			"LaunchingMatch suppresses CSS portrait/widget updates");
+		CHECK(ShouldSuppressCssVisualRefreshDuringTransition(State::LocalCssIdle, true, false, false, false),
+			"pendingForceLaunchGuest suppresses CSS portrait/widget updates");
+		CHECK(ShouldSuppressCssVisualRefreshDuringTransition(State::LocalCssIdle, false, true, false, false),
+			"awaitingEnterState3 suppresses CSS portrait/widget updates");
+		CHECK(ShouldSuppressCssVisualRefreshDuringTransition(State::Searching, false, false, true, false),
+			"awaitingPracticeLaunch suppresses CSS portrait/widget updates");
+		CHECK(ShouldSuppressCssVisualRefreshDuringTransition(State::StageStriking, false, false, false, true),
+			"pendingSssPreBuildSetup suppresses CSS portrait/widget updates during Ready-To-Fight exit");
+
+		// 4. Match-launch transition curtain failsafes: disarms on EVERY phase other than LaunchingMatch,
+		// disarms on any scene outside the CSS -> MeleeScene launch path, and enforces a bounded timeout.
+		CHECK(!ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::LaunchingMatch),
+			"Curtain stays armed only while LaunchingMatch");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::InMatchActive),
+			"Curtain disarms on InMatchActive (launch complete)");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::ReturningToCss),
+			"Curtain disarms on ReturningToCss (disconnect / LRAS / load abort)");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::CssInteractive),
+			"Curtain disarms on CssInteractive");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::Searching),
+			"Curtain disarms on Searching");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::CharPick),
+			"Curtain disarms on CharPick");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::StageStriking),
+			"Curtain disarms on StageStriking");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::Booting),
+			"Curtain disarms on Booting");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnPhase(MatchLifecyclePhase::Disabled),
+			"Curtain disarms on Disabled (shutdown)");
+
+		CHECK(!ShouldDisarmMatchLaunchCurtainOnScene("MeleeScene"), "MeleeScene keeps launch curtain until OnSimStart");
+		CHECK(!ShouldDisarmMatchLaunchCurtainOnScene("CharacterSelectNormalScene"), "CSS pop keeps launch curtain");
+		CHECK(!ShouldDisarmMatchLaunchCurtainOnScene("MeleeLocalSequenceScene"), "Sequence scene keeps launch curtain");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnScene("MenuSequenceScene"), "MenuSequenceScene disarms launch curtain");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnScene("MenuButtonSequenceScene"), "MenuButtonSequenceScene disarms launch curtain");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnScene("StageSelectScene"), "StageSelectScene disarms launch curtain");
+		CHECK(ShouldDisarmMatchLaunchCurtainOnScene("PracticeScene"), "PracticeScene disarms launch curtain");
+
+		CHECK(kMatchLaunchCurtainMaxHoldMs > 0u && kMatchLaunchCurtainMaxHoldMs <= 4000u &&
+		      kMatchLaunchCurtainMaxHoldMs < kBootJoinCurtainMaxHoldMs,
+			"Match-launch curtain has tight bounded wall-clock failsafe");
+		CHECK(ComputeBootJoinCurtainAlpha(true, false, kBootJoinCurtainMaxHoldMs, 0u) == 0.0f,
+			"Boot/launch curtain fails open to 0.0 alpha at max hold timeout");
+
+		// 5. Verify USA v304 CharaFace hooks exist in kV304Hooks with exact verified sig4 and non-fatal flag.
+		bool foundOnEvent = false;
+		bool foundOnHover = false;
+		for (const auto& h : kV304Hooks)
+		{
+			if (h.va == kVaCharaFaceOnEvent)
+			{
+				foundOnEvent = (h.sig4 == std::array<uint32_t, 4>{ 0x7C0802A6u, 0x9421FFE0u, 0x93E1001Cu, 0x7C9F2378u } && !h.required);
+			}
+			else if (h.va == kVaCharaFaceOnHover)
+			{
+				foundOnHover = (h.sig4 == std::array<uint32_t, 4>{ 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93E10014u } && !h.required);
+			}
+		}
+		CHECK(foundOnEvent, "kV304Hooks registers CharaFace::OnEvent (0x028B0380) with verified sig4 and required=false");
+		CHECK(foundOnHover, "kV304Hooks registers CharaFace::OnHover (0x028B0560) with verified sig4 and required=false");
+	}
+
+	void TestSuite11_FreeCssHandAndLockedInputPolicy()
+	{
+		using namespace Smash4Online;
+		using SM = BrawlOnlineCore::SearchMode;
+
+		// 1. Locked CSS input policy keeps analog stick (lx/ly) and A clicks live so P1's hand
+		// stays 100% free after locking/readying up, while stripping costume/start buttons,
+		// and fails completely closed during LaunchingMatch / StageStriking transitions.
+		{
+			const auto pNormal = EvaluateLockedCssInputPolicy(
+				/*subWidgetOpen=*/false, /*inActiveTransition=*/false,
+				/*canBackOut=*/true, /*canUnready=*/true, /*bHeldLongEnough=*/false);
+			CHECK(!pNormal.passthroughSubWidget, "Closed sub-widget applies locked button policy");
+			CHECK(pNormal.preserveAnalogStick, "Locked CSS MUST preserve analog stick for free hand movement");
+			CHECK(pNormal.allowButtonA, "Locked CSS MUST allow A clicks (nametag, Back arrow, own coin, Room controls)");
+			CHECK(pNormal.stripCostumeAndMenuButtons, "Locked CSS strips X/Y/L/R/ZL/ZR/Plus/Minus");
+			CHECK(!pNormal.allowHoldBBackOut, "Short B press does not pass Hold-B to guest");
+			CHECK(pNormal.allowShortBUnready, "Non-Ranked locked allows short B unready");
+
+			const auto pHoldB = EvaluateLockedCssInputPolicy(
+				/*subWidgetOpen=*/false, /*inActiveTransition=*/false,
+				/*canBackOut=*/true, /*canUnready=*/true, /*bHeldLongEnough=*/true);
+			CHECK(pHoldB.preserveAnalogStick, "Hold-B back-out keeps analog stick unfrozen");
+			CHECK(pHoldB.allowHoldBBackOut, "Permitted Hold-B >= 10f passes B to native Go Back gauge");
+
+			const auto pRankedBo3 = EvaluateLockedCssInputPolicy(
+				/*subWidgetOpen=*/false, /*inActiveTransition=*/false,
+				/*canBackOut=*/false, /*canUnready=*/false, /*bHeldLongEnough=*/true);
+			CHECK(pRankedBo3.preserveAnalogStick, "Ranked Bo3 locked STILL allows free P1 hand movement (nametag/controls)");
+			CHECK(pRankedBo3.allowButtonA, "Ranked Bo3 locked allows A to open nametag dropdown");
+			CHECK(!pRankedBo3.allowHoldBBackOut, "Ranked Bo3 mid-set strictly blocks Hold-B back-out");
+			CHECK(!pRankedBo3.allowShortBUnready, "Ranked Bo3 locked strictly blocks short B unready");
+
+			const auto pSubWidget = EvaluateLockedCssInputPolicy(
+				/*subWidgetOpen=*/true, /*inActiveTransition=*/false,
+				/*canBackOut=*/false, /*canUnready=*/false, /*bHeldLongEnough=*/true);
+			CHECK(pSubWidget.passthroughSubWidget, "Open nametag/Mii sub-widget passes ALL inputs natively");
+			CHECK(pSubWidget.preserveAnalogStick && pSubWidget.allowButtonA && !pSubWidget.stripCostumeAndMenuButtons,
+				"Sub-widget passthrough never strips buttons or freezes stick");
+
+			// Active transition (LaunchingMatch / StageStriking / Ready-To-Fight CSS exit) fails closed:
+			// blocks A clicks, stick, unready, back-out, and sub-widget passthrough.
+			const auto pTrans = EvaluateLockedCssInputPolicy(
+				/*subWidgetOpen=*/true, /*inActiveTransition=*/true,
+				/*canBackOut=*/true, /*canUnready=*/true, /*bHeldLongEnough=*/true);
+			CHECK(!pTrans.passthroughSubWidget && !pTrans.preserveAnalogStick && !pTrans.allowButtonA &&
+			      pTrans.stripCostumeAndMenuButtons && !pTrans.allowHoldBBackOut && !pTrans.allowShortBUnready,
+				"LaunchingMatch/StageStriking active transition MUST fail closed (no A clicks or unready leak)");
+		}
+
+		// 1b. Readied Room Host clicking btn_03 (Rules) must auto-unready before entering RuleSequenceScene.
+		CHECK(ShouldUnreadyHostBeforeEnteringNativeRules(/*inRoom=*/true, /*isHost=*/true, /*wasRoomReady=*/true),
+			"Readied Room Host entering native Rules must auto-unready first");
+		CHECK(!ShouldUnreadyHostBeforeEnteringNativeRules(true, true, false),
+			"Unready Room Host entering native Rules does not redundantly unready");
+		CHECK(!ShouldUnreadyHostBeforeEnteringNativeRules(true, false, true),
+			"Guest never enters Host Rules unready path");
+		CHECK(!ShouldUnreadyHostBeforeEnteringNativeRules(false, true, true),
+			"Non-room mode does not trigger Room unready");
+
+		// 2. Back arrow / Hold-B back-out policy across all modes.
+		CHECK(CanBackOutFromOnlineCss(State::LocalCssIdle, SM::Unranked, false, false, false),
+			"Idle Unranked CSS can back out");
+		CHECK(CanBackOutFromOnlineCss(State::Searching, SM::Unranked, false, false, false),
+			"Searching Unranked CSS can back out via Back arrow / Hold-B");
+		CHECK(CanBackOutFromOnlineCss(State::Searching, SM::Ranked, false, false, false),
+			"Searching Ranked Game 1 CSS (not mid-set) can cancel and back out");
+		CHECK(CanBackOutFromOnlineCss(State::LocalCssIdle, SM::Unranked, false, true, true),
+			"Paired Unranked Rematch on CSS can back out cleanly");
+		CHECK(CanBackOutFromOnlineCss(State::LocalCssIdle, SM::Direct, false, true, true),
+			"Paired Direct Rematch on CSS can back out cleanly");
+		CHECK(CanBackOutFromOnlineCss(State::LocalCssIdle, SM::Teams, true, false, false),
+			"2P/3P/4P Room CSS can back out cleanly");
+		CHECK(!CanBackOutFromOnlineCss(State::RankedCharPick, SM::Ranked, false, false, true),
+			"Ranked Bo3 mid-set strictly blocks Back arrow / Hold-B");
+		CHECK(!CanBackOutFromOnlineCss(State::LocalCssIdle, SM::Ranked, false, false, true),
+			"Active non-rematch Ranked charPick strictly blocks Back arrow / Hold-B");
+		CHECK(!CanBackOutFromOnlineCss(State::LaunchingMatch, SM::Unranked, false, false, false),
+			"LaunchingMatch blocks Back out");
+		CHECK(!CanBackOutFromOnlineCss(State::StageStriking, SM::Ranked, false, false, false),
+			"StageStriking blocks Back out");
+
+		// 3. No accidental fighter swap while locked / searching / transitioning.
+		CHECK(CanClickFighterOnOnlineCss(/*isOnlineCss=*/false, /*locked=*/true, State::LaunchingMatch),
+			"Offline CSS fighter click is untouched");
+		CHECK(CanClickFighterOnOnlineCss(true, false, State::LocalCssIdle),
+			"Unlocked Online CSS allows picking fighter");
+		CHECK(CanClickFighterOnOnlineCss(true, false, State::RankedCharPick),
+			"Unlocked Ranked Bo3 counterpick allows picking fighter before lock-in");
+		CHECK(!CanClickFighterOnOnlineCss(true, true, State::LocalCssIdle),
+			"Locked Online CSS blocks accidental fighter click/swap");
+		CHECK(!CanClickFighterOnOnlineCss(true, false, State::Searching),
+			"Searching CSS blocks fighter click/swap");
+		CHECK(!CanClickFighterOnOnlineCss(true, false, State::LaunchingMatch),
+			"LaunchingMatch blocks fighter click/swap");
+		CHECK(!CanClickFighterOnOnlineCss(true, false, State::StageStriking),
+			"StageStriking blocks fighter click/swap");
+
+		// 4. Clicking own placed coin with free hand: unready+pickup in Room/Paired/Searching,
+		// strictly blocked in Ranked Bo3 after lock-in and during match transitions.
+		CHECK(ResolveCssUnselectFighterAction(false, true, State::LaunchingMatch, SM::Ranked, false, false, true) ==
+		      CssUnselectFighterAction::RunOriginal,
+			"Offline CSS unselect runs original");
+		CHECK(ResolveCssUnselectFighterAction(true, false, State::LocalCssIdle, SM::Unranked, false, false, false) ==
+		      CssUnselectFighterAction::RunOriginal,
+			"Unlocked Online CSS unselect runs original");
+		CHECK(ResolveCssUnselectFighterAction(true, false, State::RankedCharPick, SM::Ranked, false, false, false) ==
+		      CssUnselectFighterAction::RunOriginal,
+			"Unlocked Ranked Bo3 counterpick can freely unselect before locking");
+		CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Unranked, false, true, true) ==
+		      CssUnselectFighterAction::UnreadyAndAllowUnselect,
+			"Locked Paired Unranked Rematch coin click unreadies and picks up coin");
+		CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Direct, false, true, true) ==
+		      CssUnselectFighterAction::UnreadyAndAllowUnselect,
+			"Locked Paired Direct Rematch coin click unreadies and picks up coin");
+		CHECK(ResolveCssUnselectFighterAction(true, true, State::LocalCssIdle, SM::Teams, true, false, false) ==
+		      CssUnselectFighterAction::UnreadyAndAllowUnselect,
+			"Ready Room CSS coin click unreadies and picks up coin");
+		CHECK(ResolveCssUnselectFighterAction(true, true, State::Searching, SM::Unranked, false, false, false) ==
+		      CssUnselectFighterAction::UnreadyAndAllowUnselect,
+			"Searching CSS coin click cancels search and picks up coin");
+		CHECK(ResolveCssUnselectFighterAction(true, true, State::RankedCharPick, SM::Ranked, false, false, true) ==
+		      CssUnselectFighterAction::BlockWithError,
+			"Locked Ranked Bo3 mid-set strictly blocks unselecting coin");
+		CHECK(ResolveCssUnselectFighterAction(true, false, State::LaunchingMatch, SM::Unranked, false, false, false) ==
+		      CssUnselectFighterAction::BlockWithError,
+			"LaunchingMatch strictly blocks unselecting coin / unreadying");
+		CHECK(ResolveCssUnselectFighterAction(true, true, State::StageStriking, SM::Unranked, false, true, true) ==
+		      CssUnselectFighterAction::BlockWithError,
+			"StageStriking strictly blocks unselecting coin / unreadying even in paired rematch");
+		CHECK(ResolveCssUnselectFighterAction(true, true, State::LaunchingMatch, SM::Teams, true, false, false) ==
+		      CssUnselectFighterAction::BlockWithError,
+			"LaunchingMatch strictly blocks Room unreadying");
+
+		// 5. Locked nametag/controls change re-syncs over S4CP in Paired Rematch & Ranked Bo3.
+		CHECK(ShouldResyncS4cpOnLockedNameTagChange(true, false, true, true),
+			"Ranked Bo3 locked nametag change re-syncs S4CP");
+		CHECK(ShouldResyncS4cpOnLockedNameTagChange(false, true, true, true),
+			"Paired Rematch locked nametag change re-syncs S4CP");
+		CHECK(!ShouldResyncS4cpOnLockedNameTagChange(true, true, false, true),
+			"Unlocked charPick does not trigger redundant locked S4CP re-sync");
+		CHECK(!ShouldResyncS4cpOnLockedNameTagChange(true, true, true, false),
+			"Unchanged nametag does not spam S4CP");
+	}
+
+	void TestSuite12_OnlineCssExitMenuConnectGateAndPracticeHoldStart()
+	{
+		using namespace Smash4Online;
+		using SM = BrawlOnlineCore::SearchMode;
+
+		// 12a. Bug #211: Leaving Online CSS across ALL 8 (entry origin x mode) combinations
+		//      {LauncherQuickLaunch, ManualMenuViewWifiScene} x {Unranked, Ranked, Direct, Rooms}
+		//      MUST redirect MenuSequenceScene (mode 3 -> 4) & MenuButtonSequenceScene::openView
+		//      (viewId 1/0 -> 2 MenuViewWifiScene) and NEVER restore polluted kVaGlobalModeId=1 on menus.
+		{
+			enum class EntryOrigin { LauncherQuickLaunch, ManualOnlineMenu };
+			const EntryOrigin origins[2] = { EntryOrigin::LauncherQuickLaunch, EntryOrigin::ManualOnlineMenu };
+			const SM modes[4] = { SM::Unranked, SM::Ranked, SM::Direct, SM::Teams };
+
+			for (EntryOrigin origin : origins)
+			{
+				for (SM mode : modes)
+				{
+					const bool isRoom = (mode == SM::Teams);
+					bool bootWantWifi = (origin == EntryOrigin::LauncherQuickLaunch);
+					bool returnToOnline = false;
+					int32_t activeViewId = -1;
+					uint32_t activeVtbl = 0u;
+
+					// Entry to MenuViewWifiScene (viewId=2)
+					if (origin == EntryOrigin::LauncherQuickLaunch)
+					{
+						const auto bootDec = ResolveMenuButtonOpenViewDecision(
+							kMenuViewIdMain, bootWantWifi, returnToOnline);
+						CHECK(bootDec.targetViewId == kMenuViewIdOnlineWifi,
+							"Boot-to-Online opens MenuViewWifiScene (viewId=2)");
+						CHECK(bootDec.clearBootToOnlineWantWifiView && bootDec.redirectedFromBoot,
+							"Boot-to-Online clears one-shot bootWantWifi flag");
+						bootWantWifi = false;
+						activeViewId = static_cast<int32_t>(bootDec.targetViewId);
+						activeVtbl = kVtblMenuViewWifi;
+					}
+					else
+					{
+						CHECK(ShouldPromptConnectToOnlineOnMainMenuClick(
+							kVtblMenuViewMain, 1u, /*hasNativePopup=*/true, /*maintenanceActive=*/false),
+							"Manual Main Menu Online click prompts Connect to 4Glory?");
+						CHECK(ResolveConnectOnlinePopupOutcome(0u) == ConnectOnlinePopupOutcome::OpenOnlineMenu,
+							"Confirming Yes opens Online menu");
+						activeViewId = static_cast<int32_t>(kMenuViewIdOnlineWifi);
+						activeVtbl = kVtblMenuViewWifi;
+					}
+
+					// Entering Online CSS via mode=35 clears any stale return flag
+					returnToOnline = false;
+					CHECK(CanBackOutFromOnlineCss(State::LocalCssIdle, mode, isRoom, false, false),
+						"Idle Online CSS allows Go Back (0x020523B8) across all 4 modes");
+
+					// Go Back (0x020523B8) arms returnToOnlineMenuOnExit=true; retail MenuSequenceScene::onEnter
+					// maps prevScene=="MeleeLocalSequenceScene" -> mode=3 (Local Smash).
+					returnToOnline = true;
+					const uint32_t redirectedMode = ResolveMenuSeqReturnMode(kMenuSeqModeLocalSmash, returnToOnline);
+					CHECK(redirectedMode == kMenuSeqModeOnlineWifi,
+						"MenuSequenceScene::executeTransition MUST redirect mode 3 (Local Smash) -> 4 (Online)");
+
+					// MenuButtonSequenceScene::openView receives viewId=2 (from mode=4) and consumes flag
+					const auto openFromSeq = ResolveMenuButtonOpenViewDecision(
+						kMenuViewIdOnlineWifi, bootWantWifi, returnToOnline);
+					CHECK(openFromSeq.targetViewId == kMenuViewIdOnlineWifi,
+						"openView lands on MenuViewWifiScene (viewId=2)");
+					CHECK(openFromSeq.clearReturnToOnlineMenuOnExit,
+						"openView consumes one-shot returnToOnlineMenuOnExit flag");
+
+					// Belt-and-suspenders: even if openView was reached directly with viewId=1 (Local Smash)
+					// or viewId=0 (Main Menu, e.g. room-reject SceneReplace), openView MUST still redirect -> 2!
+					const auto openFromSmash = ResolveMenuButtonOpenViewDecision(
+						kMenuViewIdLocalSmash, false, true);
+					CHECK(openFromSmash.targetViewId == kMenuViewIdOnlineWifi &&
+					      openFromSmash.clearReturnToOnlineMenuOnExit &&
+					      openFromSmash.redirectedFromOnlineCssExit,
+						"Belt-and-suspenders openView redirects viewId 1 (Local Smash) -> 2 (Online)");
+					const auto openFromMain = ResolveMenuButtonOpenViewDecision(
+						kMenuViewIdMain, false, true);
+					CHECK(openFromMain.targetViewId == kMenuViewIdOnlineWifi &&
+					      openFromMain.clearReturnToOnlineMenuOnExit &&
+					      openFromMain.redirectedFromOnlineCssExit,
+						"Room-reject openView redirects viewId 0 (Main) -> 2 (Online)");
+
+					// Restoring offline rules on MenuButtonSequenceScene / MenuSequenceScene MUST restore
+					// globalMode=0 (Menu), NEVER clobbering kVaGlobalModeId back to 1 (4P Smash)!
+					CHECK(ResolveRestoredGlobalModeOnMenuExit("MenuButtonSequenceScene", 1u) == 0u,
+						"RestoreOfflineRulesIfSaved on MenuButtonSequenceScene forces globalMode=0");
+					CHECK(ResolveRestoredGlobalModeOnMenuExit("MenuSequenceScene", 1u) == 0u,
+						"RestoreOfflineRulesIfSaved on MenuSequenceScene forces globalMode=0");
+					CHECK(ResolveRestoredGlobalModeOnMenuExit("CharacterSelectNormalScene", 0x32u) == 0x32u,
+						"Non-menu scene preserves saved globalMode verbatim");
+
+					// Backing out from MenuViewWifiScene (viewId=2) to Main Menu / Local Smash via switchView
+					// MUST sync activeViewId away from 2 so OnlineSessionBoundary never stays stuck online!
+					activeViewId = SyncActiveMenuViewIdFromLiveVtbl(kVtblMenuViewMain, activeViewId);
+					activeVtbl = kVtblMenuViewMain;
+					CHECK(activeViewId == static_cast<int32_t>(kMenuViewIdMain) && activeVtbl == kVtblMenuViewMain,
+						"Backing out to Main Menu clears stale viewId=2");
+					CHECK(SyncActiveMenuViewIdFromLiveVtbl(0x1010E500u, static_cast<int32_t>(kMenuViewIdOnlineWifi)) == -1,
+						"Switching to non-Wifi menu view clears stale viewId=2");
+				}
+			}
+
+			// Genuine offline Smash CSS -> Go Back (returnToOnlineMenuOnExit == false) stays untouched!
+			CHECK(ResolveMenuSeqReturnMode(kMenuSeqModeLocalSmash, false) == kMenuSeqModeLocalSmash,
+				"Offline Smash CSS return keeps MenuSequenceScene mode=3 (Local Smash)");
+			const auto offlineOpen = ResolveMenuButtonOpenViewDecision(kMenuViewIdLocalSmash, false, false);
+			CHECK(offlineOpen.targetViewId == kMenuViewIdLocalSmash &&
+			      !offlineOpen.clearReturnToOnlineMenuOnExit &&
+			      !offlineOpen.redirectedFromOnlineCssExit,
+				"Offline Smash openView stays on Local Smash (viewId=1) with zero online bleed");
+		}
+
+		// 12b. Native "Connect to 4Glory?" (Yes/No) gate preserves Maintenance & fails open cleanly.
+		{
+			CHECK(ShouldPromptConnectToOnlineOnMainMenuClick(kVtblMenuViewMain, 1u, true, false),
+				"Main Menu Online (btnId=1) prompts Connect to 4Glory?");
+			CHECK(!ShouldPromptConnectToOnlineOnMainMenuClick(kVtblMenuViewMain, 1u, true, true),
+				"Active service maintenance blocks before Connect to 4Glory? prompt");
+			CHECK(!ShouldPromptConnectToOnlineOnMainMenuClick(kVtblMenuViewMain, 1u, false, false),
+				"Missing PopupManager hook fails open without softlocking Online entry");
+			CHECK(!ShouldPromptConnectToOnlineOnMainMenuClick(kVtblMenuViewMain, 0u, true, false),
+				"Main Menu Smash (btnId=0) never shows Connect to 4Glory? prompt");
+			CHECK(!ShouldPromptConnectToOnlineOnMainMenuClick(kVtblMenuViewWifi, 1u, true, false),
+				"MenuViewWifiScene never re-triggers Main Menu Connect prompt");
+			CHECK(ResolveConnectOnlinePopupOutcome(0u) == ConnectOnlinePopupOutcome::OpenOnlineMenu,
+				"Popup result 0 (Yes) opens MenuViewWifiScene");
+			CHECK(ResolveConnectOnlinePopupOutcome(1u) == ConnectOnlinePopupOutcome::StayOnMainMenu,
+				"Popup result 1 (No) stays cleanly on Main Menu");
+			CHECK(ResolveConnectOnlinePopupOutcome(3u) == ConnectOnlinePopupOutcome::StayOnMainMenu,
+				"Popup result 3 (B cancel) stays cleanly on Main Menu");
+		}
+
+		// 12c. PracticeScene Waiting Room Hold-START (#97): short taps NEVER cancel; hold cancels cleanly.
+		{
+			CHECK(kPracticeCancelHoldThresholdFrames >= 30 && kPracticeCancelHoldThresholdFrames <= 45,
+				"PracticeScene Hold-START threshold is 0.5-0.75s (30..45 frames at 60fps)");
+
+			bool waitRel = true;
+			int holdF = 0;
+			// Holding START from CSS queue entry must never cancel until released.
+			for (int f = 0; f < 60; ++f)
+				CHECK(!EvaluatePracticeCancelStart(true, waitRel, holdF),
+					"Held START carried over from CSS never cancels PracticeScene before release");
+			CHECK(waitRel && holdF == 0, "waitStartRelease remains armed while START stays held");
+
+			// Releasing START disarms waitStartRelease without cancelling.
+			CHECK(!EvaluatePracticeCancelStart(false, waitRel, holdF),
+				"Releasing entry START disarms waitStartRelease cleanly");
+			CHECK(!waitRel && holdF == 0, "waitStartRelease cleared on release");
+
+			// Short START taps (1..20 and up to threshold-1 frames) MUST NEVER cancel!
+			const int tapLengths[] = { 1, 2, 5, 12, 20, kPracticeCancelHoldThresholdFrames - 1 };
+			for (int len : tapLengths)
+			{
+				for (int f = 0; f < len; ++f)
+					CHECK(!EvaluatePracticeCancelStart(true, waitRel, holdF),
+						"Partial START hold below threshold does not cancel PracticeScene");
+				CHECK(!EvaluatePracticeCancelStart(false, waitRel, holdF),
+					"Releasing short START tap MUST NOT cancel PracticeScene");
+				CHECK(holdF == 0, "Releasing short START tap resets holdFrames to 0");
+			}
+
+			// Continuous Hold START reaches threshold and cancels cleanly.
+			for (int f = 1; f < kPracticeCancelHoldThresholdFrames; ++f)
+			{
+				CHECK(!EvaluatePracticeCancelStart(true, waitRel, holdF),
+					"Continuous hold before threshold does not fire early");
+				const float p = ComputePracticeCancelHoldProgress(holdF);
+				CHECK(p > 0.0f && p < 1.0f, "Hold progress scales strictly within (0, 1) mid-hold");
+			}
+			CHECK(EvaluatePracticeCancelStart(true, waitRel, holdF),
+				"Continuous Hold START cancels PracticeScene on threshold frame");
+			CHECK(holdF == 0, "Hold counter resets to 0 after triggering cancel");
+			CHECK(ComputePracticeCancelHoldProgress(0) == 0.0f &&
+			      ComputePracticeCancelHoldProgress(kPracticeCancelHoldThresholdFrames) == 1.0f,
+				"Hold progress bounds [0.0, 1.0]");
+		}
+	}
 } // namespace
 
 int main()
@@ -562,12 +986,15 @@ int main()
 	TestSuite7_CelMiiPracticeSceneSlot();
 	TestSuite8_ForGloryReplayDirResolution();
 	TestSuite9_OnlineEventsJsonlSchemaAndProdZeroSpam();
+	TestSuite10_CssPortraitTransitionIsolationAndCurtainFailsafe();
+	TestSuite11_FreeCssHandAndLockedInputPolicy();
+	TestSuite12_OnlineCssExitMenuConnectGateAndPracticeHoldStart();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (9/9 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (12/12 suites)\n");
 	return 0;
 }

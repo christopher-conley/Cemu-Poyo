@@ -108,6 +108,17 @@ namespace Smash4Online::Detail
 			g_disconnectCountdownFrames = 0;
 			g_lrasHoldFrames = 0;
 		}
+		if (g_bootJoinCurtainIsMatchLaunch && ShouldDisarmMatchLaunchCurtainOnPhase(next))
+		{
+			g_bootJoinCurtainActive.store(false, std::memory_order_release);
+			g_bootJoinCurtainIsMatchLaunch = false;
+			g_bootJoinCurtainFading = false;
+			g_bootJoinCurtainLabel.clear();
+		}
+		if (next != MatchLifecyclePhase::StageStriking)
+		{
+			g_onlineMenuTransitionState.sssPreBuildSetup.store(false, std::memory_order_release);
+		}
 		else if (next == MatchLifecyclePhase::CssInteractive)
 		{
 			g_exitDisposition = ExitDisposition::None;
@@ -151,6 +162,7 @@ namespace Smash4Online::Detail
 	std::atomic<bool> g_practiceFighterActivated{ false };
 	std::atomic<bool> g_pendingExitPracticeToCss{ false };
 	std::atomic<bool> g_awaitingEnterState3{ false };
+	PendingOnlineMenuTransitionState g_onlineMenuTransitionState{};
 	std::atomic<SssSceneLifecycle> g_sssLifecycle{ SssSceneLifecycle::Inactive };
 	bool g_hasReplaceSceneIfNamed = false;
 	bool g_hasScenePush = false;
@@ -163,7 +175,10 @@ namespace Smash4Online::Detail
 	bool g_hasHomeButtonSetLock = false;
 	std::atomic<bool> g_bootToOnlinePending{ false };
 	std::atomic<bool> g_bootToOnlineWantWifiView{ false };
+	std::atomic<bool> g_returnToOnlineMenuOnExit{ false };
+	std::atomic<int> g_practiceCancelHoldFrames{ 0 };
 	std::atomic<bool> g_bootJoinCurtainActive{ false };
+	bool g_bootJoinCurtainIsMatchLaunch = false;
 	bool g_bootJoinCurtainFading = false;
 	std::chrono::steady_clock::time_point g_bootJoinCurtainArmedAt{};
 	std::chrono::steady_clock::time_point g_bootJoinCurtainFadeStartAt{};
@@ -175,9 +190,59 @@ namespace Smash4Online::Detail
 		const auto now = std::chrono::steady_clock::now();
 		g_bootJoinCurtainArmedAt = now;
 		g_bootJoinCurtainFadeStartAt = {};
+		g_bootJoinCurtainIsMatchLaunch = false;
 		g_bootJoinCurtainFading = false;
 		g_bootJoinCurtainLabel = (label && label[0]) ? std::string(label) : std::string("Entering Online CSS...");
 		g_bootJoinCurtainActive.store(true, std::memory_order_release);
+	}
+
+	void ArmMatchLaunchTransitionCurtain() noexcept
+	{
+		std::lock_guard lk(g_mtx);
+		const auto now = std::chrono::steady_clock::now();
+		if (g_bootJoinCurtainActive.load(std::memory_order_acquire) && g_bootJoinCurtainIsMatchLaunch && !g_bootJoinCurtainFading)
+			return;
+		g_bootJoinCurtainArmedAt = now;
+		g_bootJoinCurtainFadeStartAt = {};
+		g_bootJoinCurtainIsMatchLaunch = true;
+		g_bootJoinCurtainFading = false;
+		g_bootJoinCurtainLabel.clear();
+		g_bootJoinCurtainActive.store(true, std::memory_order_release);
+	}
+
+	void ClearMatchLaunchTransitionCurtain() noexcept
+	{
+		if (!g_bootJoinCurtainActive.load(std::memory_order_acquire))
+			return;
+		std::lock_guard lk(g_mtx);
+		if (!g_bootJoinCurtainIsMatchLaunch)
+			return;
+		g_bootJoinCurtainActive.store(false, std::memory_order_release);
+		g_bootJoinCurtainIsMatchLaunch = false;
+		g_bootJoinCurtainFading = false;
+		g_bootJoinCurtainLabel.clear();
+	}
+
+	void DisarmMatchLaunchCurtainIfTimedOut() noexcept
+	{
+		if (!g_bootJoinCurtainActive.load(std::memory_order_acquire))
+			return;
+		std::lock_guard lk(g_mtx);
+		if (!g_bootJoinCurtainIsMatchLaunch)
+			return;
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= g_bootJoinCurtainArmedAt)
+		{
+			const uint64_t elapsedMs = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(now - g_bootJoinCurtainArmedAt).count());
+			if (elapsedMs >= kMatchLaunchCurtainMaxHoldMs)
+			{
+				g_bootJoinCurtainActive.store(false, std::memory_order_release);
+				g_bootJoinCurtainIsMatchLaunch = false;
+				g_bootJoinCurtainFading = false;
+				g_bootJoinCurtainLabel.clear();
+			}
+		}
 	}
 
 	void BeginBootJoinCurtainFadeOut() noexcept
@@ -196,8 +261,19 @@ namespace Smash4Online::Detail
 	{
 		g_bootJoinCurtainActive.store(false, std::memory_order_release);
 		std::lock_guard lk(g_mtx);
+		g_bootJoinCurtainIsMatchLaunch = false;
 		g_bootJoinCurtainFading = false;
 		g_bootJoinCurtainLabel.clear();
+	}
+
+	bool IsCssVisualRefreshSuppressedDuringTransition() noexcept
+	{
+		return ShouldSuppressCssVisualRefreshDuringTransition(
+			g_state.load(std::memory_order_acquire),
+			g_pendingForceLaunchGuest.load(std::memory_order_acquire),
+			g_awaitingEnterState3.load(std::memory_order_acquire),
+			g_awaitingPracticeLaunch.load(std::memory_order_acquire),
+			g_onlineMenuTransitionState.sssPreBuildSetup.load(std::memory_order_acquire));
 	}
 
 	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept
@@ -411,6 +487,7 @@ namespace Smash4Online::Detail
 	bool g_hasPopScene = false;
 	bool g_hasMenuSeqTransition = false;
 	bool g_hasMenuBtnSeqUpdate = false;
+	bool g_hasMenuBtnSwitchView = false;
 	bool g_hasCssBaseFinalize = false;
 	bool g_hasSetTeamRules = false;
 	bool g_hasGetGameState = false;
@@ -457,6 +534,8 @@ namespace Smash4Online::Detail
 		bool inRoomSnap = false;
 		if (sceneNameVa == kVaMeleeLocalSeqSceneName)
 		{
+			g_returnToOnlineMenuOnExit.store(false, std::memory_order_release);
+			g_onlineMenuTransitionState.ClearMainMenuOpenFlow();
 			ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
 			std::lock_guard lk(g_mtx);
 			prevScene = g_currentScene;

@@ -29,7 +29,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -155,8 +158,7 @@ namespace
 		h.StepFrame();
 		h.StepFrame();
 
-		// BrawlOnline parity: Chat (T) MUST start collapsed as a compact 1-line bar on CSS,
-		// SSS, and in-match gameplay (never covering portraits or playfield by default).
+		// Fresh profile (no saved chat-ui.ini) starts collapsed as compact top-left "> Chat (T)" pill.
 		ImGuiWindow* win = h.ChatWindow();
 		CHAT_CHECK(win != nullptr);
 		CHAT_CHECK(win->Collapsed);
@@ -164,12 +166,11 @@ namespace
 		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::IsTyping());
 		CHAT_CHECK(!h.keyboardBlocked);
 
-		// 1. Click expand triangle on collapsed pill.
+		// 1. Click expand triangle on collapsed pill -> expands and STAYS expanded at top-left.
 		const ImVec2 expandBtn = h.CollapseButtonCenter(win);
 		h.ClickAt(expandBtn);
 		CHAT_CHECK(win->WantCollapseToggle);
 
-		// Next frame must expand and STAY expanded (no double-toggle back to collapsed!).
 		h.StepFrame();
 		CHAT_CHECK(!win->Collapsed);
 		CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
@@ -183,14 +184,13 @@ namespace
 			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
 		}
 
-		// 2. Click collapse triangle while open (advance past double-click window first).
+		// 2. Click collapse triangle while open -> collapses and STAYS collapsed (no 1.89.5 double-toggle).
 		for (int i = 0; i < 30; ++i)
 			h.StepFrame();
 		const ImVec2 collapseBtn = h.CollapseButtonCenter(win);
 		h.ClickAt(collapseBtn);
 		CHAT_CHECK(win->WantCollapseToggle);
 
-		// Next frame must collapse and STAY collapsed.
 		h.StepFrame();
 		CHAT_CHECK(win->Collapsed);
 		CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
@@ -401,9 +401,7 @@ namespace
 			std::numeric_limits<float>::quiet_NaN(), -1.0f, 100);
 		CHAT_CHECK(std::isfinite(pxNan) && pxNan >= 12.0f && pxNan <= 18.0f);
 
-		// Default state across CSS, SSS, and in-match is COLLAPSED compact 1-line bar.
-		// On CSS, collapsed "> Chat (T)" anchors at bottom-right with zero overlap against
-		// native top-left "(B) Go Back" [0..0.18*W, 0..0.10*H], top banner, roster grid, or P1 card.
+		// Fresh profile starts collapsed as compact top-left pill cleanly ABOVE (B) Go Back on CSS.
 		Harness h;
 		h.StepFrame();
 		h.StepFrame();
@@ -411,9 +409,30 @@ namespace
 		float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && collapsed);
-		CHAT_CHECK(x0 >= 1920.0f * 0.80f && x1 <= 1920.0f - 6.0f);
-		CHAT_CHECK(y0 >= 1080.0f * 0.955f && y1 <= 1080.0f - 2.0f);
-		CHAT_CHECK(x1 > x0 && y1 > y0 && (y1 - y0) < 40.0f);
+		CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f);
+		CHAT_CHECK(y0 >= 2.0f && y0 <= 4.0f);
+		CHAT_CHECK(x1 > x0 && y1 > y0 && y1 <= 1080.0f * 0.0306f - 1.0f);
+
+		// Explicit expand opens cleanly at TOP-LEFT (never jumping to bottom-right).
+		ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(vis && !collapsed);
+		CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f);
+		CHAT_CHECK(y0 >= 7.0f && y0 <= 9.0f);
+		CHAT_CHECK(x1 > x0 + 100.0f && x1 < 1920.0f * 0.45f);
+		CHAT_CHECK(y1 > y0 + 50.0f && y1 < 1080.0f * 0.45f);
+
+		// Explicit collapse on CSS folds cleanly back to compact top-left pill above (B) Go Back.
+		ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+		h.StepFrame();
+		h.StepFrame();
+		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+		CHAT_CHECK(vis && collapsed);
+		CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f);
+		CHAT_CHECK(y0 >= 2.0f && y0 <= 4.0f);
+		CHAT_CHECK(x1 > x0 && y1 > y0 && y1 <= 1080.0f * 0.0306f - 1.0f);
 
 		// Locked 2026-12-23 top-left vertical stack: minimal Ping sits at top-left, and collapsed
 		// "> Chat (T)" sits cleanly BELOW Ping left-aligned (zero overlap!).
@@ -441,11 +460,14 @@ namespace
 		h.StepFrame();
 		ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
 		CHAT_CHECK(vis && !collapsed);
-		CHAT_CHECK(x0 >= 7.0f && x1 > x0 + 100.0f && y0 >= pingY1 + 7.0f && y1 > y0 + 50.0f);
+		CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f);
+		CHAT_CHECK(x1 > x0 + 100.0f && y0 >= pingY1 + 7.0f && y1 > y0 + 50.0f);
 		CHAT_CHECK(x1 < 1920.0f * 0.45f);
 
 		std::printf("[PASS] TestBrawlOnlineFontScaleAndRenderedRect\n");
 	}
+
+	void WriteIniWindowLine(const std::filesystem::path& dir, const std::string& windowValue);
 
 	// Regression for Flow 27 R2 microscopic "> Chat (T)" bug:
 	// Frame 1 falls back to a large 28px Smash4Theme font before ImGui_GetFont(15) finishes precaching;
@@ -456,6 +478,12 @@ namespace
 		for (const auto& [resW, resH] : std::array<std::pair<float, float>, 2>{ { { 1280.0f, 720.0f }, { 1920.0f, 1080.0f } } })
 		{
 			Harness h;
+			// Pre-seed a saved collapsed preference so Frame 1 renders the collapsed title bar
+			// directly (SetForceOpen(false) is intentionally a no-op when !IsShown()).
+			WriteIniWindowLine(h.tempDir, "4 0 0 2000 2000 1 0");
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(h.tempDir);
+
 			ImGuiIO& io = ImGui::GetIO();
 			io.DisplaySize = ImVec2(resW, resH);
 			h.frame.safeW = resW;
@@ -596,119 +624,542 @@ namespace
 		return ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0;
 	}
 
-	void TestCssAnchorAvoidsGoBackAndMatchesCleanInMatchPill()
+	std::string ReadIniFile(const std::filesystem::path& dir)
+	{
+		std::ifstream f(dir / "chat-ui.ini");
+		std::ostringstream ss;
+		ss << f.rdbuf();
+		return ss.str();
+	}
+
+	void WriteIniWindowLine(const std::filesystem::path& dir, const std::string& windowValue)
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+		std::ofstream f(dir / "chat-ui.ini", std::ios::trunc);
+		f << "[Online]\n";
+		f << "ChatTextSize = 100\n";
+		f << "ChatWindow = " << windowValue << "\n";
+		f << "DisableChat = false\n";
+		f << "ChatKey = T\n";
+	}
+
+	void TestExpandedChatStaysTopLeftAcrossModesAndResolutions()
 	{
 		struct Case
 		{
-			float w;
-			float h;
+			float dispW;
+			float dispH;
+			float safeX;
+			float safeY;
+			float safeW;
+			float safeH;
 			float scale;
+			bool onCss;
 			bool isRoom;
 		};
-		const std::array<Case, 5> cases = { {
-			{ 1280.0f, 720.0f, 1.0f, true },
-			{ 1280.0f, 720.0f, 1.0f, false },
-			{ 1280.0f, 720.0f, 1.25f, true },
-			{ 1920.0f, 1080.0f, 1.0f, true },
-			{ 1920.0f, 1080.0f, 1.0f, false },
+		const std::array<Case, 10> cases = { {
+			// 16:9 standard & HiDPI across CSS, Room, Direct, and Online menus
+			{ 1280.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f, 1.0f, true, true },
+			{ 1280.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f, 1.0f, true, false },
+			{ 1280.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f, 1.25f, true, true },
+			{ 1280.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f, 1.5f, true, true },
+			{ 1920.0f, 1080.0f, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.0f, true, true },
+			{ 1920.0f, 1080.0f, 0.0f, 0.0f, 1920.0f, 1080.0f, 1.5f, true, false },
+			{ 2560.0f, 1440.0f, 0.0f, 0.0f, 2560.0f, 1440.0f, 1.0f, false, false },
+			{ 3840.0f, 2160.0f, 0.0f, 0.0f, 3840.0f, 2160.0f, 2.0f, true, true },
+			// 21:9 ultrawide (pillarboxed 16:9 safe rect)
+			{ 2560.0f, 1080.0f, 320.0f, 0.0f, 1920.0f, 1080.0f, 1.0f, true, true },
+			{ 3440.0f, 1440.0f, 440.0f, 0.0f, 2560.0f, 1440.0f, 1.25f, true, false },
 		} };
 
 		for (const auto& tc : cases)
 		{
 			Harness h;
 			ImGuiIO& io = ImGui::GetIO();
-			io.DisplaySize = ImVec2(tc.w, tc.h);
-			h.frame.safeX = 0.0f;
-			h.frame.safeY = 0.0f;
-			h.frame.safeW = tc.w;
-			h.frame.safeH = tc.h;
+			io.DisplaySize = ImVec2(tc.dispW, tc.dispH);
+			h.frame.safeX = tc.safeX;
+			h.frame.safeY = tc.safeY;
+			h.frame.safeW = tc.safeW;
+			h.frame.safeH = tc.safeH;
 			h.frame.scale = tc.scale;
-			h.frame.onCss = true;
+			h.frame.onCss = tc.onCss;
 			h.frame.inMatch = false;
 			h.frame.onStageSelect = false;
 			h.frame.isRoom = tc.isRoom;
 			h.frame.topLeftBoxRightPx = 0.0f;
 			h.frame.topOffsetPx = 0.0f;
 
-			// 1. Collapsed CSS pill must stay inside safe viewport with 0.0 px overlap against:
-			//    - native top-left "(B) Go Back" [0..0.18*W, 0..0.10*H]
-			//    - top mode/stock/room-code banner [0..W, 0..0.114*H]
-			//    - fighter portrait grid (Vanilla & 4xM) [0..W, 0.12*H..0.55*H]
-			//    - P1 card & 4xM Buffer pill [0..0.265*W, 0.55*H..H]
-			//    - Direct/Unranked Tap Z / Hold Z cue [0.38*W..0.62*W, 0.92*H..0.97*H]
-			//    - P1-P4 nameplates [0..W, 0.87*H..0.935*H] and magnifying glass [0..W, 0.933*H..0.9585*H]
+			const float padEdge = std::round(8.0f * tc.scale);
+			const float expectedCollapsedY = tc.onCss
+				? (tc.safeY + std::max(1.0f, std::floor(tc.safeH * 0.0028f)))
+				: (tc.safeY + padEdge);
+			// Smash 4 native "(B) Go Back (Hold)" bounding box on Vanilla & 4xM CSS:
+			// x = [3.1% .. 12.5%], y = [3.06% .. 10.8%] (22px..78px at 720p, 33px..117px at 1080p).
+			const float backX0 = tc.safeX + tc.safeW * 0.031f;
+			const float backY0 = tc.safeY + tc.safeH * 0.0306f;
+			const float backX1 = tc.safeX + tc.safeW * 0.125f;
+			const float backY1 = tc.safeY + tc.safeH * 0.108f;
+			// Bottom-right Cemu OSD region must NEVER be touched by default chat.
+			const float osdX0 = tc.safeX + tc.safeW * 0.65f;
+			const float osdY0 = tc.safeY + tc.safeH * 0.70f;
+			const float osdX1 = tc.safeX + tc.safeW;
+			const float osdY1 = tc.safeY + tc.safeH;
+
+			// 1. Fresh launch starts collapsed as compact TOP-LEFT pill (0.0px overlap with B Go Back!).
 			h.StepFrame();
 			h.StepFrame();
 			bool vis = false, collapsed = false;
 			float cx0 = 0.0f, cy0 = 0.0f, cx1 = 0.0f, cy1 = 0.0f;
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, cx0, cy0, cx1, cy1);
 			CHAT_CHECK(vis && collapsed);
-			CHAT_CHECK(cx0 >= 0.0f && cx1 <= tc.w && cy0 >= 0.0f && cy1 <= tc.h);
-			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.0f, 0.18f * tc.w, 0.10f * tc.h));
-			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.0f, tc.w, 0.114f * tc.h));
-			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.12f * tc.h, tc.w, 0.55f * tc.h));
-			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.55f * tc.h, 0.265f * tc.w, tc.h));
-			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.38f * tc.w, 0.92f * tc.h, 0.62f * tc.w, 0.97f * tc.h));
-			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.87f * tc.h, tc.w, 0.935f * tc.h));
-			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.0f, 0.933f * tc.h, tc.w, 0.9585f * tc.h));
-			// Slot 4 native bottom-right corner magnifying-glass icon extends down to ~0.99*H at [0.950*W..0.995*W].
-			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, 0.950f * tc.w, 0.933f * tc.h, 0.995f * tc.w, 0.992f * tc.h));
-			const float cssCollapsedW = cx1 - cx0;
+			CHAT_CHECK(std::fabs(cx0 - (tc.safeX + padEdge)) <= 1.0f);
+			CHAT_CHECK(std::fabs(cy0 - expectedCollapsedY) <= 1.0f);
+			if (tc.onCss)
+			{
+				CHAT_CHECK(cy1 <= backY0 - 1.0f);
+				CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, backX0, backY0, backX1, backY1));
+			}
+			CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, osdX0, osdY0, osdX1, osdY1));
 
-			// 2. Expanded CSS default window must also avoid Go Back, top banner, portrait grid, and P1 card.
-			ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+			// 2. Click expand triangle from top-left pill -> MUST expand cleanly in place at TOP-LEFT!
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr);
+			h.ClickAt(h.CollapseButtonCenter(win));
 			h.StepFrame();
 			h.StepFrame();
 			float ex0 = 0.0f, ey0 = 0.0f, ex1 = 0.0f, ey1 = 0.0f;
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, ex0, ey0, ex1, ey1);
 			CHAT_CHECK(vis && !collapsed);
-			CHAT_CHECK(ex0 >= 0.0f && ex1 <= tc.w && ey0 >= 0.0f && ey1 <= tc.h);
-			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, 0.0f, 0.0f, 0.18f * tc.w, 0.10f * tc.h));
-			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, 0.0f, 0.0f, tc.w, 0.114f * tc.h));
-			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, 0.0f, 0.12f * tc.h, tc.w, 0.55f * tc.h));
-			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, 0.0f, 0.55f * tc.h, 0.265f * tc.w, tc.h));
+			CHAT_CHECK(std::fabs(ex0 - (tc.safeX + padEdge)) <= 1.0f);
+			CHAT_CHECK(std::fabs(ey0 - (tc.safeY + padEdge)) <= 1.0f);
+			CHAT_CHECK(ex1 <= tc.safeX + tc.safeW * 0.45f);
+			CHAT_CHECK(ey1 <= tc.safeY + tc.safeH * 0.45f);
+			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, osdX0, osdY0, osdX1, osdY1));
 
-			// Re-collapse and transition into an active match.
-			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+			// 3. Collapse (now 0 unread) and verify clean CSS pill clears (B) Go Back, then re-expand.
+			for (int i = 0; i < 30; ++i)
+				h.StepFrame();
+			h.ClickAt(h.CollapseButtonCenter(win));
 			h.StepFrame();
 			h.StepFrame();
-			// Capture clean CSS collapsed width after unread is cleared for 1:1 width parity check.
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, cx0, cy0, cx1, cy1);
 			CHAT_CHECK(vis && collapsed);
 			const float cleanCssCollapsedW = cx1 - cx0;
-			CHAT_CHECK(cleanCssCollapsedW <= cssCollapsedW + 1.0f);
+			if (tc.onCss)
+				CHAT_CHECK(!RectsOverlap(cx0, cy0, cx1, cy1, backX0, backY0, backX1, backY1));
+			for (int i = 0; i < 30; ++i)
+				h.StepFrame();
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, ex0, ey0, ex1, ey1);
+			CHAT_CHECK(vis && !collapsed);
+			CHAT_CHECK(std::fabs(ex0 - (tc.safeX + padEdge)) <= 1.0f);
+			CHAT_CHECK(std::fabs(ey0 - (tc.safeY + padEdge)) <= 1.0f);
+			CHAT_CHECK(ex1 <= tc.safeX + tc.safeW * 0.45f);
+			CHAT_CHECK(!RectsOverlap(ex0, ey0, ex1, ey1, osdX0, osdY0, osdX1, osdY1));
 
-			// 3. In-Match transition must preserve the exact top-left Ping-above-Chat vertical stack
-			//    and collapsed CSS pill width must match collapsed In-Match pill width (no stray "+" glyph).
+			// 4. Transition CSS -> In-Match with top-left Ping: expanded panel shifts smoothly below Ping.
 			h.frame.onCss = false;
 			h.frame.inMatch = true;
-			const float pingH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(tc.h, tc.scale);
-			const float chatOffset = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(tc.h, tc.scale);
-			const float padEdge = std::round(8.0f * tc.scale);
-			const float pingY1 = padEdge + pingH;
-			h.frame.topLeftBoxRightPx = 0.0f;
+			const float pingH = ForGloryOnline::OnlineChatUi::ComputeTopLeftPingPillHeight(tc.safeH, tc.scale);
+			const float chatOffset = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(tc.safeH, tc.scale);
+			const float pingY1 = tc.safeY + padEdge + pingH;
 			h.frame.topOffsetPx = chatOffset;
 			h.StepFrame();
 			h.StepFrame();
-
 			float mx0 = 0.0f, my0 = 0.0f, mx1 = 0.0f, my1 = 0.0f;
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, mx0, my0, mx1, my1);
-			CHAT_CHECK(vis && collapsed);
-			CHAT_CHECK(std::fabs(mx0 - padEdge) <= 1.0f);
+			CHAT_CHECK(vis && !collapsed);
+			CHAT_CHECK(std::fabs(mx0 - (tc.safeX + padEdge)) <= 1.0f);
 			CHAT_CHECK(my0 >= pingY1 + std::round(7.0f * tc.scale));
-			CHAT_CHECK(std::fabs(cleanCssCollapsedW - (mx1 - mx0)) <= 1.0f);
+			CHAT_CHECK(mx1 <= tc.safeX + tc.safeW * 0.45f);
+			CHAT_CHECK(!RectsOverlap(mx0, my0, mx1, my1, osdX0, osdY0, osdX1, osdY1));
 
-			// Expanded In-Match default window must still open cleanly top-left below Ping.
-			ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+			// Clicking inside chat in-match must NOT falsely mark a custom drag position.
+			h.ClickAt(ImVec2(mx0 + (mx1 - mx0) * 0.5f, my0 + (my1 - my0) * 0.5f));
+			h.StepFrame();
+
+			// Returning to CSS (topOffsetPx = 0) returns cleanly to top-left safeY + padEdge.
+			h.frame.inMatch = false;
+			h.frame.onCss = tc.onCss;
+			h.frame.topOffsetPx = 0.0f;
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, ex0, ey0, ex1, ey1);
+			CHAT_CHECK(vis && !collapsed);
+			CHAT_CHECK(std::fabs(ex0 - (tc.safeX + padEdge)) <= 1.0f);
+			CHAT_CHECK(std::fabs(ey0 - (tc.safeY + padEdge)) <= 1.0f);
+
+			// Collapsed pill width: compact on HiDPI 720p CSS (to clear B Go Back), exact parity otherwise.
+			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			h.frame.topOffsetPx = chatOffset;
 			h.StepFrame();
 			h.StepFrame();
 			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, mx0, my0, mx1, my1);
-			CHAT_CHECK(vis && !collapsed);
-			CHAT_CHECK(std::fabs(mx0 - padEdge) <= 1.0f);
+			CHAT_CHECK(vis && collapsed);
+			CHAT_CHECK(std::fabs(mx0 - (tc.safeX + padEdge)) <= 1.0f);
 			CHAT_CHECK(my0 >= pingY1 + std::round(7.0f * tc.scale));
-			CHAT_CHECK(mx1 < tc.w * 0.45f);
+			const float matchCollapsedW = mx1 - mx0;
+			CHAT_CHECK(cleanCssCollapsedW >= 60.0f && cleanCssCollapsedW <= matchCollapsedW + 1.0f);
 		}
-		std::printf("[PASS] TestCssAnchorAvoidsGoBackAndMatchesCleanInMatchPill\n");
+		std::printf("[PASS] TestExpandedChatStaysTopLeftAcrossModesAndResolutions\n");
+	}
+
+	void TestNonMinimizedPreferencePersistsAcrossScenesTeardownAndRestarts()
+	{
+		const std::filesystem::path sharedDir =
+			std::filesystem::temp_directory_path() / "forglory_chat_ui_persist_test";
+		std::error_code ec;
+		std::filesystem::remove_all(sharedDir, ec);
+		std::filesystem::create_directories(sharedDir, ec);
+
+		auto makeFreshHarness = [&](std::unique_ptr<Harness>& out) {
+			out = std::make_unique<Harness>();
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(sharedDir);
+		};
+
+		// 1. Fresh launch starts MINIMIZED; once player clicks expand, OPEN preference persists across
+		//    CSS -> SSS (auto-collapse) -> Match -> CSS -> Teardown -> Group changes -> Restart!
+		{
+			std::unique_ptr<Harness> h;
+			makeFreshHarness(h);
+			h->frame.onCss = true;
+			h->frame.inMatch = false;
+			h->frame.onStageSelect = false;
+			h->StepFrame();
+			h->StepFrame();
+			ImGuiWindow* win = h->ChatWindow();
+			CHAT_CHECK(win != nullptr && win->Collapsed);
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::ShowsLines());
+
+			// User explicitly opens chat -> userCollapsed becomes false and persists.
+			h->ClickAt(h->CollapseButtonCenter(win));
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+
+			// Enter Stage Select -> temporarily auto-collapses without overwriting open pref.
+			h->frame.onCss = false;
+			h->frame.onStageSelect = true;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+
+			// Enter Match -> automatically restores OPEN at top-left below Ping!
+			h->frame.onStageSelect = false;
+			h->frame.inMatch = true;
+			h->frame.topOffsetPx = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(1080.0f, 1.0f);
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+
+			// Return to CSS -> stays OPEN!
+			h->frame.inMatch = false;
+			h->frame.onCss = true;
+			h->frame.topOffsetPx = 0.0f;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+
+			// Simulate Smash4Session.cpp:2024 / RoomLeave() teardown calling SetForceOpen(false)
+			// right as chatSessionOpen flips false -> next session MUST STILL START OPEN!
+			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+			h->frame.active = false;
+			h->StepFrame();
+			h->frame.active = true;
+			h->frame.groupNumber = 2u;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+
+			// Simulate 1-frame RoomLeave() thread race: SetForceOpen(false) runs 1 frame BEFORE active flips false.
+			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+			h->StepFrame(); // 1 stale active frame
+			h->frame.active = false;
+			h->StepFrame();
+			h->frame.active = true;
+			h->frame.groupNumber = 3u;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+
+			// Simulate Smash4OverlayUi.cpp:876 early-return skip + RoomLeave() (Smash4Session.cpp:2445):
+			// Display(active=false) clears IsShown(), then RoomLeave() calls SetForceOpen(false) while
+			// !IsShown(), and RenderInteractiveChat skips Display() until the NEXT room/match turns active=true!
+			h->frame.active = false;
+			h->StepFrame();
+			CHAT_CHECK(!ForGloryOnline::OnlineChatUi::IsShown());
+			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+			// No Display(active=false) frame here - Smash4OverlayUi.cpp:876 skips Display() while !IsShown()!
+			h->frame.active = true;
+			h->frame.groupNumber = 4u;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+
+			// Simulate direct group change (Group 4 -> Group 5) with active staying true (no !active frame)
+			// after a transient SetForceOpen(false) on Group 4 -> MUST clear override and restore open pref!
+			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+			h->frame.groupNumber = 5u;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::ShowsLines());
+
+			// Collapse then explicitly reopen -> persists OPEN across process restart!
+			h->ClickAt(h->CollapseButtonCenter(win));
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+			for (int i = 0; i < 30; ++i)
+				h->StepFrame();
+			h->ClickAt(h->CollapseButtonCenter(win));
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+		}
+
+		// 2. Restart after explicit reopen -> MUST start OPEN at TOP-LEFT!
+		{
+			std::unique_ptr<Harness> h;
+			makeFreshHarness(h);
+			// Simulate fresh-launch RoomLeave() before chat was ever shown (IsShown() == false, Display skipped).
+			ForGloryOnline::OnlineChatUi::SetForceOpen(false);
+			h->StepFrame();
+			h->StepFrame();
+			ImGuiWindow* win = h->ChatWindow();
+			CHAT_CHECK(win != nullptr && !win->Collapsed);
+			bool vis = false, collapsed = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !collapsed && x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f);
+
+			// Now explicitly minimize -> persists MINIMIZED across scenes AND restart!
+			h->ClickAt(h->CollapseButtonCenter(win));
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+
+			// Transient SetForceOpen(true) on Group A must NOT leak across a direct Group A -> B change!
+			ForGloryOnline::OnlineChatUi::SetForceOpen(true);
+			h->StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			h->frame.groupNumber = 9u;
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+
+			h->frame.onCss = false;
+			h->frame.onStageSelect = true;
+			h->StepFrame();
+			h->frame.onStageSelect = false;
+			h->frame.inMatch = true;
+			h->frame.topOffsetPx = ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(1080.0f, 1.0f);
+			h->StepFrame();
+			h->StepFrame();
+			CHAT_CHECK(win->Collapsed);
+		}
+
+		// 3. Restart after explicit minimize -> MUST start MINIMIZED at TOP-LEFT, and expand at TOP-LEFT!
+		{
+			std::unique_ptr<Harness> h;
+			makeFreshHarness(h);
+			h->StepFrame();
+			h->StepFrame();
+			ImGuiWindow* win = h->ChatWindow();
+			CHAT_CHECK(win != nullptr && win->Collapsed);
+			bool vis = false, collapsed = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && collapsed && x0 >= 7.0f && x0 <= 9.0f && y0 >= 2.0f && y0 <= 4.0f &&
+			           y1 <= 1080.0f * 0.0306f - 1.0f);
+
+			h->ClickAt(h->CollapseButtonCenter(win));
+			h->StepFrame();
+			h->StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !collapsed && x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f);
+		}
+
+		std::filesystem::remove_all(sharedDir, ec);
+		std::printf("[PASS] TestNonMinimizedPreferencePersistsAcrossScenesTeardownAndRestarts\n");
+	}
+
+	void TestLegacyGeometryMigrationAndExplicitUserDragPersistence()
+	{
+		const std::filesystem::path migDir =
+			std::filesystem::temp_directory_path() / "forglory_chat_ui_migration_test";
+		std::error_code ec;
+
+		// Case 1: Legacy v2 open top-left (exact Clark chat-ui.ini: "2 78 208 3414 3153 0")
+		// MUST migrate to OPEN at TOP-LEFT (never reset to minimized!).
+		{
+			std::filesystem::remove_all(migDir, ec);
+			WriteIniWindowLine(migDir, "2 78 208 3414 3153 0");
+			Harness h;
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(migDir);
+			h.StepFrame();
+			h.StepFrame();
+			bool vis = false, collapsed = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !collapsed);
+			CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f);
+			CHAT_CHECK(x1 < 1920.0f * 0.45f);
+			const std::string ini = ReadIniFile(migDir);
+			CHAT_CHECK(ini.find("ChatWindow = 4 ") != std::string::npos);
+		}
+
+		// Case 2: Legacy v2 explicitly collapsed ("2 78 208 3414 3153 1")
+		// MUST preserve collapsed=true and anchor at TOP-LEFT when expanded.
+		{
+			std::filesystem::remove_all(migDir, ec);
+			WriteIniWindowLine(migDir, "2 78 208 3414 3153 1");
+			Harness h;
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(migDir);
+			h.StepFrame();
+			h.StepFrame();
+			bool vis = false, collapsed = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && collapsed);
+			CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 2.0f && y0 <= 4.0f &&
+			           y1 <= 1080.0f * 0.0306f - 1.0f);
+			h.ClickAt(h.CollapseButtonCenter(h.ChatWindow()));
+			h.StepFrame();
+			h.StepFrame();
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && !collapsed && x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f);
+		}
+
+		// Case 3: Buggy 0.3.18 v3 auto-anchored bottom-right (both c8db7c72 5.5% margin and 4605044c 8px margin,
+		// both open=0 and collapsed=1) -> MUST reset position to TOP-LEFT, preserve collapsed pref, and write v4!
+		for (const auto& [savedLine, expectCollapsed] : std::array<std::pair<std::string, bool>, 3>{ {
+			{ "3 7766 8352 1682 1630 0", false },
+			{ "3 7766 8352 1682 1630 1", true },
+			{ "3 8276 8343 1682 1630 0", false },
+		} })
+		{
+			std::filesystem::remove_all(migDir, ec);
+			WriteIniWindowLine(migDir, savedLine);
+			Harness h;
+			ForGloryOnline::OnlineChatUi::Reset();
+			ForGloryOnline::OnlineChatUi::Configure(migDir);
+			h.StepFrame();
+			h.StepFrame();
+			bool vis = false, collapsed = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+			CHAT_CHECK(vis && collapsed == expectCollapsed);
+			if (expectCollapsed)
+				CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 2.0f && y0 <= 4.0f &&
+				           y1 <= 1080.0f * 0.0306f - 1.0f);
+			else
+				CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f);
+			if (expectCollapsed)
+			{
+				h.ClickAt(h.CollapseButtonCenter(h.ChatWindow()));
+				h.StepFrame();
+				h.StepFrame();
+				ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+				CHAT_CHECK(vis && !collapsed);
+				CHAT_CHECK(x0 >= 7.0f && x0 <= 9.0f && y0 >= 7.0f && y0 <= 9.0f);
+			}
+			const std::string ini = ReadIniFile(migDir);
+			CHAT_CHECK(ini.find("ChatWindow = 4 ") != std::string::npos);
+		}
+
+		// Case 4: Explicit user drag in v4 (even to bottom-right!) MUST persist cleanly across
+		// collapse/expand, scene transitions, and full restart!
+		{
+			std::filesystem::remove_all(migDir, ec);
+			std::filesystem::create_directories(migDir, ec);
+			float draggedX = 0.0f;
+			float draggedY = 0.0f;
+			{
+				Harness h;
+				ForGloryOnline::OnlineChatUi::Reset();
+				ForGloryOnline::OnlineChatUi::Configure(migDir);
+				h.StepFrame();
+				h.StepFrame();
+				ImGuiWindow* win = h.ChatWindow();
+				CHAT_CHECK(win != nullptr && win->Collapsed);
+				// Explicitly open chat first, then drag by title bar to bottom-right area.
+				h.ClickAt(h.CollapseButtonCenter(win));
+				h.StepFrame();
+				h.StepFrame();
+				CHAT_CHECK(!win->Collapsed);
+
+				// Drag by the title bar (to the right of the collapse triangle) to bottom-right area.
+				const ImRect bar = win->TitleBarRect();
+				const ImVec2 dragStart(bar.Min.x + 80.0f, (bar.Min.y + bar.Max.y) * 0.5f);
+				const ImVec2 dragEnd(dragStart.x + 1200.0f, dragStart.y + 620.0f);
+				h.StepFrame(dragStart, false);
+				h.StepFrame(dragStart, true);
+				h.StepFrame(dragEnd, true);
+				h.StepFrame(dragEnd, false);
+				h.StepFrame();
+
+				bool vis = false, collapsed = false;
+				float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+				ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+				CHAT_CHECK(vis && !collapsed);
+				CHAT_CHECK(x0 > 1000.0f && y0 > 500.0f);
+				draggedX = x0;
+				draggedY = y0;
+
+				const std::string ini = ReadIniFile(migDir);
+				CHAT_CHECK(ini.find("ChatWindow = 4 ") != std::string::npos);
+				CHAT_CHECK(ini.find(" 0 1\n") != std::string::npos);
+			}
+
+			// Full restart -> explicit v4 customPos=1 drag MUST persist (even in bottom-right)!
+			{
+				Harness h;
+				ForGloryOnline::OnlineChatUi::Reset();
+				ForGloryOnline::OnlineChatUi::Configure(migDir);
+				h.StepFrame();
+				h.StepFrame();
+				bool vis = false, collapsed = false;
+				float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+				ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+				CHAT_CHECK(vis && !collapsed);
+				CHAT_CHECK(std::fabs(x0 - draggedX) <= 2.0f);
+				CHAT_CHECK(std::fabs(y0 - draggedY) <= 2.0f);
+
+				// Collapse to top-left pill, then expand -> returns to user's explicit dragged pos!
+				ImGuiWindow* win = h.ChatWindow();
+				h.ClickAt(h.CollapseButtonCenter(win));
+				h.StepFrame();
+				h.StepFrame();
+				ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+				CHAT_CHECK(vis && collapsed && x0 >= 7.0f && x0 <= 9.0f);
+
+				for (int i = 0; i < 30; ++i)
+					h.StepFrame();
+				h.ClickAt(h.CollapseButtonCenter(win));
+				h.StepFrame();
+				h.StepFrame();
+				ForGloryOnline::OnlineChatUi::GetLastRenderedRect(vis, collapsed, x0, y0, x1, y1);
+				CHAT_CHECK(vis && !collapsed);
+				CHAT_CHECK(std::fabs(x0 - draggedX) <= 2.0f);
+				CHAT_CHECK(std::fabs(y0 - draggedY) <= 2.0f);
+			}
+		}
+
+		std::filesystem::remove_all(migDir, ec);
+		std::printf("[PASS] TestLegacyGeometryMigrationAndExplicitUserDragPersistence\n");
 	}
 
 	void TestClipboardSanitizerMatrixAndEnsureClipboard()
@@ -776,6 +1227,112 @@ namespace
 
 		std::printf("[PASS] TestClipboardSanitizerMatrixAndEnsureClipboard\n");
 	}
+
+	void TestInMatchIdleEmptyFadeAndSubHeaderDedup()
+	{
+		using ForGloryOnline::OnlineChatUi::FrameInput;
+		using ForGloryOnline::OnlineChatUi::ShouldDisplayMenuBarCode;
+
+		// 1. Sub-header duplicate code suppression (P1-2):
+		//    1v1/Direct where opponent display name == connect code ("LOC#2" / "LOC#2") MUST suppress duplicate right label!
+		{
+			FrameInput f{};
+			f.code = "LOC#2";
+			f.members.push_back({ "me", "LOC#1", "LOC#1", true, true, false, 0 });
+			f.members.push_back({ "opp", "LOC#2", "LOC#2", false, true, false, 1 });
+			CHAT_CHECK(!ShouldDisplayMenuBarCode(f));
+
+			// Case-insensitive + whitespace safety
+			f.code = " loc#2 ";
+			CHAT_CHECK(!ShouldDisplayMenuBarCode(f));
+
+			// Distinct display name + connect code in 1v1 -> keep code visible!
+			f.code = "OPP#222";
+			f.members[1].name = "Opponent";
+			CHAT_CHECK(ShouldDisplayMenuBarCode(f));
+
+			// Room code distinct from opponent name -> keep room code visible!
+			f.isRoom = true;
+			f.code = "7DQS34";
+			f.members[1].name = "SelfP2";
+			CHAT_CHECK(ShouldDisplayMenuBarCode(f));
+
+			// Empty room (only me) -> keep room code visible!
+			f.members.resize(1u);
+			CHAT_CHECK(ShouldDisplayMenuBarCode(f));
+
+			// Empty code -> never display!
+			f.code.clear();
+			CHAT_CHECK(!ShouldDisplayMenuBarCode(f));
+		}
+
+		// 2. In-match empty/idle/GAME! fade-out even when userCollapsed == false (P0 + P1-1):
+		{
+			Harness h;
+			h.frame.lines.clear();
+			h.frame.lastMessageMs = 0u;
+			h.frame.onCss = true;
+			h.frame.inMatch = false;
+			h.frame.matchEnding = false;
+			h.StepFrame();
+			h.StepFrame();
+
+			// Explicitly expand chat on CSS -> visible at full alpha (1.0f).
+			ImGuiWindow* win = h.ChatWindow();
+			CHAT_CHECK(win != nullptr && win->Collapsed);
+			h.ClickAt(h.CollapseButtonCenter(win));
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() > 0.99f);
+
+			// Enter match with ZERO messages -> fades cleanly out (alpha == 0.0f) so combat is 100% unobstructed!
+			h.frame.onCss = false;
+			h.frame.inMatch = true;
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() < 0.01f);
+
+			// Pressing T (Activate) immediately snaps chat back to full opacity (1.0f)!
+			ForGloryOnline::OnlineChatUi::Activate();
+			h.StepFrame();
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() > 0.99f);
+			// Esc exits typing -> empty match chat fades cleanly back out!
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+			h.StepFrame();
+			ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+			h.StepFrame();
+			h.StepFrame();
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() < 0.01f);
+
+			// Incoming message with recent timestamp -> visible (1.0f); once idle >= kFadeAfterMs -> fades out (0.0f)!
+			h.frame.lines.push_back({ 2u, 0u, "opp", "Opponent", "nice stock", 1 });
+			h.frame.lastMessageMs = 1u; // Long in the past relative to monotonic steady clock (>8s)
+			h.StepFrame();
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() < 0.01f);
+
+			// Recent message (lastMessageMs = UINT64_MAX-like? No, use recent clock via 0 with non-empty lines)
+			h.frame.lastMessageMs = 0u;
+			h.StepFrame();
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() > 0.99f);
+
+			// GAME!/match-end banner active (matchEnding=true) -> ALWAYS fades out (0.0f) even with recent messages!
+			h.frame.matchEnding = true;
+			h.StepFrame();
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() < 0.01f);
+
+			// Returning to CSS restores full opacity (1.0f) & open state!
+			h.frame.matchEnding = false;
+			h.frame.inMatch = false;
+			h.frame.onCss = true;
+			h.StepFrame();
+			CHAT_CHECK(!win->Collapsed);
+			CHAT_CHECK(ForGloryOnline::OnlineChatUi::GetLastRenderedAlpha() > 0.99f);
+		}
+
+		std::printf("[PASS] TestInMatchIdleEmptyFadeAndSubHeaderDedup\n");
+	}
 } // namespace
 
 int main()
@@ -790,8 +1347,11 @@ int main()
 	TestBrawlOnlineFontScaleAndRenderedRect();
 	TestCollapsedTitleBarFontScalingAcrossFontSwap();
 	TestPerSessionCollapsePersistenceUnreadBadgeAndDisableChat();
-	TestCssAnchorAvoidsGoBackAndMatchesCleanInMatchPill();
+	TestExpandedChatStaysTopLeftAcrossModesAndResolutions();
+	TestNonMinimizedPreferencePersistsAcrossScenesTeardownAndRestarts();
+	TestLegacyGeometryMigrationAndExplicitUserDragPersistence();
 	TestClipboardSanitizerMatrixAndEnsureClipboard();
-	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (12/12)\n");
+	TestInMatchIdleEmptyFadeAndSubHeaderDedup();
+	std::printf("ALL ForGloryOnlineChatUi TESTS PASSED (15/15)\n");
 	return 0;
 }

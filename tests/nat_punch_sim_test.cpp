@@ -2386,6 +2386,68 @@ namespace
 		            scope.Passed() ? "PASS" : "FAIL", scope.name,
 		            directSymNatHits, cowSkewDirectHits, cgnatRelayFallbacks);
 	}
+
+	void TestFix6_BrawlOnline4PPerPeerHoldAndPersistentRelay()
+	{
+		TestScope scope("Fix 6: 4P per-peer ConnectOrder holdback + single-socket persistent handover + peer-data-only QoS unmark");
+
+		// 1. Live 4P room: slot 1 held via per-peer hold_peer_first_v4, slots 2 & 3 punch at t=0.
+		{
+			wiiunet::RelayConfig cfg{};
+			cfg.bind_host = "127.0.0.1";
+			cfg.match_id = 0x57460001u;
+			cfg.connect_token = 0xCAFE111122223333ull;
+			cfg.local_slot = 0;
+			cfg.num_players = 4;
+			cfg.policy = wiiunet::RelayPolicy::kDirectOnly;
+			cfg.carrier_changed_port_dslite = false;
+			cfg.peer_first_wait_ms = 1000u;
+			cfg.enable_low_ttl_opener = false;
+			cfg.enable_low_port_punch = false;
+			cfg.enable_port_stride_prediction = false;
+			cfg.enable_upnp_natpmp = false;
+			cfg.enable_qos = false;
+
+			cfg.peers.push_back(wiiunet::RelayPeerTarget{ 1, "198.51.100.1", 44001u, "", 0u, "", 0u, 0, true });
+			cfg.peers.push_back(wiiunet::RelayPeerTarget{ 2, "198.51.100.2", 44002u, "", 0u, "", 0u, 0, false });
+			cfg.peers.push_back(wiiunet::RelayPeerTarget{ 3, "198.51.100.3", 44003u, "", 0u, "", 0u, 0, false });
+
+			wiiunet::RelayClient rc;
+			std::string err;
+			SIM_CHECK(rc.open(cfg, err));
+			std::array<int, 4> tx{};
+			rc.set_v4_tx_hook_for_test([&](uint32_t dst_ip, uint16_t, const uint8_t* data, size_t len) {
+				wiiunet::RelayPacket pkt{};
+				if (!wiiunet::decode_relay_packet(data, len, pkt) || pkt.type != wiiunet::RelayMsgType::kPunch)
+					return;
+				if (dst_ip == wiiunet::udp::string_to_ipv4_be("198.51.100.1")) ++tx[1];
+				if (dst_ip == wiiunet::udp::string_to_ipv4_be("198.51.100.2")) ++tx[2];
+				if (dst_ip == wiiunet::udp::string_to_ipv4_be("198.51.100.3")) ++tx[3];
+			});
+			const uint64_t t0 = rc.opened_at_us();
+			rc.poll_once(t0 + 15'000ull);
+			SIM_CHECK(tx[1] == 0);
+			SIM_CHECK(tx[2] >= 1);
+			SIM_CHECK(tx[3] >= 1);
+			rc.poll_once(t0 + 1'050'000ull);
+			SIM_CHECK(tx[1] >= 1);
+			rc.close();
+			REACHED("fix6_4p_per_peer_connect_order");
+		}
+
+		// 2. Birthday spray disabled when relay is active (zero random ports at attempt >= 8).
+		{
+			const uint32_t peerIp = wiiunet::udp::string_to_ipv4_be("198.51.100.50");
+			const auto pRelay = wiiunet::build_nat_punch_plan(
+				peerIp, 50000u, 12u, true, true, true, true, false, 0, /*allow_birthday_spray=*/false);
+			SIM_CHECK(pRelay.birthday_ports.empty());
+			SIM_CHECK(!pRelay.predicted_ports.empty());
+			SIM_CHECK(!pRelay.low_ports.empty());
+			REACHED("fix6_birthday_disabled_with_relay");
+		}
+
+		std::printf("[%s] %s\n", scope.Passed() ? "PASS" : "FAIL", scope.name);
+	}
 } // namespace
 
 int main(int argc, char** argv)
@@ -2406,6 +2468,7 @@ int main(int argc, char** argv)
 	TestFix3_KillPunchDeadZone();
 	TestFix4_PreMatchAutoDelayAndHonestRtt();
 	TestFix5_RemoteSymmetricPortStrideIsolation();
+	TestFix6_BrawlOnline4PPerPeerHoldAndPersistentRelay();
 
 	if (!onlyIndividual)
 	{

@@ -62,13 +62,17 @@ namespace nsyshid
 		// falling back to mapped EmulatedController if configured). Used by RollbackNet for
 		// local input submission and subframe suggestions.
 		static constexpr size_t kSubframeRingCapacity = 16;
+		static constexpr size_t kMaxSupportedAdapters = 2;
+		static constexpr size_t kTotalGcPorts = GameCube::kNumPorts * kMaxSupportedAdapters;
 		using NetReportHook = void (*)(uint32 adapter_index, uint32 port,
 		                               const GameCube::PadStatus& status,
 		                               GameCube::Clock::time_point timestamp);
 
 		static void RecenterRawPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
 		static void NormalizeLocalPhysicalPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
+		static bool SampleLocalHostPadForAdapter(uint32 adapterIndex, uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
 		static bool SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
+		static bool IsPhysicalAdapterConnected(uint32 adapterIndex);
 		static bool TryDetectFirstConnectedPhysicalPort(uint32& outPort);
 		static uint32 DetectFirstConnectedPhysicalPort();
 
@@ -85,8 +89,10 @@ namespace nsyshid
 		static void FlushSubframeRings() noexcept;
 		static bool IsLiveSubframeRingAllowed();
 
-		// Sample all 4 effective GameCube controller ports (priority: rollback -> script ->
-		// live physical USB adapter / mapped fallback). Shared by nsyshid WUP-028 & nn_hpad.
+		// Sample all 4 effective GameCube controller ports for adapterIndex (0 = ports 0..3,
+		// 1 = ports 4..7; priority: rollback -> script -> live physical USB adapter / mapped
+		// fallback). Shared by nsyshid WUP-028 & nn_hpad.
+		static void SampleEffectiveAdapterPorts(uint32 adapterIndex, std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts);
 		static void SampleEffectivePorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts);
 
 		// Forward a single port's rumble state to the physical USB adapter (suppressed during

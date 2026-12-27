@@ -836,6 +836,11 @@ namespace ForGloryOnline::Hygiene
 	// 6. Remembered CSS Nametag & KeyConfig Lifecycle + S4CP Payload Helpers
 	// =========================================================================
 	inline constexpr uint8_t kNoNameTagIdx = 120u;
+	// Retail CharacterSelectNormalScene completes tryJoinAllPads / slot init by frame 22
+	// (matching kRoomCssCursorReadyFrame). Re-restore remembered nametag if guest CSS init
+	// resets appState+0xB58+1 to 120 during frames 2..21 so Bo3 Game 2/3, Paired Rematch,
+	// and Room re-entry never wipe custom controls back to stock.
+	inline constexpr uint32_t kCssNameTagSettleFrame = 22u;
 
 	struct RememberedNameTagState
 	{
@@ -867,6 +872,26 @@ namespace ForGloryOnline::Hygiene
 		       !testOverride;
 	}
 
+	// Single-source-of-truth commit gate for Smash4Css after SyncCssNameTagFrame:
+	// - Once settled (restoredThisCssVisit == true), always commits (including explicit
+	//   user clearing to "No Name" 120).
+	// - During pre-settle frames (2..kCssNameTagSettleFrame-1), commits immediately on
+	//   re-restores (restoredNow == true) or deliberate valid tag adoptions (< 120 matching
+	//   syncedRemIdx), while refusing pre-settle "No Name" (120) clobbers.
+	inline constexpr bool ShouldCommitCssNameTagSync(bool allowCommit,
+	                                                 bool testOverride,
+	                                                 bool restoredThisCssVisit,
+	                                                 bool restoredNow,
+	                                                 uint8_t liveTagIdx,
+	                                                 uint8_t syncedRemIdx) noexcept
+	{
+		if (!allowCommit || testOverride)
+			return false;
+		return restoredThisCssVisit ||
+		       restoredNow ||
+		       (liveTagIdx < kNoNameTagIdx && syncedRemIdx == liveTagIdx);
+	}
+
 	// Synchronizes the local CSS slot nametag index (appState + 0xB58 + slot*12 + 1)
 	// with remembered state on each CSS frame:
 	// - Once per CSS visit (at cssFrame >= 2), if a nametag was remembered (idx < 120),
@@ -881,11 +906,13 @@ namespace ForGloryOnline::Hygiene
 	                                uint32_t cssFrame,
 	                                RememberedNameTagState& rem,
 	                                bool testOverride,
-	                                LookupSaveDataFn&& lookupSaveData) noexcept
+	                                LookupSaveDataFn&& lookupSaveData,
+	                                uint32_t settleFrame = 2u) noexcept
 	{
+		const uint32_t effSettleFrame = (settleFrame < 2u) ? 2u : settleFrame;
 		if (testOverride)
 		{
-			if (!rem.restoredThisCssVisit && cssFrame >= 2u)
+			if (!rem.restoredThisCssVisit && cssFrame >= effSettleFrame)
 				rem.restoredThisCssVisit = true;
 			return false;
 		}
@@ -893,6 +920,43 @@ namespace ForGloryOnline::Hygiene
 		{
 			if (cssFrame < 2u)
 				return false;
+			if (cssFrame < effSettleFrame)
+			{
+				// Pre-settle window (frames 2..effSettleFrame-1): immediately adopt any valid
+				// tag selection (< 120), or re-restore remembered tag if CSS init / tryJoinAllPads
+				// wrote 120 ("No Name"), without flipping restoredThisCssVisit until settled.
+				if (liveSlotTagIdxInOut < kNoNameTagIdx)
+				{
+					uint8_t resolvedIdx = kNoNameTagIdx;
+					std::array<uint8_t, 60> kc{};
+					std::string resolvedName;
+					if (lookupSaveData(liveSlotTagIdxInOut, std::string{}, resolvedIdx, kc, resolvedName) &&
+					    resolvedIdx == liveSlotTagIdxInOut)
+					{
+						rem.idx = liveSlotTagIdxInOut;
+						rem.hasKeyConfig = true;
+						rem.keyConfig = kc;
+						rem.nameTag = std::move(resolvedName);
+					}
+					return false;
+				}
+				if (rem.idx < kNoNameTagIdx)
+				{
+					uint8_t resolvedIdx = kNoNameTagIdx;
+					std::array<uint8_t, 60> kc{};
+					std::string resolvedName;
+					if (lookupSaveData(rem.idx, rem.nameTag, resolvedIdx, kc, resolvedName) && resolvedIdx < kNoNameTagIdx)
+					{
+						liveSlotTagIdxInOut = resolvedIdx;
+						rem.idx = resolvedIdx;
+						rem.hasKeyConfig = true;
+						rem.keyConfig = kc;
+						rem.nameTag = std::move(resolvedName);
+						return true;
+					}
+				}
+				return false;
+			}
 			if (rem.idx < kNoNameTagIdx)
 			{
 				uint8_t resolvedIdx = kNoNameTagIdx;
@@ -1638,6 +1702,157 @@ namespace ForGloryOnline::Hygiene
 			return rememberedMiiSlot;
 		// Default seeded SaveData Mii slot for class: 0=Brawler, 1=Swordfighter, 2=Gunner.
 		return static_cast<uint32_t>(fighterId - 1u);
+	}
+
+	// Post-match / CSS rematch Mii save-slot resolver: prefers the player's remembered custom
+	// Mii slot FIRST (validated against fighterId's class) over any stale/opponent/default slot
+	// left in LocalCssBlock[retSlot]+0x40 after Match 1, preventing BRAWLER1232 -> BRAWLER1111
+	// resets on Vanilla and 4xM CSS rematch.
+	template <typename IsSlotClassValidFn>
+	inline uint32_t ResolvePostMatchCssMiiSaveSlot(uint8_t fighterId,
+	                                               uint32_t rememberedMiiSlot,
+	                                               uint32_t liveCssMiiSlot,
+	                                               IsSlotClassValidFn&& isSlotClassValid) noexcept
+	{
+		if (fighterId < 1u || fighterId > 3u)
+			return kInvalidMiiSaveSlot;
+		const uint8_t expectedClass = static_cast<uint8_t>(fighterId - 1u);
+		if (rememberedMiiSlot < kMaxValidMiiSaveSlots && isSlotClassValid(rememberedMiiSlot, expectedClass))
+			return rememberedMiiSlot;
+		if (liveCssMiiSlot < kMaxValidMiiSaveSlots && isSlotClassValid(liveCssMiiSlot, expectedClass))
+			return liveCssMiiSlot;
+		return static_cast<uint32_t>(expectedClass);
+	}
+
+	// Retail USA v304 cross_f.rpx (0x0290A66C..0x0290A750) LocalCssBlock[slot]+0x18 (entry92)
+	// custom Mii Fighter fields extracted directly from SaveData system_data.bin (0x26FC20 + slot*0x298).
+	struct CssMiiSelectionFields
+	{
+		uint32_t miiSaveSlot = kInvalidMiiSaveSlot;
+		uint32_t playerSlotId = 0xFFu;
+		uint8_t miiClass = 0u;
+		std::array<uint8_t, 4> specials{ 0u, 0u, 0u, 0u };
+		uint16_t outfitId = 0u;
+		uint16_t hatId = 0u;
+		uint8_t favColor = 0u;
+		std::array<uint8_t, 22> nameUtf16Be{}; // 10 UTF-16BE chars + NUL (SaveData +0x6C -> entry92 +0x20)
+		std::array<uint8_t, 96> fflStoreData{};
+	};
+
+	inline bool IsSystemDataMiiEntryMatchingClass(const uint8_t* sysBuf,
+	                                              size_t sysLen,
+	                                              uint32_t miiSlot,
+	                                              uint8_t expectedClass) noexcept
+	{
+		constexpr size_t kTableOff = 0x26FC20u;
+		constexpr size_t kEntryStride = 0x298u;
+		if (!sysBuf || miiSlot >= kMaxValidMiiSaveSlots || expectedClass > 2u)
+			return false;
+		const size_t off = kTableOff + static_cast<size_t>(miiSlot) * kEntryStride;
+		if (off + kEntryStride > sysLen)
+			return false;
+		const uint8_t* e = sysBuf + off;
+		if ((e[0x0B0u] & 0x01u) == 0u)
+			return false;
+		const uint16_t rawClass = static_cast<uint16_t>(
+			(static_cast<uint16_t>(e[0x082u]) << 8u) | static_cast<uint16_t>(e[0x083u]));
+		return rawClass == static_cast<uint16_t>(expectedClass);
+	}
+
+	inline bool ExtractCssMiiSelectionFieldsFromSystemData(const uint8_t* sysBuf,
+	                                                       size_t sysLen,
+	                                                       uint8_t fighterId,
+	                                                       uint32_t cssSlotIdx,
+	                                                       uint32_t miiSlot,
+	                                                       CssMiiSelectionFields& out) noexcept
+	{
+		out = CssMiiSelectionFields{};
+		if (fighterId < 1u || fighterId > 3u)
+			return false;
+		const uint8_t expectedClass = static_cast<uint8_t>(fighterId - 1u);
+		if (!IsSystemDataMiiEntryMatchingClass(sysBuf, sysLen, miiSlot, expectedClass))
+			return false;
+
+		constexpr size_t kTableOff = 0x26FC20u;
+		constexpr size_t kEntryStride = 0x298u;
+		const uint8_t* e = sysBuf + kTableOff + static_cast<size_t>(miiSlot) * kEntryStride;
+		auto rdBe16 = [](const uint8_t* p) noexcept -> uint16_t {
+			return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | static_cast<uint16_t>(p[1]));
+		};
+
+		out.miiSaveSlot = miiSlot;
+		out.playerSlotId = (cssSlotIdx < 4u) ? cssSlotIdx : 0xFFu;
+		out.miiClass = expectedClass;
+		for (size_t i = 0u; i < 4u; ++i)
+		{
+			const uint16_t sp = rdBe16(e + 0x092u + i * 2u);
+			out.specials[i] = (sp <= 2u) ? static_cast<uint8_t>(sp) : 0u;
+		}
+		// Retail USA v304 SaveData Mii entry: +0x84 = hat_id, +0x86 = outfit_id (0x02A4E888 / 0x02A4E8A0).
+		out.hatId = std::min<uint16_t>(rdBe16(e + 0x084u), 97u);
+		out.outfitId = std::min<uint16_t>(rdBe16(e + 0x086u), 124u);
+		std::memcpy(out.fflStoreData.data(), e, out.fflStoreData.size());
+		// FFLStoreData +0x18 (u16 LE): bits 10..13 = favColor (0..11), matching extract_ffl_fav_color.
+		const uint16_t fflInfo = static_cast<uint16_t>(
+			static_cast<uint16_t>(e[0x18u]) | (static_cast<uint16_t>(e[0x19u]) << 8u));
+		const uint8_t rawCol = static_cast<uint8_t>((fflInfo >> 10u) & 0x0Fu);
+		out.favColor = (rawCol <= 11u) ? rawCol : 0u;
+		// Retail UTF-16BE custom Mii name at SaveData entry +0x6C (10 chars + NUL = 22 bytes).
+		std::memcpy(out.nameUtf16Be.data(), e + 0x06Cu, out.nameUtf16Be.size());
+		out.nameUtf16Be[20] = 0u;
+		out.nameUtf16Be[21] = 0u;
+		return true;
+	}
+
+	// Applies all retail 0x0290A66C custom Mii fields into a 92-byte CSS selection entry
+	// (either PrepareSlotEntry92's dst[92] or LocalCssBlock[slot] + 0x18).
+	inline void ApplyCssMiiSelectionFieldsToEntry92(uint8_t* entry92,
+	                                                const CssMiiSelectionFields& fields) noexcept
+	{
+		if (!entry92)
+			return;
+		for (size_t i = 0u; i < 4u; ++i)
+			entry92[0x0Cu + i] = (fields.specials[i] <= 2u) ? fields.specials[i] : 0u;
+		// Retail 0x0290A6C4 / 0x0290A6CC: +0x1A = outfit_id (be16), +0x1C = hat_id (be16), +0x1E = fav_color (u8).
+		entry92[0x1Au] = static_cast<uint8_t>((fields.outfitId >> 8u) & 0xFFu);
+		entry92[0x1Bu] = static_cast<uint8_t>(fields.outfitId & 0xFFu);
+		entry92[0x1Cu] = static_cast<uint8_t>((fields.hatId >> 8u) & 0xFFu);
+		entry92[0x1Du] = static_cast<uint8_t>(fields.hatId & 0xFFu);
+		entry92[0x1Eu] = fields.favColor;
+		entry92[0x1Fu] = 0u;
+		std::memset(entry92 + 0x20u, 0, 0x1Cu);
+		std::memcpy(entry92 + 0x20u, fields.nameUtf16Be.data(), fields.nameUtf16Be.size());
+		entry92[0x3Cu] = static_cast<uint8_t>((fields.playerSlotId >> 24u) & 0xFFu);
+		entry92[0x3Du] = static_cast<uint8_t>((fields.playerSlotId >> 16u) & 0xFFu);
+		entry92[0x3Eu] = static_cast<uint8_t>((fields.playerSlotId >> 8u) & 0xFFu);
+		entry92[0x3Fu] = static_cast<uint8_t>(fields.playerSlotId & 0xFFu);
+		entry92[0x40u] = static_cast<uint8_t>((fields.miiSaveSlot >> 24u) & 0xFFu);
+		entry92[0x41u] = static_cast<uint8_t>((fields.miiSaveSlot >> 16u) & 0xFFu);
+		entry92[0x42u] = static_cast<uint8_t>((fields.miiSaveSlot >> 8u) & 0xFFu);
+		entry92[0x43u] = static_cast<uint8_t>(fields.miiSaveSlot & 0xFFu);
+	}
+
+	// Guards HookCssUpdate live Mii slot polling against transient CSS-init default/invalid
+	// reads clobbering a valid remembered custom Mii slot before CSS has settled.
+	inline constexpr uint32_t ResolveObservedCssRememberedMiiSlot(uint8_t liveFid,
+	                                                              uint32_t liveMiiSlot,
+	                                                              uint8_t prevRememberedFid,
+	                                                              uint32_t prevRememberedMiiSlot,
+	                                                              uint32_t cssFrame,
+	                                                              uint32_t settleFrame = kCssNameTagSettleFrame) noexcept
+	{
+		if (liveFid < 1u || liveFid > 3u)
+			return kInvalidMiiSaveSlot;
+		const uint32_t defaultClassSlot = static_cast<uint32_t>(liveFid - 1u);
+		const bool hadCustomSameClass =
+			(prevRememberedFid == liveFid) &&
+			(prevRememberedMiiSlot < kMaxValidMiiSaveSlots) &&
+			(prevRememberedMiiSlot != defaultClassSlot);
+		if (liveMiiSlot >= kMaxValidMiiSaveSlots)
+			return hadCustomSameClass ? prevRememberedMiiSlot : kInvalidMiiSaveSlot;
+		if (cssFrame < settleFrame && hadCustomSameClass && liveMiiSlot == defaultClassSlot)
+			return prevRememberedMiiSlot;
+		return liveMiiSlot;
 	}
 
 	inline void ResolveHandicapFromNativeRuleRow(uint8_t rawHandicapByte,

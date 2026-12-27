@@ -426,7 +426,9 @@ namespace ForGloryOnline::CoreBackend
 		uint32_t localDigestGameplayCrc = 0u;
 		uint32_t localRngCrc = 0u;
 		uint32_t localGlobalCrc = 0u;
-		std::array<uint32_t, 4> localFighterCrcs{};
+		std::array<uint32_t, 8> localFighterCrcs{};
+		std::array<std::array<uint16_t, 8>, 8> localFighterSubCrc16{};
+		bool hasLocalFighterSubFields = false;
 		uint8_t localSlotCount = 0u;
 		uint8_t localActiveFighterMask = 0u;
 

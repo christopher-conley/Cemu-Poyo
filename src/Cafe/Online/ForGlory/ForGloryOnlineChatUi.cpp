@@ -45,7 +45,11 @@ namespace
 	constexpr float kFadedAlpha = 0.35f;
 	constexpr uint64_t kFadeAfterMs = 8000;
 	constexpr uint64_t kNoticeMs = 3000;
-	constexpr int kGeometryVersion = 3;
+	// Saved geometry format:
+	//   v4: "4 x y w h collapsed customPos" (1/10000 display fractions; customPos=1 only on explicit user drag/resize)
+	//   v3 (0.3.18 legacy): "3 x y w h collapsed" (migrated; drops buggy CSS bottom-right auto-anchor)
+	//   v2 (pre-0.3.18 legacy): "2 x y w h collapsed" (migrated; preserves user open/collapsed pref)
+	constexpr int kGeometryVersion = 4;
 	constexpr int kGeometryUnit = 10000;
 	constexpr int kRefocusFrames = 4;
 	constexpr const char* kWindowId = "###OnlineChat";
@@ -252,11 +256,12 @@ namespace
 	struct LastRectState
 	{
 		bool visible = false;
-		bool collapsed = false;
+		bool collapsed = true;
 		float x0 = 0.0f;
 		float y0 = 0.0f;
 		float x1 = 0.0f;
 		float y1 = 0.0f;
+		float alpha = 1.0f;
 	};
 	LastRectState g_lastRect{};
 
@@ -264,7 +269,7 @@ namespace
 	{
 		ImVec2 pos{};
 		ImVec2 size{};
-		bool collapsed = false;
+		bool collapsed = true;
 	};
 
 	enum class Edit : uint8_t
@@ -313,9 +318,21 @@ namespace
 
 		bool placed = false;
 		bool customPos = false;
-		bool lastCssAnchor = false;
 		ImVec2 display{};
+		float lastSafeX = 0.0f;
+		float lastSafeY = 0.0f;
+		float lastSafeW = 0.0f;
+		float lastSafeH = 0.0f;
+		float lastTopClr = 0.0f;
+		float lastScale = 1.0f;
 		Geometry applied{};
+		// User's persisted/explicit collapse preference (updated only by user toggles or loaded config,
+		// Persistent user collapse preference (true = starts minimized on fresh profiles; once
+		// the player explicitly opens chat, false persists across CSS/Matches/Rooms/Restarts and
+		// is never overwritten by transient SetForceOpen() session-teardown calls or auto-collapse).
+		bool userCollapsed = true;
+		bool hasForceOverride = false;
+		bool restoreCollapsedOnActive = false;
 		bool interacting = false;
 
 		bool drawnCollapsed = false;
@@ -361,39 +378,20 @@ namespace
 		return ComputeChatFontPx(safeH, scale, 100);
 	}
 
-	std::optional<Geometry> LoadGeometry(ImVec2 display)
+	Geometry ClampToSafeRect(Geometry g, const FrameInput& f, float fontPx) noexcept
 	{
-		std::string text;
-		{
-			std::lock_guard lk(g_cfgMtx);
-			text = g_cfgWindow;
-		}
-		int version = 0, x = 0, y = 0, w = 0, h = 0, c = 0;
-		if (text.size() > 64 ||
-		    std::sscanf(text.c_str(), "%d %d %d %d %d %d", &version, &x, &y, &w, &h, &c) != 6 ||
-		    version != kGeometryVersion)
-			return std::nullopt;
-		auto inRange = [](int v) { return v >= 0 && v <= kGeometryUnit; };
-		if (!inRange(x) || !inRange(y) || !inRange(w) || !inRange(h) ||
-		    w < kGeometryUnit / 50 || h < kGeometryUnit / 50)
-			return std::nullopt;
-		auto frac = [](int v, float total) { return static_cast<float>(v) * total / static_cast<float>(kGeometryUnit); };
-		return Geometry{ { frac(x, display.x), frac(y, display.y) },
-			             { frac(w, display.x), frac(h, display.y) }, c != 0 };
-	}
-
-	void SaveGeometry(const Geometry& g, ImVec2 display)
-	{
-		if (display.x <= 0.0f || display.y <= 0.0f)
-			return;
-		auto unit = [](float v, float total) {
-			return std::clamp(static_cast<int>(v / total * static_cast<float>(kGeometryUnit) + 0.5f), 0, kGeometryUnit);
-		};
-		std::lock_guard lk(g_cfgMtx);
-		g_cfgWindow = fmt::format("{} {} {} {} {} {}", kGeometryVersion,
-			unit(g.pos.x, display.x), unit(g.pos.y, display.y),
-			unit(g.size.x, display.x), unit(g.size.y, display.y), g.collapsed ? 1 : 0);
-		SaveConfigLocked();
+		const float availH = std::max(1.0f, f.safeH);
+		const float minW = std::min(10.0f * fontPx, std::max(1.0f, f.safeW));
+		const float minH = std::min(6.0f * fontPx, availH);
+		const float maxW = std::max(minW, f.safeW);
+		const float maxH = std::max(minH, availH);
+		g.size.x = std::clamp(g.size.x, minW, maxW);
+		g.size.y = std::clamp(g.size.y, minH, maxH);
+		const float maxX = std::max(f.safeX, f.safeX + f.safeW - g.size.x);
+		const float maxY = std::max(f.safeY, f.safeY + f.safeH - g.size.y);
+		g.pos.x = std::clamp(g.pos.x, f.safeX, maxX);
+		g.pos.y = std::clamp(g.pos.y, f.safeY, maxY);
+		return g;
 	}
 
 	Geometry ClampGeometry(Geometry g, const FrameInput& f, float fontPx) noexcept
@@ -415,33 +413,135 @@ namespace
 		return g;
 	}
 
-	bool ShouldAnchorCssBottomRight(const FrameInput& f) noexcept
-	{
-		return f.onCss && !f.onStageSelect && !f.inMatch &&
-		       f.topLeftBoxRightPx <= 0.0f && f.topOffsetPx <= 0.0f;
-	}
-
+	// Default layout: anchored TOP-LEFT (directly under top-left Ping when topOffsetPx > 0),
+	// starting collapsed as compact "> Chat (T)" pill on fresh profiles so CSS/gameplay stay
+	// unobstructed; once a player opens chat, their open preference persists across sessions.
 	Geometry DefaultGeometry(const FrameInput& f, float fontPx) noexcept
 	{
 		const float pad = std::round(8.0f * f.scale);
+		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
 		Geometry g{};
 		g.size = { std::min(22.0f * fontPx, f.safeW * 0.32f), std::min(12.0f * fontPx, f.safeH * 0.35f) };
-		if (ShouldAnchorCssBottomRight(f))
-		{
-			const float cssRightPad = std::max(pad, std::round(f.safeW * 0.055f));
-			const float cssBottomPad = std::round(2.0f * f.scale);
-			g.pos = {
-				std::round(f.safeX + f.safeW - cssRightPad - g.size.x),
-				std::round(f.safeY + f.safeH - cssBottomPad - g.size.y)
-			};
-		}
-		else
-		{
-			const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
-			g.pos = { f.safeX + pad, f.safeY + pad + topClr };
-		}
+		g.pos = { std::round(f.safeX + pad), std::round(f.safeY + pad + topClr) };
 		g.collapsed = true;
 		return ClampGeometry(g, f, fontPx);
+	}
+
+	bool IsLegacyV3BottomRightAutoAnchor(const Geometry& g, const FrameInput& f) noexcept
+	{
+		const float rightTol = std::max(f.safeW * 0.08f, 32.0f * f.scale);
+		const float bottomTol = std::max(f.safeH * 0.05f, 24.0f * f.scale);
+		const float safeRight = f.safeX + f.safeW;
+		const float safeBottom = f.safeY + f.safeH;
+		const float gRight = g.pos.x + g.size.x;
+		const float gBottom = g.pos.y + g.size.y;
+		return g.pos.x >= (f.safeX + f.safeW * 0.45f) &&
+		       g.pos.y >= (f.safeY + f.safeH * 0.45f) &&
+		       gRight >= (safeRight - rightTol) &&
+		       gRight <= (safeRight + 8.0f * f.scale) &&
+		       gBottom >= (safeBottom - bottomTol) &&
+		       gBottom <= (safeBottom + 8.0f * f.scale);
+	}
+
+	bool IsLegacyTopLeftDefault(const Geometry& g, const FrameInput& f) noexcept
+	{
+		const float maxDefaultX = f.safeX + std::max(28.0f * f.scale, f.safeW * 0.025f);
+		const float topClr = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
+		const float pingClearance = ComputeTopLeftChatOffsetBelowPing(std::max(1.0f, f.safeH), f.scale);
+		const float maxDefaultY = f.safeY + std::max(28.0f * f.scale, f.safeH * 0.04f) +
+		                          std::max(topClr, pingClearance);
+		return g.pos.x <= maxDefaultX && g.pos.y <= maxDefaultY;
+	}
+
+	struct LoadedGeometry
+	{
+		Geometry geom{};
+		bool customPos = false;
+		bool needsMigrationSave = false;
+	};
+
+	std::optional<LoadedGeometry> LoadGeometry(ImVec2 display, const FrameInput& f, float fontPx)
+	{
+		if (display.x <= 0.0f || display.y <= 0.0f)
+			return std::nullopt;
+		std::string text;
+		{
+			std::lock_guard lk(g_cfgMtx);
+			text = g_cfgWindow;
+		}
+		if (text.empty() || text.size() > 80)
+			return std::nullopt;
+
+		int version = 0, x = 0, y = 0, w = 0, h = 0, c = 0, custom = 0;
+		const int parsed = std::sscanf(text.c_str(), "%d %d %d %d %d %d %d",
+		                               &version, &x, &y, &w, &h, &c, &custom);
+		auto inRange = [](int v) { return v >= 0 && v <= kGeometryUnit; };
+		auto frac = [](int v, float total) {
+			return static_cast<float>(v) * total / static_cast<float>(kGeometryUnit);
+		};
+
+		if (version == kGeometryVersion && parsed == 7)
+		{
+			if (!inRange(x) || !inRange(y) || !inRange(w) || !inRange(h) ||
+			    w < kGeometryUnit / 50 || h < kGeometryUnit / 50 ||
+			    (c != 0 && c != 1) || (custom != 0 && custom != 1))
+				return std::nullopt;
+			const bool isCustom = (custom != 0);
+			if (!isCustom)
+			{
+				Geometry def = DefaultGeometry(f, fontPx);
+				def.collapsed = (c != 0);
+				return LoadedGeometry{ def, false, false };
+			}
+			Geometry g{ { frac(x, display.x), frac(y, display.y) },
+			            { frac(w, display.x), frac(h, display.y) },
+			            c != 0 };
+			return LoadedGeometry{ ClampToSafeRect(g, f, fontPx), true, false };
+		}
+
+		// Migrate legacy v2 ("2 x y w h c") and v3 ("3 x y w h c", 0.3.18):
+		// - Always preserve the player's saved open/collapsed preference (`c != 0`).
+		// - For v3, invalidate buggy 0.3.18 CSS bottom-right auto-anchored positions so
+		//   existing users immediately return to top-left without being stuck bottom-right.
+		// - For v2/v3 top-left default positions, upgrade cleanly to dynamic top-left
+		//   DefaultGeometry (`customPos = false`) while keeping explicit user drags (`customPos = true`).
+		if ((version == 2 || version == 3) && parsed == 6)
+		{
+			if (!inRange(x) || !inRange(y) || !inRange(w) || !inRange(h) ||
+			    w < kGeometryUnit / 50 || h < kGeometryUnit / 50)
+				return std::nullopt;
+			Geometry g{ { frac(x, display.x), frac(y, display.y) },
+			            { frac(w, display.x), frac(h, display.y) },
+			            c != 0 };
+			const bool normBottomRight =
+				(x >= 4500 && y >= 4500 && (x + w) >= 9200 && (y + h) >= 9500);
+			const bool buggyV3BottomRight =
+				(version == 3) && (normBottomRight || IsLegacyV3BottomRightAutoAnchor(g, f));
+			if (buggyV3BottomRight || IsLegacyTopLeftDefault(g, f))
+			{
+				Geometry def = DefaultGeometry(f, fontPx);
+				def.collapsed = (c != 0);
+				return LoadedGeometry{ def, false, true };
+			}
+			return LoadedGeometry{ ClampToSafeRect(g, f, fontPx), true, true };
+		}
+
+		return std::nullopt;
+	}
+
+	void SaveGeometry(const Geometry& g, bool customPos, ImVec2 display)
+	{
+		if (display.x <= 0.0f || display.y <= 0.0f)
+			return;
+		auto unit = [](float v, float total) {
+			return std::clamp(static_cast<int>(v / total * static_cast<float>(kGeometryUnit) + 0.5f), 0, kGeometryUnit);
+		};
+		std::lock_guard lk(g_cfgMtx);
+		g_cfgWindow = fmt::format("{} {} {} {} {} {} {}", kGeometryVersion,
+			unit(g.pos.x, display.x), unit(g.pos.y, display.y),
+			unit(g.size.x, display.x), unit(g.size.y, display.y),
+			g.collapsed ? 1 : 0, customPos ? 1 : 0);
+		SaveConfigLocked();
 	}
 
 	bool Differs(const Geometry& a, const Geometry& b) noexcept
@@ -1193,14 +1293,15 @@ namespace
 			ImGui::PopStyleColor();
 		}
 
+		const bool canShowCode = ShouldDisplayMenuBarCode(f);
 		const float gap = 6.0f * f.scale;
-		const float codeW = f.code.empty()
+		const float codeW = !canShowCode
 			? 0.0f
 			: ImGui::CalcTextSize(f.code.data(), f.code.data() + f.code.size()).x;
 		const bool quick = f.onCss && !f.isSpectate;
 		const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
 		const float minStart = ImGui::GetCursorPosX() + 8.0f * f.scale;
-		bool showCode = !f.code.empty();
+		bool showCode = canShowCode;
 		auto calcStart = [&] {
 			const float afterQuick = showCode ? codeW : 0.0f;
 			const float quickW = quick ? (DPadWidth() + (afterQuick > 0.0f ? 2.0f * gap : 0.0f)) : 0.0f;
@@ -1572,6 +1673,14 @@ void Activate() noexcept
 
 void SetForceOpen(bool open) noexcept
 {
+	if (!open && !g_shown.load(std::memory_order_acquire))
+	{
+		// Never pre-arm a collapse request while chat is not shown (e.g. RoomLeave() while
+		// Smash4OverlayUi skips Display() on !chatActive && !IsShown()), or it would leak into
+		// the next room/match and force chat minimized.
+		g_forceOpenReq.store(0, std::memory_order_release);
+		return;
+	}
 	g_forceOpenReq.store(open ? 1 : -1, std::memory_order_release);
 }
 
@@ -1612,6 +1721,47 @@ void GetLastRenderedRect(bool& outVisible, bool& outCollapsed,
 	outY1 = g_lastRect.y1;
 }
 
+bool ShouldDisplayMenuBarCode(const FrameInput& frame) noexcept
+{
+	auto trimAscii = [](std::string_view sv) noexcept {
+		while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
+			sv.remove_prefix(1u);
+		while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t'))
+			sv.remove_suffix(1u);
+		return sv;
+	};
+	auto eqAsciiNoCase = [](std::string_view a, std::string_view b) noexcept {
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); ++i)
+		{
+			const unsigned char ca = static_cast<unsigned char>(a[i]);
+			const unsigned char cb = static_cast<unsigned char>(b[i]);
+			const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+			const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+			if (la != lb)
+				return false;
+		}
+		return true;
+	};
+	const std::string_view code = trimAscii(frame.code);
+	if (code.empty())
+		return false;
+	for (const auto& m : frame.members)
+	{
+		if (m.isMe)
+			continue;
+		if (eqAsciiNoCase(trimAscii(m.name), code))
+			return false;
+	}
+	return true;
+}
+
+float GetLastRenderedAlpha() noexcept
+{
+	return g_lastRect.alpha;
+}
+
 void EnsureClipboardInstalled() noexcept
 {
 	if (!ImGui::GetCurrentContext())
@@ -1646,6 +1796,13 @@ void Display(const FrameInput& f)
 		g_shown.store(false, std::memory_order_release);
 		g_lastRect = {};
 		g_activate.store(false, std::memory_order_release);
+		g_forceOpenReq.store(0, std::memory_order_release);
+		if (s.hasForceOverride)
+		{
+			s.applied.collapsed = s.userCollapsed;
+			s.hasForceOverride = false;
+			s.restoreCollapsedOnActive = true;
+		}
 		StopTyping(f);
 		return;
 	}
@@ -1663,6 +1820,15 @@ void Display(const FrameInput& f)
 		g_shown.store(false, std::memory_order_release);
 		g_lastRect = {};
 		g_activate.store(false, std::memory_order_release);
+		// Discard any session-teardown SetForceOpen(false) queued when leaving a match/room
+		// so it never leaks into the next active session and forces chat minimized.
+		g_forceOpenReq.store(0, std::memory_order_release);
+		if (s.hasForceOverride)
+		{
+			s.applied.collapsed = s.userCollapsed;
+			s.hasForceOverride = false;
+			s.restoreCollapsedOnActive = true;
+		}
 		StopTyping(f);
 		if (s.peek)
 		{
@@ -1685,6 +1851,12 @@ void Display(const FrameInput& f)
 	if (f.groupNumber != s.groupNumber)
 	{
 		s.groupNumber = f.groupNumber;
+		if (s.hasForceOverride)
+		{
+			s.applied.collapsed = s.userCollapsed;
+			s.hasForceOverride = false;
+			s.restoreCollapsedOnActive = true;
+		}
 		s.collapse = ignoredAll;
 		s.expand = !ignoredAll && s.autoCollapsed && !f.onStageSelect;
 	}
@@ -1749,47 +1921,82 @@ void Display(const FrameInput& f)
 
 	const ImGuiIO& io = ImGui::GetIO();
 	ImGuiWindow* const existingWin = ImGui::FindWindowByName(kWindowId);
-	const bool userToggled = (existingWin != nullptr && existingWin->WantCollapseToggle);
+	if (!s.placed && existingWin != nullptr)
+		existingWin->WantCollapseToggle = false;
+	const bool userToggled = (s.placed && existingWin != nullptr && existingWin->WantCollapseToggle);
 	bool collapsed = existingWin && (existingWin->Collapsed != existingWin->WantCollapseToggle);
 	if (userToggled)
 	{
 		s.peek = false;
 		s.autoCollapsed = false;
 		s.stageSelectAutoCollapsed = false;
+		s.hasForceOverride = false;
+		s.restoreCollapsedOnActive = false;
 		// ImGui 1.89.5 applies SetNextWindowCollapsed BEFORE processing WantCollapseToggle
 		// inside Begin(), without clearing WantCollapseToggle in SetWindowCollapsed().
 		// Consume WantCollapseToggle here now that `collapsed` has incorporated it, so
 		// Begin() does not double-toggle window->Collapsed right back to its previous state.
 		existingWin->WantCollapseToggle = false;
 		// Persist user's explicit collapse/expand choice immediately for the rest of the session
-		// (and to chat-ui.ini when configured) so matches/CSS transitions never pop it back open.
+		// (and to chat-ui.ini when configured) so matches/CSS transitions honor it faithfully.
+		s.userCollapsed = collapsed;
 		s.applied.collapsed = collapsed;
-		SaveGeometry(s.applied, io.DisplaySize);
+		SaveGeometry(s.applied, s.customPos, io.DisplaySize);
 	}
 
-	const bool anchorCssBottomRight = ShouldAnchorCssBottomRight(f);
+	const float topClrNow = f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx);
 	bool place = false;
 	if (!s.placed || io.DisplaySize.x != s.display.x || io.DisplaySize.y != s.display.y)
 	{
+		const bool wasPlaced = s.placed;
 		s.display = io.DisplaySize;
-		const auto loaded = LoadGeometry(io.DisplaySize);
-		s.customPos = loaded.has_value();
-		s.applied = ClampGeometry(loaded.value_or(DefaultGeometry(f, fontPx)), f, fontPx);
+		const auto loaded = LoadGeometry(io.DisplaySize, f, fontPx);
+		if (loaded.has_value())
+		{
+			s.customPos = loaded->customPos;
+			s.applied = loaded->geom;
+			s.userCollapsed = s.applied.collapsed;
+			s.hasForceOverride = false;
+			if (loaded->needsMigrationSave)
+				SaveGeometry(s.applied, s.customPos, io.DisplaySize);
+		}
+		else
+		{
+			Geometry def = DefaultGeometry(f, fontPx);
+			if (wasPlaced)
+				def.collapsed = s.applied.collapsed;
+			else
+				s.userCollapsed = def.collapsed;
+			s.customPos = false;
+			s.applied = def;
+		}
 		collapsed = (s.applied.collapsed || s.autoCollapsed) && !s.peek;
-		s.lastCssAnchor = anchorCssBottomRight;
+		s.restoreCollapsedOnActive = false;
 		s.placed = true;
 		place = true;
 	}
-	else if (s.lastCssAnchor != anchorCssBottomRight)
+	else if (!s.customPos &&
+	         (std::abs(f.safeX - s.lastSafeX) > 0.5f || std::abs(f.safeY - s.lastSafeY) > 0.5f ||
+	          std::abs(f.safeW - s.lastSafeW) > 0.5f || std::abs(f.safeH - s.lastSafeH) > 0.5f ||
+	          std::abs(topClrNow - s.lastTopClr) > 0.5f || std::abs(f.scale - s.lastScale) > 0.01f))
 	{
-		s.lastCssAnchor = anchorCssBottomRight;
-		if (!s.customPos)
-		{
-			Geometry def = DefaultGeometry(f, fontPx);
-			def.collapsed = s.applied.collapsed;
-			s.applied = def;
-			place = true;
-		}
+		Geometry def = DefaultGeometry(f, fontPx);
+		def.collapsed = s.applied.collapsed;
+		s.applied = def;
+		place = true;
+	}
+	s.lastSafeX = f.safeX;
+	s.lastSafeY = f.safeY;
+	s.lastSafeW = f.safeW;
+	s.lastSafeH = f.safeH;
+	s.lastTopClr = topClrNow;
+	s.lastScale = f.scale;
+
+	if (s.restoreCollapsedOnActive)
+	{
+		collapsed = (s.applied.collapsed || s.autoCollapsed) && !s.peek;
+		s.restoreCollapsedOnActive = false;
+		place = true;
 	}
 	if (s.foldBack)
 	{
@@ -1814,7 +2021,9 @@ void Display(const FrameInput& f)
 		collapsed = (forceReq < 0);
 		s.peek = false;
 		s.autoCollapsed = false;
+		s.stageSelectAutoCollapsed = false;
 		s.applied.collapsed = collapsed;
+		s.hasForceOverride = true;
 		place = true;
 	}
 	if (g_activate.exchange(false, std::memory_order_acq_rel))
@@ -1832,36 +2041,69 @@ void Display(const FrameInput& f)
 	const std::string title = MakeTitle(unread);
 	if (existingWin != nullptr)
 		existingWin->FontWindowScale = 1.0f;
+
+	// On Online CSS (Vanilla & 4xM), Smash 4's native "(B) Go Back (Hold)" button starts at
+	// y = 0.0306 * safeH (22px at 720p, 33px at 1080p, 66px at 4K). Keep the collapsed top-left
+	// "> Chat (T)" pill cleanly inside the top sky strip strictly above "(B) Go Back (Hold)"
+	// (0.0px overlap at every resolution & Windows DPI) while leaving expanded Chat & in-match
+	// sizing untouched.
+	const bool compactCssTopStrip = collapsed && f.onCss && !f.onStageSelect && !f.inMatch &&
+	                                f.topOffsetPx <= 0.0f && f.topLeftBoxRightPx <= 0.0f;
+	float pillFontPx = effFontPx;
+	float pillFramePadX = std::round(6.0f * f.scale);
+	float pillFramePadY = std::round(4.0f * f.scale);
+	float pillTopPad = std::round(8.0f * f.scale);
+	if (compactCssTopStrip)
+	{
+		pillTopPad = std::max(1.0f, std::floor(f.safeH * 0.0028f));
+		const float cssMaxBottom = f.safeY + std::floor(f.safeH * 0.0285f);
+		const float maxPillH = std::max(13.0f, cssMaxBottom - (f.safeY + pillTopPad));
+		const float minPadY = (maxPillH >= 16.0f) ? 2.0f : 1.0f;
+		if (pillFontPx + 2.0f * pillFramePadY > maxPillH)
+		{
+			const float spare = maxPillH - pillFontPx;
+			if (spare >= 2.0f * minPadY)
+			{
+				pillFramePadY = std::floor(spare * 0.5f);
+			}
+			else
+			{
+				pillFramePadY = minPadY;
+				pillFontPx = std::max(10.0f, std::floor(maxPillH - 2.0f * pillFramePadY));
+			}
+			pillFramePadX = std::min(pillFramePadX, std::max(4.0f, std::round(pillFontPx * 0.40f)));
+		}
+		if (chatFont && chatFont->FontSize > 0.0f && pillFontPx < effFontPx - 0.1f)
+		{
+			const float ioScale = std::max(0.01f, ImGui::GetIO().FontGlobalScale);
+			const float compactScale = std::clamp(pillFontPx / (chatFont->FontSize * ioScale), 0.30f, 3.0f);
+			ImGui::PopFont();
+			chatFont->Scale = compactScale;
+			ImGui::PushFont(chatFont);
+			pillFontPx = std::max(1.0f, ioScale * chatFont->FontSize * chatFont->Scale);
+		}
+	}
+
 	ImGui::SetNextWindowCollapsed(collapsed, ImGuiCond_Always);
 	if (collapsed)
 	{
 		const ImGuiStyle& style = ImGui::GetStyle();
 		const float pad = std::round(8.0f * f.scale);
-		const float framePadX = std::round(6.0f * f.scale);
-		const float framePadY = anchorCssBottomRight ? std::round(2.0f * f.scale) : std::round(4.0f * f.scale);
 		const float titleTextW = chatFont
-			? chatFont->CalcTextSizeA(effFontPx, FLT_MAX, 0.0f, title.c_str()).x
+			? chatFont->CalcTextSizeA(pillFontPx, FLT_MAX, 0.0f, title.c_str()).x
 			: ImGui::CalcTextSize(title.c_str()).x;
-		const float rawW = 3.0f * framePadX + effFontPx + style.ItemInnerSpacing.x +
-		                   titleTextW + 4.0f * f.scale;
+		const float rawW = 3.0f * pillFramePadX + pillFontPx + style.ItemInnerSpacing.x +
+		                   titleTextW + 4.0f * std::min(f.scale, compactCssTopStrip ? 1.0f : f.scale);
 		const float maxPillW = std::max(40.0f, f.safeW - 2.0f * pad);
 		const float w = std::min(std::ceil(rawW), maxPillW);
-		const float pillH = effFontPx + 2.0f * framePadY;
-		// Reserve 5.5% right margin on CSS so collapsed "> Chat (T)" stays completely left of
-		// Slot 4's native bottom-right corner icon (~0.952*W..0.988*W) and cleanly below Slot 4's nameplate.
-		const float cssRightPad = std::max(pad, std::round(f.safeW * 0.055f));
-		const float cssBottomPad = std::round(2.0f * f.scale);
-		const bool sitBesidePing = (!f.onStageSelect && !anchorCssBottomRight && f.topLeftBoxRightPx > 0.0f);
+		const float pillH = pillFontPx + 2.0f * pillFramePadY;
+		const bool sitBesidePing = (!f.onStageSelect && f.topLeftBoxRightPx > 0.0f);
 		const float pillX = f.onStageSelect
 			? std::round(std::max(f.safeX, f.safeX + f.safeW - pad - w))
-			: (anchorCssBottomRight
-				? std::round(std::max(f.safeX, f.safeX + f.safeW - cssRightPad - w))
-				: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + pad)));
-		const float pillY = anchorCssBottomRight
-			? std::round(std::max(f.safeY, f.safeY + f.safeH - cssBottomPad - pillH))
-			: (sitBesidePing
-				? std::round(f.safeY + pad)
-				: std::round(f.safeY + pad + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx))));
+			: (sitBesidePing ? std::round(f.topLeftBoxRightPx + pad) : std::round(f.safeX + pad));
+		const float pillY = sitBesidePing
+			? std::round(f.safeY + pad)
+			: std::round(f.safeY + (compactCssTopStrip ? pillTopPad : pad) + topClrNow);
 		const float fitW = sitBesidePing
 			? std::min(w, std::max(40.0f, (f.safeX + f.safeW - pad) - pillX))
 			: w;
@@ -1870,9 +2112,9 @@ void Display(const FrameInput& f)
 	}
 	else
 	{
-		const float topPad = (!f.onStageSelect && f.topOffsetPx > 0.0f) ? std::round(8.0f * f.scale) : 0.0f;
-		const float minY = f.safeY + topPad + (f.onStageSelect ? 0.0f : std::max(0.0f, f.topOffsetPx));
-		const bool needsTopOffsetClamp = (!f.onStageSelect && f.topOffsetPx > 0.0f &&
+		const float topPad = (topClrNow > 0.0f) ? std::round(8.0f * f.scale) : 0.0f;
+		const float minY = f.safeY + topPad + topClrNow;
+		const bool needsTopOffsetClamp = (topClrNow > 0.0f &&
 			((existingWin && existingWin->Pos.y < minY - 0.5f) || s.applied.pos.y < minY - 0.5f));
 		if (place || s.drawnCollapsed || needsTopOffsetClamp)
 		{
@@ -1885,13 +2127,20 @@ void Display(const FrameInput& f)
 			ImVec2(std::max(10.0f * fontPx, f.safeW), std::max(6.0f * fontPx, f.safeH)));
 	}
 
-	const uint64_t lastMsgMs = (f.lastMessageMs > 0u) ? f.lastMessageMs : now;
-	const bool faded = f.inMatch && !collapsed && !s.wasTyping && !s.hovered && !s.interacting &&
-	                   (now >= lastMsgMs && (now - lastMsgMs) >= kFadeAfterMs) &&
-	                   !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
-	if (faded)
-		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, kFadedAlpha);
-	ImGui::SetNextWindowBgAlpha(f.inMatch ? 0.55f : 0.85f);
+	// During active matches (even when userCollapsed == false), cleanly fade out an empty or
+	// idle (>kFadeAfterMs) chat panel or whenever GAME!/match-end banner is active so an empty
+	// dark box never obstructs combat or GAME!; snaps right back on T press or incoming message.
+	const bool inMatchNoMessages = f.lines.empty() && (f.lastMessageMs == 0u);
+	const bool inMatchIdleTimedOut = (f.lastMessageMs > 0u) && (now >= f.lastMessageMs) &&
+	                                 ((now - f.lastMessageMs) >= kFadeAfterMs);
+	const bool matchIdleHide = f.inMatch && !collapsed && !s.wasTyping && !s.focusInput &&
+	                           !s.hovered && !s.interacting && !s.peek &&
+	                           !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
+	                           (f.matchEnding || inMatchNoMessages || inMatchIdleTimedOut);
+	g_lastRect.alpha = matchIdleHide ? 0.0f : 1.0f;
+	if (matchIdleHide)
+		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
+	ImGui::SetNextWindowBgAlpha(matchIdleHide ? 0.0f : (f.inMatch ? 0.55f : 0.85f));
 
 	// Crisp BrawlOnline dark charcoal ImGui styling scoped strictly to the Chat window.
 	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.067f, 0.071f, 0.090f, 1.0f));
@@ -1906,17 +2155,23 @@ void Display(const FrameInput& f)
 	ImGui::PushStyleColor(ImGuiCol_Text, collapsed
 		? ImVec4(0.96f, 0.97f, 1.0f, 1.0f)
 		: ImVec4(0.92f, 0.93f, 0.96f, 1.0f));
+	// High-contrast placeholder text (>= 4.5:1 AA on dark charcoal FrameBg).
+	ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImVec4(0.78f, 0.82f, 0.88f, 1.0f));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, std::round((collapsed ? 4.0f : 6.0f) * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * f.scale));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(8.0f * f.scale), std::round(6.0f * f.scale)));
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(6.0f * f.scale), (collapsed && anchorCssBottomRight) ? std::round(2.0f * f.scale) : std::round(4.0f * f.scale)));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+		compactCssTopStrip
+			? ImVec2(pillFramePadX, pillFramePadY)
+			: ImVec2(std::round(6.0f * f.scale), std::round(4.0f * f.scale)));
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(std::round(8.0f * f.scale), std::round(4.0f * f.scale)));
 
 	const ImGuiWindowFlags flags =
 		ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
 		ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoNav |
-		(collapsed ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags_None);
+		(collapsed ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags_None) |
+		(matchIdleHide ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None);
 
 	bool typing = false;
 	const bool open = ImGui::Begin(fmt::format("{}{}", title, kWindowId).c_str(), nullptr, flags);
@@ -2082,8 +2337,10 @@ void Display(const FrameInput& f)
 	g_lastRect.y1 = winPosNow.y + (nowCollapsed ? ImGui::GetFrameHeight() : winSizeNow.y);
 	if (!s.autoCollapsed && !s.peek && nowCollapsed != s.applied.collapsed)
 	{
+		s.userCollapsed = nowCollapsed;
 		s.applied.collapsed = nowCollapsed;
-		SaveGeometry(s.applied, io.DisplaySize);
+		s.hasForceOverride = false;
+		SaveGeometry(s.applied, s.customPos, io.DisplaySize);
 	}
 	nowGeom.collapsed = s.applied.collapsed;
 	s.drawnCollapsed = nowCollapsed;
@@ -2100,18 +2357,22 @@ void Display(const FrameInput& f)
 	else if (s.interacting)
 	{
 		s.interacting = false;
-		if (Differs(nowGeom, s.applied))
+		const Geometry displayedRef = ClampGeometry(s.applied, f, fontPx);
+		if (!nowCollapsed && Differs(nowGeom, displayedRef))
 		{
 			s.customPos = true;
-			s.applied = nowGeom;
-			SaveGeometry(nowGeom, io.DisplaySize);
+			s.applied.pos = nowGeom.pos;
+			s.applied.size = nowGeom.size;
+			Geometry toSave = s.applied;
+			toSave.collapsed = s.hasForceOverride ? s.userCollapsed : s.applied.collapsed;
+			SaveGeometry(toSave, true, io.DisplaySize);
 		}
 	}
 
 	ImGui::End();
 	ImGui::PopStyleVar(6);
-	ImGui::PopStyleColor(8);
-	if (faded)
+	ImGui::PopStyleColor(9);
+	if (matchIdleHide)
 		ImGui::PopStyleVar();
 	ImGui::PopFont();
 	if (fontScaleRestore.font)

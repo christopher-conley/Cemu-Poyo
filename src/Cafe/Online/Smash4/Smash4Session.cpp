@@ -111,6 +111,24 @@ namespace Smash4Online::Detail
 #endif
 		}
 
+		void FillDigestSummaryFromTransportSnapshot(
+			const ForGloryOnline::CoreBackend::TransportDesyncSnapshot& snap,
+			Rollback::DesyncDigestV2Summary& out) noexcept
+		{
+			out = Rollback::DesyncDigestV2Summary{};
+			out.frame = snap.localDigestFrame;
+			out.rngCrc = snap.localRngCrc;
+			out.globalCrc = snap.localGlobalCrc;
+			out.fighterCrcs = snap.localFighterCrcs;
+			out.f0Crc = snap.localFighterCrcs[0];
+			out.f1Crc = snap.localFighterCrcs[1];
+			out.fighterSubCrc16 = snap.localFighterSubCrc16;
+			out.slotCount = std::clamp<uint8_t>(snap.localSlotCount, 2u, 8u);
+			out.hasExtendedSlots = true;
+			out.hasSubFields = snap.hasLocalFighterSubFields;
+			out.valid = true;
+		}
+
 		void WriteDesyncReportSidecarForActiveMatch(bool isEnrichmentUpdate) noexcept
 		{
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -190,45 +208,42 @@ namespace Smash4Online::Detail
 				targetFrame = snap.desyncFrame;
 
 			Rollback::DesyncDigestV2Summary localDig{};
-			bool hasLocalSummary = LookupLocalCrossplayDigest(targetFrame, localDig);
-			if (!hasLocalSummary && hasSnap && snap.hasLocalDigest)
+			bool hasLocalSummary = false;
+			if (hasSnap && snap.hasLocalDigest)
 			{
-				localDig.frame = snap.localDigestFrame;
-				localDig.rngCrc = snap.localRngCrc;
-				localDig.globalCrc = snap.localGlobalCrc;
-				localDig.f0Crc = snap.localFighterCrcs[0];
-				localDig.f1Crc = snap.localFighterCrcs[1];
-				localDig.valid = true;
+				FillDigestSummaryFromTransportSnapshot(snap, localDig);
 				hasLocalSummary = true;
 			}
+			else
+			{
+				hasLocalSummary = LookupLocalCrossplayDigest(targetFrame, localDig);
+			}
+
+			int32_t targetPeerSlot = (hasSnap && snap.hasDesyncInfo) ? snap.peerSlot : -1;
+			if (targetPeerSlot < 0)
+				(void)Rollback::GetLastWiiuNetDesyncPeerSlot(targetPeerSlot);
 
 			Rollback::DesyncDigestV2Summary remoteDig{};
-			const bool hasRemoteSummary = Rollback::GetLastWiiuNetRemoteDesyncDigest(remoteDig);
-			if (hasRemoteSummary && !hasLocalSummary)
+			const bool hasRemoteSummary = (targetPeerSlot >= 0)
+				? Rollback::GetLastWiiuNetRemoteDesyncDigestForPeer(targetPeerSlot, remoteDig)
+				: Rollback::GetLastWiiuNetRemoteDesyncDigest(remoteDig);
+			if (hasRemoteSummary && (!hasLocalSummary || localDig.frame != remoteDig.frame))
 			{
-				if (LookupLocalCrossplayDigest(remoteDig.frame, localDig))
+				ForGloryOnline::CoreBackend::TransportDesyncSnapshot remSnap{};
+				if (ForGloryOnline::CoreBackend::CaptureTransportDesyncSnapshot(remoteDig.frame, remSnap) &&
+				    remSnap.hasLocalDigest)
+				{
+					snap = remSnap;
+					FillDigestSummaryFromTransportSnapshot(remSnap, localDig);
+					hasLocalSummary = true;
+				}
+				else if (LookupLocalCrossplayDigest(remoteDig.frame, localDig))
 				{
 					hasLocalSummary = true;
 				}
-				else
-				{
-					ForGloryOnline::CoreBackend::TransportDesyncSnapshot remSnap{};
-					if (ForGloryOnline::CoreBackend::CaptureTransportDesyncSnapshot(remoteDig.frame, remSnap) &&
-					    remSnap.hasLocalDigest)
-					{
-						snap = remSnap;
-						localDig.frame = remSnap.localDigestFrame;
-						localDig.rngCrc = remSnap.localRngCrc;
-						localDig.globalCrc = remSnap.localGlobalCrc;
-						localDig.f0Crc = remSnap.localFighterCrcs[0];
-						localDig.f1Crc = remSnap.localFighterCrcs[1];
-						localDig.valid = true;
-						hasLocalSummary = true;
-					}
-				}
 			}
 
-			if (!hasDigestMask && hasLocalSummary && hasRemoteSummary)
+			if (!hasDigestMask && hasLocalSummary && hasRemoteSummary && localDig.frame == remoteDig.frame)
 			{
 				hasDigestMask = true;
 				digestMaskNow = Rollback::ComputeCrossplayDigestMismatchMask(localDig, remoteDig);
@@ -387,6 +402,7 @@ namespace Smash4Online::Detail
 				payload.localDigest.hasGameplayCrc = true;
 				payload.localDigest.gameplayCrc = snap.localDigestGameplayCrc;
 				payload.localDigest.hasSubDigests = true;
+				payload.localDigest.hasExtendedSlots = true;
 				payload.localDigest.rngCrc = snap.localRngCrc;
 				payload.localDigest.globalCrc = snap.localGlobalCrc;
 				payload.localDigest.fighterCrcs = snap.localFighterCrcs;
@@ -398,21 +414,46 @@ namespace Smash4Online::Detail
 				payload.localDigest.available = true;
 				payload.localDigest.frame = localDig.frame;
 				payload.localDigest.hasSubDigests = true;
+				payload.localDigest.hasExtendedSlots = localDig.hasExtendedSlots;
 				payload.localDigest.rngCrc = localDig.rngCrc;
 				payload.localDigest.globalCrc = localDig.globalCrc;
+				payload.localDigest.fighterCrcs = localDig.fighterCrcs;
 				payload.localDigest.fighterCrcs[0] = localDig.f0Crc;
 				payload.localDigest.fighterCrcs[1] = localDig.f1Crc;
+				payload.localDigest.slotCount = localDig.slotCount;
 			}
 
 			if (hasRemoteSummary)
 			{
 				payload.remoteDigest.available = true;
 				payload.remoteDigest.frame = remoteDig.frame;
+				if (remoteDig.peerSlot >= 0)
+					payload.remoteDigest.peerSlot = remoteDig.peerSlot;
 				payload.remoteDigest.hasSubDigests = true;
+				payload.remoteDigest.hasExtendedSlots = remoteDig.hasExtendedSlots;
 				payload.remoteDigest.rngCrc = remoteDig.rngCrc;
 				payload.remoteDigest.globalCrc = remoteDig.globalCrc;
+				payload.remoteDigest.fighterCrcs = remoteDig.fighterCrcs;
 				payload.remoteDigest.fighterCrcs[0] = remoteDig.f0Crc;
 				payload.remoteDigest.fighterCrcs[1] = remoteDig.f1Crc;
+				payload.remoteDigest.slotCount = remoteDig.slotCount;
+			}
+
+			if (hasLocalSummary && hasRemoteSummary && localDig.frame == remoteDig.frame &&
+			    localDig.hasSubFields && remoteDig.hasSubFields)
+			{
+				payload.fighterSubFieldDiffs.clear();
+				const uint32_t effMask = hasDigestMask
+					? digestMaskNow
+					: Rollback::ComputeCrossplayDigestMismatchMask(localDig, remoteDig);
+				for (uint8_t s = 0u; s < 8u; ++s)
+				{
+					if ((effMask & (1u << (static_cast<uint32_t>(s) + 2u))) == 0u)
+						continue;
+					const uint8_t sm = Rollback::ComputeFighterSubFieldMismatchMask(localDig, remoteDig, s);
+					if (sm != 0u)
+						payload.fighterSubFieldDiffs.push_back({ static_cast<int32_t>(s), sm });
+				}
 			}
 
 			if (hasDigestMask)
@@ -502,7 +543,17 @@ namespace Smash4Online::Detail
 					++cnt;
 			}
 			activePlayers = std::max(2, cnt);
-			desyncDetected = g_desyncDetectedInGame || (netHud.desyncs > 0u);
+			int32_t postKoDesyncCheckFrame = static_cast<int32_t>(std::min<uint64_t>(netHud.simFrame, 10000000u));
+#if defined(ENABLE_4GLORY_PLUGIN)
+			{
+				int32_t wiiuFrameCheck = -1;
+				if (IsForGloryMode() && Rollback::GetLastWiiuNetDesyncFrame(wiiuFrameCheck) && wiiuFrameCheck >= 0)
+					postKoDesyncCheckFrame = wiiuFrameCheck;
+			}
+#endif
+			const bool rawNetDesync = (netHud.desyncs > 0u) &&
+				!IsMatchEndPostKoDesyncSuppressedLocked(postKoDesyncCheckFrame);
+			desyncDetected = g_desyncDetectedInGame || rawNetDesync;
 			peerDisconnected = g_peerDisconnectedLatched || netHud.peerDisconnected;
 			localLrasAbort = g_abortingToCss.load(std::memory_order_acquire) ||
 			                 g_pendingLrasAbort.load(std::memory_order_acquire);
@@ -529,13 +580,32 @@ namespace Smash4Online::Detail
 			}
 			if (!hasDigestMask)
 			{
+				int32_t desyncPeer = -1;
+				(void)Rollback::GetLastWiiuNetDesyncPeerSlot(desyncPeer);
 				Rollback::DesyncDigestV2Summary localDig{};
 				Rollback::DesyncDigestV2Summary remoteDig{};
-				if (Rollback::GetLastWiiuNetRemoteDesyncDigest(remoteDig) &&
-				    LookupLocalCrossplayDigest(remoteDig.frame, localDig))
+				const bool haveRemote = (desyncPeer >= 0)
+					? Rollback::GetLastWiiuNetRemoteDesyncDigestForPeer(desyncPeer, remoteDig)
+					: Rollback::GetLastWiiuNetRemoteDesyncDigest(remoteDig);
+				if (haveRemote)
 				{
-					hasDigestMask = true;
-					digestMaskNow = Rollback::ComputeCrossplayDigestMismatchMask(localDig, remoteDig);
+					bool haveLocal = false;
+					ForGloryOnline::CoreBackend::TransportDesyncSnapshot snap{};
+					if (ForGloryOnline::CoreBackend::CaptureTransportDesyncSnapshot(remoteDig.frame, snap) &&
+					    snap.hasLocalDigest)
+					{
+						FillDigestSummaryFromTransportSnapshot(snap, localDig);
+						haveLocal = true;
+					}
+					else
+					{
+						haveLocal = LookupLocalCrossplayDigest(remoteDig.frame, localDig);
+					}
+					if (haveLocal && localDig.frame == remoteDig.frame)
+					{
+						hasDigestMask = true;
+						digestMaskNow = Rollback::ComputeCrossplayDigestMismatchMask(localDig, remoteDig);
+					}
 				}
 			}
 		}
@@ -1352,6 +1422,9 @@ namespace Smash4Online
 				CanRouteOnlineCssInput(curPhase, g_onlineCssSession, g_onCssLive, g_inMeleeScene.load(std::memory_order_acquire));
 			out.inRoomMode = g_inRoomSessionMode;
 			out.inPracticeQueue = g_inPracticeQueue.load(std::memory_order_acquire);
+			out.practiceCancelHoldProgress = out.inPracticeQueue
+				? ComputePracticeCancelHoldProgress(g_practiceCancelHoldFrames.load(std::memory_order_acquire))
+				: 0.0f;
 			out.cssLocked = g_onlineCssLock || (out.state == State::Searching) || g_roomLocalReady || g_pairedCssLocalReady;
 			out.localCoinPlaced = g_localCoinPlaced;
 			out.localFighterId = g_localLiveFighterId;
@@ -2001,6 +2074,8 @@ namespace Smash4Online
 					out.inMatchNet,
 					out.state == State::InMatchRollback && out.matchHudPlayerCount > 0u);
 				out.chatActive = chatSessionOpen;
+				out.matchEnding = g_matchEndedSeen ||
+				                  IsCurrentGameResultDecided(g_activeGameNumber, g_recordedResultForGame);
 				g_chatHasLinesOrActive.store(chatSessionOpen && (cv.active || !cv.recentLines.empty()), std::memory_order_release);
 				if (chatSessionOpen)
 				{
@@ -3538,6 +3613,7 @@ namespace Smash4Online
 			(void)RestoreRememberedNameTagToCssSlot(0);
 			g_btn08Widget.store(0u, std::memory_order_release);
 			g_inPracticeQueue.store(false, std::memory_order_release);
+			g_practiceCancelHoldFrames.store(0, std::memory_order_release);
 			UpdateOnlineCssMsbtOverrides();
 			cemuLog_log(LogType::Force, "[Smash4Online] Exited PracticeScene waiting room -> restored native CSS coin-in-hand (remembered fid={}, cid={})",
 				static_cast<unsigned>(rememberedFid), static_cast<unsigned>(rememberedCid));
@@ -3718,7 +3794,10 @@ namespace Smash4Online
 					if (!MaybePromptMaintenanceIfBlocked(false) && !MaybePromptUpdateRequiredIfBlocked(false))
 						QueueNativePopup(0u, rejectMsg, 0u, NativePopupPurpose::OnlineMenuNotice);
 					if (onCss)
+					{
+						g_returnToOnlineMenuOnExit.store(true, std::memory_order_release);
 						g_pendingReplaceSceneNameVa.store(0x100CCAE0u, std::memory_order_release); // MenuButtonSequenceScene
+					}
 				}
 			}
 			// Guard against SM4M QueueAck rejection, watchdog timeout (including empty errorMessage),
@@ -3890,6 +3969,7 @@ namespace Smash4Online
 				}
 				ClearOnlineCssMsbtOverrides();
 				RestoreOfflineRulesIfSaved();
+				ClearBootJoinCurtain();
 				CloseS4pgSocket();
 				CloseS4cpSocket();
 				g_btn08Widget.store(0u, std::memory_order_release);
@@ -4016,6 +4096,7 @@ namespace Smash4Online
 					}
 					BumpFilterSnapEpoch();
 					UpdateOnlineCssMsbtOverrides();
+					SaveOfflineRulesIfNeeded();
 					WriteBE32(kVaGlobalModeId, 0x01u);
 					const char* lbl = "Entering Online CSS...";
 					if (reenterMode == BrawlOnlineCore::SearchMode::Unranked) lbl = "Entering Unranked CSS...";
@@ -4159,6 +4240,7 @@ namespace Smash4Online
 						g_inRoomSessionMode = true;
 						g_codePrompt = CodePromptKind::None;
 					}
+					SaveOfflineRulesIfNeeded();
 					WriteBE32(kVaGlobalModeId, 0x01u);
 					ArmPendingOnlineCssReplace(kVaMeleeLocalSeqSceneName);
 				}
@@ -4292,6 +4374,7 @@ namespace Smash4Online
 						}
 						BumpFilterSnapEpoch();
 						UpdateOnlineCssMsbtOverrides();
+						SaveOfflineRulesIfNeeded();
 						WriteBE32(kVaGlobalModeId, 0x01u);
 						if (needCssRebuild)
 						{
@@ -4330,6 +4413,7 @@ namespace Smash4Online
 							g_inTwosPartyMode = false;
 							g_codePrompt = CodePromptKind::None;
 						}
+						SaveOfflineRulesIfNeeded();
 						WriteBE32(kVaGlobalModeId, 0x01u);
 						if (!onCss)
 						{
@@ -5126,18 +5210,20 @@ namespace Smash4Online
 				int32_t desyncDigestTargetFrame = -1;
 				{
 					std::lock_guard lk(g_mtx);
-					if (desyncNow && !g_desyncDetectedInGame)
+					int32_t latchedFrame = static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
+#if defined(ENABLE_4GLORY_PLUGIN)
+					int32_t wiiuFrame = -1;
+					if (IsForGloryMode() && Rollback::GetLastWiiuNetDesyncFrame(wiiuFrame) && wiiuFrame >= 0)
+						latchedFrame = wiiuFrame;
+#endif
+					const bool suppressPostKoDesync =
+						!testDesync && IsMatchEndPostKoDesyncSuppressedLocked(latchedFrame);
+					if (desyncNow && !suppressPostKoDesync && !g_desyncDetectedInGame)
 					{
 						g_desyncDetectedInGame = true;
 						desyncLatchedNow = true;
 						g_desyncCountdownFrames = 90;
 						++g_desyncRecoveryCount;
-						int32_t latchedFrame = static_cast<int32_t>(std::min<uint64_t>(Rollback::GetSimFrame(), 10000000u));
-#if defined(ENABLE_4GLORY_PLUGIN)
-						int32_t wiiuFrame = -1;
-						if (IsForGloryMode() && Rollback::GetLastWiiuNetDesyncFrame(wiiuFrame) && wiiuFrame >= 0)
-							latchedFrame = wiiuFrame;
-#endif
 						g_desyncTrack.hasDesyncFrame = true;
 						g_desyncTrack.desyncFrame = static_cast<uint32_t>(std::max<int32_t>(0, latchedFrame));
 						g_desyncTrack.diagSent = true;
@@ -5170,26 +5256,22 @@ namespace Smash4Online
 					if (sendDesyncDigestNow && desyncDigestTargetFrame >= 0)
 					{
 						Rollback::DesyncDigestV2Summary localDig{};
-						bool haveLocal = LookupLocalCrossplayDigest(desyncDigestTargetFrame, localDig);
-						if (!haveLocal)
+						bool haveLocal = false;
+						ForGloryOnline::CoreBackend::TransportDesyncSnapshot snap{};
+						if (ForGloryOnline::CoreBackend::CaptureTransportDesyncSnapshot(desyncDigestTargetFrame, snap) &&
+						    snap.hasLocalDigest)
 						{
-							ForGloryOnline::CoreBackend::TransportDesyncSnapshot snap{};
-							if (ForGloryOnline::CoreBackend::CaptureTransportDesyncSnapshot(desyncDigestTargetFrame, snap) &&
-							    snap.hasLocalDigest)
-							{
-								localDig.frame = snap.localDigestFrame;
-								localDig.rngCrc = snap.localRngCrc;
-								localDig.globalCrc = snap.localGlobalCrc;
-								localDig.f0Crc = snap.localFighterCrcs[0];
-								localDig.f1Crc = snap.localFighterCrcs[1];
-								localDig.valid = true;
-								haveLocal = true;
-							}
+							FillDigestSummaryFromTransportSnapshot(snap, localDig);
+							haveLocal = true;
+						}
+						else
+						{
+							haveLocal = LookupLocalCrossplayDigest(desyncDigestTargetFrame, localDig);
 						}
 						if (haveLocal)
 						{
-							std::array<uint8_t, Rollback::kDesyncDigestV2WireBytes> wire{};
-							if (Rollback::EncodeDesyncDigestV2Wire(localDig, wire))
+							std::array<uint8_t, Rollback::kDesyncDigestV3WireBytes> wire{};
+							if (Rollback::EncodeDesyncDigestV3Wire(localDig, wire))
 							{
 								(void)ForGloryOnline::CoreBackend::SendSetupAction(
 									Rollback::kSetupActionDesyncDigestV2, 0xFFu, wire.data(), wire.size(), 0u);
@@ -5200,27 +5282,28 @@ namespace Smash4Online
 					{
 						WriteDesyncReportSidecarForActiveMatch(/*isEnrichmentUpdate=*/false);
 					}
+					int32_t targetPeerSlot = -1;
+					(void)Rollback::GetLastWiiuNetDesyncPeerSlot(targetPeerSlot);
 					Rollback::DesyncDigestV2Summary remDig{};
 					Rollback::DesyncDigestV2Summary locDig{};
-					if (Rollback::GetLastWiiuNetRemoteDesyncDigest(remDig))
+					const bool haveRem = (targetPeerSlot >= 0)
+						? Rollback::GetLastWiiuNetRemoteDesyncDigestForPeer(targetPeerSlot, remDig)
+						: Rollback::GetLastWiiuNetRemoteDesyncDigest(remDig);
+					if (haveRem)
 					{
-						bool haveLoc = LookupLocalCrossplayDigest(remDig.frame, locDig);
-						if (!haveLoc)
+						bool haveLoc = false;
+						ForGloryOnline::CoreBackend::TransportDesyncSnapshot snap{};
+						if (ForGloryOnline::CoreBackend::CaptureTransportDesyncSnapshot(remDig.frame, snap) &&
+						    snap.hasLocalDigest)
 						{
-							ForGloryOnline::CoreBackend::TransportDesyncSnapshot snap{};
-							if (ForGloryOnline::CoreBackend::CaptureTransportDesyncSnapshot(remDig.frame, snap) &&
-							    snap.hasLocalDigest)
-							{
-								locDig.frame = snap.localDigestFrame;
-								locDig.rngCrc = snap.localRngCrc;
-								locDig.globalCrc = snap.localGlobalCrc;
-								locDig.f0Crc = snap.localFighterCrcs[0];
-								locDig.f1Crc = snap.localFighterCrcs[1];
-								locDig.valid = true;
-								haveLoc = true;
-							}
+							FillDigestSummaryFromTransportSnapshot(snap, locDig);
+							haveLoc = true;
 						}
-						if (haveLoc)
+						else
+						{
+							haveLoc = LookupLocalCrossplayDigest(remDig.frame, locDig);
+						}
+						if (haveLoc && locDig.frame == remDig.frame)
 						{
 							const uint32_t mask = Rollback::ComputeCrossplayDigestMismatchMask(locDig, remDig);
 							bool logDiff = false;
@@ -5235,11 +5318,48 @@ namespace Smash4Online
 							}
 							if (logDiff)
 							{
-								cemuLog_log(LogType::Force,
-									"[Smash4Online] Desync CrossplayDigestV2 diff at frame={}: mask=0x{:x} (rng={} glob={} f0={} f1={})",
-									remDig.frame, mask,
-									(mask & 1u) ? 1 : 0, (mask & 2u) ? 1 : 0,
-									(mask & 4u) ? 1 : 0, (mask & 8u) ? 1 : 0);
+								std::string subSuffix;
+								if (locDig.hasSubFields && remDig.hasSubFields)
+								{
+									std::string parts;
+									for (uint8_t s = 0u; s < 8u; ++s)
+									{
+										if ((mask & (1u << (static_cast<uint32_t>(s) + 2u))) == 0u)
+											continue;
+										const uint8_t sm = Rollback::ComputeFighterSubFieldMismatchMask(locDig, remDig, s);
+										const std::string flags = Rollback::FormatFighterSubFieldMismatchFlags(sm);
+										if (!flags.empty())
+										{
+											if (!parts.empty())
+												parts.push_back(' ');
+											parts += "f" + std::to_string(static_cast<unsigned>(s)) + ":" + flags;
+										}
+									}
+									if (!parts.empty())
+										subSuffix = " sub=[" + parts + "]";
+								}
+								if (locDig.hasExtendedSlots && remDig.hasExtendedSlots && (mask & 0x3F0u) != 0u)
+								{
+									cemuLog_log(LogType::Force,
+										"[Smash4Online] Desync CrossplayDigestV2 diff at frame={} peer={}: mask=0x{:x} (rng={} glob={} f0={} f1={} f2={} f3={} f4={} f5={} f6={} f7={}){}",
+										remDig.frame, remDig.peerSlot, mask,
+										(mask & 1u) ? 1 : 0, (mask & 2u) ? 1 : 0,
+										(mask & 4u) ? 1 : 0, (mask & 8u) ? 1 : 0,
+										(mask & 16u) ? 1 : 0, (mask & 32u) ? 1 : 0,
+										(mask & 64u) ? 1 : 0, (mask & 128u) ? 1 : 0,
+										(mask & 256u) ? 1 : 0, (mask & 512u) ? 1 : 0,
+										subSuffix);
+								}
+								else
+								{
+									cemuLog_log(LogType::Force,
+										"[Smash4Online] Desync CrossplayDigestV2 diff at frame={} peer={}: mask=0x{:x} (rng={} glob={} f0={} f1={} f2={} f3={}){}",
+										remDig.frame, remDig.peerSlot, mask,
+										(mask & 1u) ? 1 : 0, (mask & 2u) ? 1 : 0,
+										(mask & 4u) ? 1 : 0, (mask & 8u) ? 1 : 0,
+										(mask & 16u) ? 1 : 0, (mask & 32u) ? 1 : 0,
+										subSuffix);
+								}
 								WriteDesyncReportSidecarForActiveMatch(/*isEnrichmentUpdate=*/true);
 							}
 						}
@@ -5498,6 +5618,7 @@ namespace Smash4Online
 					nextGameNum, nextSetup.matchSeed, true);
 			}
 #endif
+			ArmMatchLaunchTransitionCurtain();
 			if (RestoreBaseSnapshotPreservingSaveData(coreIndex))
 			{
 				int launchLocalSlot = 0;
@@ -5583,6 +5704,10 @@ namespace Smash4Online
 				cemuLog_log(LogType::Force, "[Smash4Online] BaseSnapshot restored - armed guest LaunchMelee transition (stage={}, seed=0x{:016x})",
 					nextSetup.stageId, nextSetup.matchSeed);
 			}
+			else
+			{
+				ClearBootJoinCurtain();
+			}
 			return;
 		}
 
@@ -5617,6 +5742,9 @@ namespace Smash4Online
 				}
 				if (st == Rollback::PreMatchConnectState::Connecting)
 				{
+					// Fade stage-intro audio cleanly before blocking in the pre-match connect
+					// wait loop so 600-1444 ms waits never starve into dead-silence underruns.
+					Rollback::NotifyHostAudioTransitionFade();
 					bool rankedPreMatch = false;
 					{
 						std::lock_guard lk(g_mtx);
@@ -5930,6 +6058,9 @@ namespace Smash4Online
 		g_pendingEnterPractice.store(false, std::memory_order_release);
 		g_awaitingPracticeLaunch.store(false, std::memory_order_release);
 		g_inPracticeQueue.store(false, std::memory_order_release);
+		g_practiceCancelHoldFrames.store(0, std::memory_order_release);
+		g_returnToOnlineMenuOnExit.store(false, std::memory_order_release);
+		g_onlineMenuTransitionState.ResetAll();
 		g_practiceFighterActivated.store(false, std::memory_order_release);
 		g_pendingExitPracticeToCss.store(false, std::memory_order_release);
 		g_pendingOpenNativeRules.store(false, std::memory_order_release);

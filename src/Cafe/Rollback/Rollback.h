@@ -111,6 +111,7 @@ namespace Rollback
 	bool IsTestWaitingStart();
 	void PrepareShutdownBeforeTitleStop();
 	void ShutdownAll();
+	void NotifyHostAudioTransitionFade();
 
 	// Monotonic steady-clock anchor for opt-in Vulkan PresentHold pacing.
 	inline std::atomic<int64_t>& CurrentFrameDueNsStorage() noexcept

@@ -50,11 +50,18 @@ namespace ForGloryOnline::DesyncReport
 		bool hasGameplayCrc = false;
 		uint32_t gameplayCrc = 0u;
 		bool hasSubDigests = false;
+		bool hasExtendedSlots = false;
 		uint32_t rngCrc = 0u;
 		uint32_t globalCrc = 0u;
-		std::array<uint32_t, 4> fighterCrcs{};
+		std::array<uint32_t, 8> fighterCrcs{};
 		uint8_t slotCount = 0u;
 		uint8_t activeFighterMask = 0u;
+	};
+
+	struct FighterSubFieldDiffView
+	{
+		int32_t slot = 0;
+		uint8_t mask = 0u;
 	};
 
 	struct PlayerSidecarView
@@ -116,6 +123,7 @@ namespace ForGloryOnline::DesyncReport
 		uint32_t digestMismatchMask = 0u;
 		DigestSidecarView localDigest{};
 		DigestSidecarView remoteDigest{};
+		std::vector<FighterSubFieldDiffView> fighterSubFieldDiffs;
 
 		std::vector<PlayerSidecarView> players;
 		RollbackStatsView rollbackStats{};
@@ -137,6 +145,20 @@ namespace ForGloryOnline::DesyncReport
 		{
 			if ((mask & (1u << (slot + 2u))) != 0u)
 				flags.emplace_back("fighter" + std::to_string(slot));
+		}
+		return flags;
+	}
+
+	inline std::vector<std::string> DecodeFighterSubFieldMismatchFlags(uint8_t subMask)
+	{
+		static constexpr const char* kNames[8] = {
+			"damage", "ctrl", "posture", "status", "kinetic", "ground", "motion", "cancel"
+		};
+		std::vector<std::string> flags;
+		for (uint8_t k = 0u; k < 8u; ++k)
+		{
+			if ((subMask & static_cast<uint8_t>(1u << k)) != 0u)
+				flags.emplace_back(kNames[k]);
 		}
 		return flags;
 	}
@@ -308,16 +330,29 @@ namespace ForGloryOnline::DesyncReport
 				AppendJsonString(out, HexU32(d.fighterCrcs[1]));
 			else
 				out.append("null");
-			if (!isRemote && d.hasSubDigests)
+			if (d.hasSubDigests && (!isRemote || d.hasExtendedSlots))
 			{
 				out.append(",\"fighter2Crc\":");
 				AppendJsonString(out, HexU32(d.fighterCrcs[2]));
 				out.append(",\"fighter3Crc\":");
 				AppendJsonString(out, HexU32(d.fighterCrcs[3]));
-				out.append(",\"slotCount\":");
-				out.append(std::to_string(static_cast<unsigned>(d.slotCount)));
-				out.append(",\"activeFighterMask\":");
-				out.append(std::to_string(static_cast<unsigned>(d.activeFighterMask)));
+				if (d.slotCount > 4u)
+				{
+					for (size_t s = 4u; s < 8u; ++s)
+					{
+						out.append(",\"fighter");
+						out.append(std::to_string(s));
+						out.append("Crc\":");
+						AppendJsonString(out, HexU32(d.fighterCrcs[s]));
+					}
+				}
+				if (!isRemote)
+				{
+					out.append(",\"slotCount\":");
+					out.append(std::to_string(static_cast<unsigned>(d.slotCount)));
+					out.append(",\"activeFighterMask\":");
+					out.append(std::to_string(static_cast<unsigned>(d.activeFighterMask)));
+				}
 			}
 			out.push_back('}');
 		}
@@ -393,6 +428,33 @@ namespace ForGloryOnline::DesyncReport
 			AppendDigestObject(out, payload.localDigest, /*isRemote=*/false);
 			out.append(",\"remoteDigest\":");
 			AppendDigestObject(out, payload.remoteDigest, /*isRemote=*/true);
+
+			if (!payload.fighterSubFieldDiffs.empty())
+			{
+				out.append(",\"fighterSubFieldDiffs\":[");
+				const size_t diffCount = std::min<size_t>(payload.fighterSubFieldDiffs.size(), 8u);
+				for (size_t i = 0u; i < diffCount; ++i)
+				{
+					if (i > 0u)
+						out.push_back(',');
+					const auto& fd = payload.fighterSubFieldDiffs[i];
+					out.push_back('{');
+					out.append("\"slot\":");
+					out.append(std::to_string(std::clamp<int32_t>(fd.slot, 0, 7)));
+					out.append(",\"mask\":");
+					out.append(std::to_string(static_cast<unsigned>(fd.mask)));
+					out.append(",\"fields\":[");
+					const auto fnames = DecodeFighterSubFieldMismatchFlags(fd.mask);
+					for (size_t j = 0u; j < fnames.size(); ++j)
+					{
+						if (j > 0u)
+							out.push_back(',');
+						AppendJsonString(out, fnames[j]);
+					}
+					out.append("]}");
+				}
+				out.push_back(']');
+			}
 
 			out.append(",\"players\":[");
 			const size_t playerCount = std::min<size_t>(payload.players.size(), 8u);

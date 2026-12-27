@@ -1,5 +1,6 @@
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "wiiunet/wire_io.h"
 
 #include <algorithm>
@@ -219,20 +220,8 @@ namespace ForGloryOnline::CoreBackend
 
 		uint16_t MapVpadButtonsToSmash4Hpad(uint32_t vpadBits) noexcept
 		{
-			uint16_t h = 0u;
-			if (vpadBits & 0x8000u) h |= wiiunet::smash4::kBtnA;
-			if (vpadBits & 0x4000u) h |= wiiunet::smash4::kBtnB;
-			if (vpadBits & 0x2000u) h |= wiiunet::smash4::kBtnX;
-			if (vpadBits & 0x1000u) h |= wiiunet::smash4::kBtnY;
-			if (vpadBits & 0x0800u) h |= wiiunet::smash4::kBtnLeft;
-			if (vpadBits & 0x0400u) h |= wiiunet::smash4::kBtnRight;
-			if (vpadBits & 0x0200u) h |= wiiunet::smash4::kBtnUp;
-			if (vpadBits & 0x0100u) h |= wiiunet::smash4::kBtnDown;
-			if (vpadBits & 0x0008u) h |= wiiunet::smash4::kBtnStart;
-			if (vpadBits & 0x00C0u) h |= wiiunet::smash4::kBtnZ;
-			if (vpadBits & 0x0010u) h |= wiiunet::smash4::kBtnR;
-			if (vpadBits & 0x0020u) h |= wiiunet::smash4::kBtnL;
-			return h;
+			return Rollback::MapVpadButtonsToGcWithRouting(
+				vpadBits, Rollback::MappedShoulderRouting{});
 		}
 
 		std::string BytesToHexLower(const uint8_t* data, size_t n)
@@ -1136,6 +1125,25 @@ namespace ForGloryOnline::CoreBackend
 				return true;
 			}
 			return false;
+		}
+
+		bool MmUdpSocket::SendTtlRouterOpener(uint32_t dstIpv4Be, uint16_t dstPort, int ttl) noexcept
+		{
+			if (m_sock == wiiunet::udp::kBadSock || m_family != AF_INET)
+				return false;
+			if (dstIpv4Be == 0u || dstPort == 0u)
+				return false;
+			if (!wiiunet::is_valid_unicast_ipv4_addr(dstIpv4Be) ||
+			    wiiunet::is_loopback_ipv4_addr(dstIpv4Be) ||
+			    wiiunet::is_rfc1918_lan_ipv4_addr(dstIpv4Be))
+			{
+				return false;
+			}
+			sockaddr_in dst{};
+			dst.sin_family = AF_INET;
+			dst.sin_addr.s_addr = dstIpv4Be;
+			dst.sin_port = htons(dstPort);
+			return wiiunet::udp::send_ttl_router_opener(m_sock, dst, ttl);
 		}
 
 		bool MmUdpSocket::RecvDatagram(uint8_t* buf, size_t cap, size_t& outLen) noexcept

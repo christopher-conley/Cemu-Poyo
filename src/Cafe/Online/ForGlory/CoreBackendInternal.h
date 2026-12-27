@@ -47,7 +47,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 	inline constexpr const char* kDefaultMmHost = "mm.4glory.gg";
 	inline constexpr uint16_t kDefaultMmPort = 43113u;
 	inline constexpr const char* kDefaultAccountsUrl = "https://4glory.gg";
-	inline constexpr const char* kDefaultRegion = "us-east";
+	inline constexpr const char* kDefaultRegion = "auto";
 
 	// SM4M v1 presence wire constants (matches server/crates/common/src/sm4m.rs bit-for-bit).
 	inline constexpr uint8_t kMmMsgPresenceHeartbeat = 0x24u;
@@ -183,6 +183,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		// Fire-and-forget UDP send to the configured MM endpoint that reuses m_sock when open
 		// and otherwise uses an ephemeral socket so gameplay's shared UDP port is never disturbed.
 		bool SendFireAndForgetToConfiguredPeer(const uint8_t* data, size_t len) noexcept;
+		// Pre-close IP_TTL=2 router pinhole opener (BrawlOnline #325/#739): fires from m_sock
+		// before TakeCompletedMatch() closes it so local NAT opens toward WAN peers first.
+		bool SendTtlRouterOpener(uint32_t dstIpv4Be, uint16_t dstPort, int ttl = wiiunet::kRouterOpenerTtl) noexcept;
 		bool RecvDatagram(uint8_t* buf, size_t cap, size_t& outLen) noexcept;
 
 		uint32_t LocalIpv4Be() const noexcept { return m_localIpv4Be; }
@@ -470,7 +473,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		std::vector<BrawlOnlineCore::StageSetupAction> actions;
 		uint16_t decidedStage = 0xFFFFu;
 		std::chrono::steady_clock::time_point stepStartSteady{};
-		uint8_t stepTimeoutSeconds = 25u;
+		// Matches smash4_online::stage_strike::kDefaultTurnTimerMs (30s SSOT).
+		uint8_t stepTimeoutSeconds = 30u;
 		Teams2v2StageStrikePlan teamsPlan{};
 		uint16_t syncSeq = 0u;
 	};
@@ -573,6 +577,40 @@ namespace ForGloryOnline::CoreBackend::Detail
 			unconfirmedTxMs = 0u;
 		}
 	};
+
+	struct MatchmakingTimingState
+	{
+		uint64_t lastRouterOpenerUs = 0u;
+		uint64_t lastRelaysFetchMs = 0u;
+		std::atomic<uint64_t> lastRouterOpenerUsAtomic{ 0u };
+
+		void SetLastRouterOpenerUsLocked(uint64_t us) noexcept
+		{
+			lastRouterOpenerUs = us;
+			lastRouterOpenerUsAtomic.store(us, std::memory_order_release);
+		}
+
+		void ClearLastRouterOpenerUsLocked() noexcept
+		{
+			SetLastRouterOpenerUsLocked(0u);
+		}
+
+		uint64_t SnapshotLastRouterOpenerUs() const noexcept
+		{
+			return lastRouterOpenerUsAtomic.load(std::memory_order_acquire);
+		}
+
+		void ResetLocked() noexcept
+		{
+			ClearLastRouterOpenerUsLocked();
+			lastRelaysFetchMs = 0u;
+		}
+	};
+
+	extern MatchmakingTimingState g_mmTimingState;
+	extern std::vector<wiiunet::RelayRegionEndpoint> g_knownRelays;
+	extern bool g_relaysFetchInFlight;
+	extern std::string g_netplayNetworkCidr;
 
 	extern bool g_roomMatchStartRequested;
 	extern RoomLobbySyncState g_roomLobbySync;
@@ -678,10 +716,56 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void PrepareNatAndIpv6ForMmLocked(uint32_t headstartMs);
 	void ConfigureMmClientLocked();
 	void FlushAndPumpMmLocked();
+	bool SendIdempotentQueueIpv6RefreshLocked();
+	// Unlocked async GET /v1/relays refresher (called outside g_mtx to satisfy G8.9 lock discipline).
+	void RefreshKnownRelaysAsync();
+	// Pure helper building ordered backup relays excluding the active primary relay.
+	std::vector<wiiunet::RelayRegionEndpoint> BuildBackupRelaysList(
+		const std::vector<wiiunet::RelayRegionEndpoint>& known,
+		std::string_view primaryHost,
+		uint16_t primaryPort,
+		size_t maxBackups = 2u);
+	// Deterministically populates per-slot direct P2P ConnectTokens from MatchFound/Handover
+	// fields (BrawlOnline #109 multi-IP CGNAT & 3P/4P same-NAT isolation).
+	void PopulatePeerConnectTokens(uint32_t matchId,
+	                               uint64_t matchConnectToken,
+	                               int localSlot,
+	                               int numPlayers,
+	                               uint32_t selfExtIpv4Be,
+	                               uint16_t selfExtPort,
+	                               const std::vector<wiiunet::RelayPeerTarget>& peers,
+	                               std::array<uint64_t, wiiunet::kMaxPlayers>& outTokens) noexcept;
+	// Thread-safe snapshot of known relays / netplayNetwork / pre-opened router timestamp
+	// (safe to call from Smash4PeerTransport or WiiuNetCoreTransport without inverting locks).
+	std::vector<wiiunet::RelayRegionEndpoint> SnapshotKnownRelays();
+	std::string SnapshotNetplayNetworkCidr();
+	uint32_t SnapshotInternetLocalIpv4Be() noexcept;
+	uint64_t SnapshotLastRouterOpenerUs() noexcept;
+
 	// Pure pre-match RelayClient configuration builder shared by Smash4PeerTransport and unit tests.
 	wiiunet::RelayConfig BuildPreMatchRelayConfig(const BrawlOnlineCore::MatchHandover& ho,
 	                                              uint16_t externalPort6 = 0u,
 	                                              std::string_view bindHost6 = {}) noexcept;
+
+	// Single persistent RelayClient handover across S4PG/S4CP/S4SS/S4MS -> BattleScene WiiuNetAdapter
+	// (eliminates 4-5x socket churn and BattleScene unbound-port ICMP Port Unreachable blackouts).
+	std::shared_ptr<wiiunet::RelayClient> AcquireOrReusePreMatchRelay(
+		const BrawlOnlineCore::MatchHandover& ho,
+		uint16_t localTransportPort,
+		std::string* outErr = nullptr);
+	void DetachPreMatchRelayPhase(const std::shared_ptr<wiiunet::RelayClient>& relay) noexcept;
+	bool HasPersistentPreMatchRelayForSession(uint32_t matchId,
+	                                          int localSlot,
+	                                          int numPlayers,
+	                                          wiiunet::RelayPolicy policy) noexcept;
+	std::shared_ptr<wiiunet::RelayClient> TakePersistentPreMatchRelay(
+		uint32_t matchId,
+		int localSlot,
+		int numPlayers,
+		wiiunet::RelayPolicy policy) noexcept;
+	void ClosePersistentPreMatchRelay(bool sendDisconnectBurst = false,
+	                                  uint32_t matchId = 0u,
+	                                  int localSlot = 0) noexcept;
 	// Direct 1v1 rematches enter Stage Select cleanly; only Unranked skips Stage Strike on paired rematch.
 	inline constexpr bool ShouldSkipPairedRematchStageStrike(BrawlOnlineCore::SearchMode mode) noexcept
 	{

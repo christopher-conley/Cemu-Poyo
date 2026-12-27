@@ -9,6 +9,7 @@
 #define COREINIT_IPC_QUIESCE_ONLY 1
 #include "Cafe/OS/libs/coreinit/coreinit_IPC.h"
 #include "Cafe/Online/ForGlory/CoreBackendInternal.h"
+#include "Cafe/Online/ForGlory/DesyncReportWriter.h"
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
@@ -17,6 +18,7 @@
 #include "smash4_online/mii_sync.h"
 #include "smash4_online/spectate_stream.h"
 #include "wiiunet/loop_watch.h"
+#include "wiiunet/smash4/crossplay_digest.h"
 #include "wiiunet/transport.h"
 #include "wiiunet/udp_socket.h"
 
@@ -1399,6 +1401,737 @@ namespace
 
 		std::printf("[OK] TestV0318P03PostS4cpPostS4ssSetupKeyBarrier\n");
 	}
+
+	// =========================================================================
+	// Test 13 [Report #207 Symptom 2]: Pre-Frame-0 neutral delay kInput suppression,
+	// true Frame-0 ready barrier (eliminating 10/10 frame=11 stall under dly=1/dly=2),
+	// multi-game matchIndex isolation, legacy peer compat, and stale load-stall
+	// kPing/kPong drain filter (eliminating 500-1500 ms match-start ping spikes).
+	// =========================================================================
+	void TestV0319Frame0ReadyBarrierAndStaleLoadPingFilter()
+	{
+		// 13a. Asymmetric BattleScene load with fixed dly=1 AND dly=2:
+		//      Before fix: MeasurePreMatchRttAndJitterMs() leaked pre-seeded neutral
+		//      delay kInput(0..delay-1), causing P0's frame0_barrier to pass in 0 ms
+		//      and slam into frame=11 stall for the full opponent load duration.
+		//      After fix: pre-Frame-0 kInput is suppressed, P0 genuinely waits in
+		//      Frame-0 ready barrier until P1 reaches StepSession(0), and both peers
+		//      then simulate 30 frames with ZERO stallWaits.
+		for (int testDelay : { 1, 2 })
+		{
+			Rollback::WiiuNetAdapter a0;
+			Rollback::WiiuNetAdapter a1;
+			SEV0_CHECK(PairTwoLoopbackAdapters(a0, a1, 0x51000400u + static_cast<uint32_t>(testDelay), testDelay, 10));
+
+			// Run pre-match RTT probe (simulates ConnectPreMatch -> MeasurePreMatchRttAndJitterMs).
+			float jit0 = 0.0f;
+			float jit1 = 0.0f;
+			std::thread p0([&]() { (void)a0.MeasurePreMatchRttAndJitterMs(120u, jit0); });
+			std::thread p1([&]() { (void)a1.MeasurePreMatchRttAndJitterMs(120u, jit1); });
+			p0.join();
+			p1.join();
+
+			// Pre-seeded neutral delay frames MUST have been suppressed before Frame 0!
+			SEV0_CHECK(a0.PreFrame0InputSuppressedCount() > 0u);
+			SEV0_CHECK(a1.PreFrame0InputSuppressedCount() > 0u);
+
+			// Arm Frame-0 Ready Barrier on both peers (matching RollbackNet::StartSession).
+			a0.ArmFrame0ReadyBarrier();
+			a1.ArmFrame0ReadyBarrier();
+
+			// P0 finishes BattleScene load immediately and enters StepSession(frame 0).
+			// P1 stays in BattleScene load for 240 ms (pumping PollNetwork every 10 ms)
+			// before entering StepSession(frame 0).
+			bool step0Ok = true;
+			bool step1Ok = true;
+			std::atomic<bool> p0FinishedFrame0{ false };
+
+			std::thread t0([&]() {
+				std::vector<Rollback::WiiuNetAdvanceOp> ops;
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				step0Ok = a0.StepSession(MakeButtonInput(0u), nowUs, nullptr, ops, true);
+				p0FinishedFrame0.store(true, std::memory_order_release);
+				for (int f = 1; f < 30 && step0Ok; ++f)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(4));
+					step0Ok = a0.StepSession(MakeButtonInput(static_cast<uint16_t>(f & 1)),
+						Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, true);
+				}
+			});
+
+			std::thread t1([&]() {
+				const uint64_t loadStartUs = Rollback::WiiuNetAdapter::NowUs();
+				while ((Rollback::WiiuNetAdapter::NowUs() - loadStartUs) < 240'000ull)
+				{
+					(void)a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+					// While P1 is still loading (before StepSession(0)), P0 MUST stay parked in barrier!
+					if ((Rollback::WiiuNetAdapter::NowUs() - loadStartUs) < 180'000ull)
+						SEV0_CHECK(!p0FinishedFrame0.load(std::memory_order_acquire));
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
+				std::vector<Rollback::WiiuNetAdvanceOp> ops;
+				step1Ok = a1.StepSession(MakeButtonInput(0u), Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, true);
+				for (int f = 1; f < 30 && step1Ok; ++f)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(4));
+					step1Ok = a1.StepSession(MakeButtonInput(static_cast<uint16_t>((f + 1) & 1)),
+						Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, true);
+				}
+			});
+
+			t0.join();
+			t1.join();
+
+			SEV0_CHECK(step0Ok && step1Ok);
+			SEV0_CHECK(a0.Frame0BarrierCompleted());
+			SEV0_CHECK(a1.Frame0BarrierCompleted());
+			// P0 MUST have waited ~240 ms for P1 instead of blasting past Frame 0 in 0 ms!
+			SEV0_CHECK(a0.Frame0BarrierWaitUs() >= 180'000ull);
+			// Zero post-barrier rollback wall stalls (no frame=11 freeze)!
+			SEV0_CHECK(a0.AdapterStats().stallWaits == 0u);
+			SEV0_CHECK(a1.AdapterStats().stallWaits == 0u);
+
+			// Multi-game set reset (Game 2): verify preserved transport re-arms cleanly and
+			// stale Game 1 ready tokens cannot bypass Game 2's barrier!
+			if (testDelay == 1)
+			{
+				SEV0_CHECK(a0.ResetForNextMatchPreserveTransport(2u, 0x2222ull, false));
+				SEV0_CHECK(a1.ResetForNextMatchPreserveTransport(2u, 0x2222ull, false));
+				a0.ArmFrame0ReadyBarrier();
+				a1.ArmFrame0ReadyBarrier();
+				bool g2Ok0 = false;
+				bool g2Ok1 = false;
+				std::thread gt0([&]() {
+					std::vector<Rollback::WiiuNetAdvanceOp> ops;
+					g2Ok0 = a0.StepSession(MakeButtonInput(0u), Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, true);
+				});
+				std::thread gt1([&]() {
+					std::this_thread::sleep_for(std::chrono::milliseconds(140));
+					std::vector<Rollback::WiiuNetAdvanceOp> ops;
+					g2Ok1 = a1.StepSession(MakeButtonInput(0u), Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, true);
+				});
+				gt0.join();
+				gt1.join();
+				SEV0_CHECK(g2Ok0 && g2Ok1);
+				SEV0_CHECK(a0.Frame0BarrierCompleted());
+				SEV0_CHECK(a0.Frame0BarrierWaitUs() >= 100'000ull);
+				REACHED("v0319_frame0_barrier_multigame_reset_isolated");
+			}
+
+			a0.Shutdown();
+			a1.Shutdown();
+		}
+		REACHED("v0319_frame0_barrier_dly1_and_dly2_zero_frame11_stall");
+
+		// 13b. Backward compatibility with legacy peer (never sends kSetupActionFrame0Ready):
+		//      Peer 1 skips ArmFrame0ReadyBarrier() and immediately steps Frame 0 -> Frame 2,
+		//      emitting live kInput past preMatchSeededMaxFrame so Peer 0 still exits cleanly!
+		{
+			Rollback::WiiuNetAdapter a0;
+			Rollback::WiiuNetAdapter a1;
+			SEV0_CHECK(PairTwoLoopbackAdapters(a0, a1, 0x51000405u, 1, 10));
+			a0.ArmFrame0ReadyBarrier();
+
+			bool ok0 = false;
+			bool ok1 = true;
+			const uint64_t tStartUs = Rollback::WiiuNetAdapter::NowUs();
+			std::thread t0([&]() {
+				std::vector<Rollback::WiiuNetAdvanceOp> ops;
+				ok0 = a0.StepSession(MakeButtonInput(0u), Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, true);
+			});
+			std::thread t1([&]() {
+				std::vector<Rollback::WiiuNetAdvanceOp> ops;
+				for (int f = 0; f < 4 && ok1; ++f)
+				{
+					ok1 = a1.StepSession(MakeButtonInput(0u), Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, false);
+					std::this_thread::sleep_for(std::chrono::milliseconds(16));
+				}
+			});
+			t0.join();
+			t1.join();
+			const uint64_t elapsedUs = Rollback::WiiuNetAdapter::NowUs() - tStartUs;
+			SEV0_CHECK(ok0 && ok1);
+			SEV0_CHECK(a0.Frame0BarrierCompleted());
+			SEV0_CHECK(elapsedUs < 1'500'000ull);
+			a0.Shutdown();
+			a1.Shutdown();
+			REACHED("v0319_frame0_barrier_legacy_peer_compat");
+		}
+
+		// 13c. Stale load-stall kPing/kPong filter:
+		//      Peer 0 goes silent for 350 ms (simulating BattleScene load / BaseSnapshot /
+		//      RollbackCow::Init / shader sync stall) while Peer 1 actively polls and sends
+		//      kPing probes into Peer 0's OS kernel UDP buffer. When Peer 0 wakes up and
+		//      drains its socket (> 120 ms gap), stale queued kPing/kPong packets MUST be
+		//      dropped so Peer 1's RTT never explodes to ~350 ms!
+		{
+			Rollback::WiiuNetAdapter a0;
+			Rollback::WiiuNetAdapter a1;
+			SEV0_CHECK(PairTwoLoopbackAdapters(a0, a1, 0x51000409u, 1, 10));
+
+			// Establish baseline clean RTT (~0-15 ms on loopback).
+			float j0 = 0.0f;
+			float j1 = 0.0f;
+			std::thread p0([&]() { (void)a0.MeasurePreMatchRttAndJitterMs(120u, j0); });
+			std::thread p1([&]() { (void)a1.MeasurePreMatchRttAndJitterMs(120u, j1); });
+			p0.join();
+			p1.join();
+			const float baseRtt1 = a1.SampleVerifiedPeerRttMs();
+			SEV0_CHECK(baseRtt1 < 60.0f);
+
+			// Peer 0 stalls locally for 350 ms while Peer 1 keeps polling & sending kPing every 20 ms!
+			const uint64_t stallStartUs = Rollback::WiiuNetAdapter::NowUs();
+			while ((Rollback::WiiuNetAdapter::NowUs() - stallStartUs) < 350'000ull)
+			{
+				(void)a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			}
+
+			// Peer 0 resumes PollNetwork after 350 ms local stall -> must drop stale queued pings!
+			(void)a0.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+			for (int i = 0; i < 6; ++i)
+			{
+				(void)a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				(void)a0.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			const float afterStallRtt1 = a1.SampleVerifiedPeerRttMs();
+			const float afterStallRtt0 = a0.SampleVerifiedPeerRttMs();
+			SEV0_CHECK(a0.StalePingPongDroppedCount() > 0u);
+			SEV0_CHECK(afterStallRtt1 < 80.0f);
+			SEV0_CHECK(afterStallRtt0 < 80.0f);
+
+			// Verify normal mid-match RTT probing continues working cleanly post-drain.
+			for (int i = 0; i < 15; ++i)
+			{
+				(void)a0.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				(void)a1.PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			}
+			SEV0_CHECK(a1.SampleVerifiedPeerRttMs() < 80.0f);
+
+			a0.Shutdown();
+			a1.Shutdown();
+			REACHED("v0319_stale_load_stall_ping_filtered");
+		}
+
+		// 13d. 3P Room FFA asymmetric BattleScene load (P0=0ms, P1=100ms, P2=240ms, dly=1):
+		//      Verifies Frame-0 Ready Barrier scales cleanly to 3P/4P meshes so neither P0
+		//      nor P1 breaks out until ALL remote peers enter StepSession(0).
+		{
+			Rollback::WiiuNetAdapter p[3];
+			std::string errs[3];
+			for (int s = 0; s < 3; ++s)
+			{
+				Rollback::WiiuNetConfig cfg{};
+				cfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				cfg.sessionId = 0x5100040Du;
+				cfg.localSlot = s;
+				cfg.numPlayers = 3;
+				cfg.localDelay = 1;
+				cfg.maxRollback = 10;
+				cfg.gcMode = true;
+				cfg.enableEarlyInputs = false;
+				cfg.bindHost = "127.0.0.1";
+				cfg.disconnectTimeoutUs = 4'000'000ull;
+				SEV0_CHECK(p[s].OpenSocket(cfg, errs[s]));
+			}
+			for (int s = 0; s < 3; ++s)
+			{
+				for (int o = 0; o < 3; ++o)
+				{
+					if (o == s)
+						continue;
+					wiiunet::PeerEndpoint ep{ o, "127.0.0.1", p[o].BoundPort() };
+					SEV0_CHECK(p[s].SetPeer(ep, errs[s]));
+				}
+			}
+			bool hsOk[3] = { false, false, false };
+			std::thread hsThreads[3];
+			for (int s = 0; s < 3; ++s)
+				hsThreads[s] = std::thread([&, s]() { hsOk[s] = p[s].CompleteHandshake(errs[s], true); });
+			for (int s = 0; s < 3; ++s)
+				hsThreads[s].join();
+			SEV0_CHECK(hsOk[0] && hsOk[1] && hsOk[2]);
+
+			for (int s = 0; s < 3; ++s)
+				p[s].ArmFrame0ReadyBarrier();
+
+			const uint64_t loadDelayMs[3] = { 0ull, 100ull, 240ull };
+			bool runOk[3] = { true, true, true };
+			std::thread runThreads[3];
+			for (int s = 0; s < 3; ++s)
+			{
+				runThreads[s] = std::thread([&, s]() {
+					const uint64_t startUs = Rollback::WiiuNetAdapter::NowUs();
+					while ((Rollback::WiiuNetAdapter::NowUs() - startUs) < (loadDelayMs[s] * 1000ull))
+					{
+						(void)p[s].PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+						std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					}
+					std::vector<Rollback::WiiuNetAdvanceOp> ops;
+					runOk[s] = p[s].StepSession(MakeButtonInput(0u), Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, true);
+					for (int f = 1; f < 20 && runOk[s]; ++f)
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						runOk[s] = p[s].StepSession(MakeButtonInput(static_cast<uint16_t>((f + s) & 1)),
+							Rollback::WiiuNetAdapter::NowUs(), nullptr, ops, true);
+					}
+				});
+			}
+			for (int s = 0; s < 3; ++s)
+				runThreads[s].join();
+
+			SEV0_CHECK(runOk[0] && runOk[1] && runOk[2]);
+			SEV0_CHECK(p[0].Frame0BarrierCompleted() && p[1].Frame0BarrierCompleted() && p[2].Frame0BarrierCompleted());
+			SEV0_CHECK(p[0].Frame0BarrierWaitUs() >= 180'000ull);
+			SEV0_CHECK(p[1].Frame0BarrierWaitUs() >= 90'000ull);
+			SEV0_CHECK(p[0].AdapterStats().stallWaits == 0u);
+			SEV0_CHECK(p[1].AdapterStats().stallWaits == 0u);
+			SEV0_CHECK(p[2].AdapterStats().stallWaits == 0u);
+			for (int s = 0; s < 3; ++s)
+				p[s].Shutdown();
+			REACHED("v0319_frame0_barrier_3p_room_ffa_verified");
+		}
+
+		std::printf("[OK] TestV0319Frame0ReadyBarrierAndStaleLoadPingFilter\n");
+	}
+
+	// =========================================================================
+	// Test 14 [0.3.19 P0]: Frame-0 CancelModule (+0x12..+0x13) ExpHeap tail
+	// padding fix, granular 8-sub-field fighter diff attribution, and 4P Room
+	// per-peer_slot CrossplayDigestV2 ('D','3') loopback routing.
+	// =========================================================================
+	void TestV0319Frame0CancelModulePaddingAnd4PSubFieldAttribution()
+	{
+		using namespace wiiunet::smash4;
+
+		struct FakeGuestMem
+		{
+			std::map<uint32_t, uint8_t> bytes;
+			void writeU8(uint32_t addr, uint8_t v) { bytes[addr] = v; }
+			void writeBE16(uint32_t addr, uint16_t v)
+			{
+				bytes[addr + 0u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+				bytes[addr + 1u] = static_cast<uint8_t>(v & 0xFFu);
+			}
+			void writeBE32(uint32_t addr, uint32_t v)
+			{
+				bytes[addr + 0u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+				bytes[addr + 1u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+				bytes[addr + 2u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+				bytes[addr + 3u] = static_cast<uint8_t>(v & 0xFFu);
+			}
+			void writeF32(uint32_t addr, float fv)
+			{
+				uint32_t bits = 0u;
+				std::memcpy(&bits, &fv, sizeof(bits));
+				writeBE32(addr, bits);
+			}
+			bool read(uint32_t addr, size_t len, uint8_t* dst) const noexcept
+			{
+				for (size_t i = 0u; i < len; ++i)
+				{
+					const auto it = bytes.find(addr + static_cast<uint32_t>(i));
+					dst[i] = (it != bytes.end()) ? it->second : 0u;
+				}
+				return true;
+			}
+		};
+
+		auto buildFourPlayerMem = [&](uint16_t pad0, uint16_t pad1, uint16_t pad2, uint16_t pad3,
+		                              uint32_t heapDelta) {
+			FakeGuestMem mem;
+			// Master PRNG Slot 0 + Slot 2 + metadata + MatchFrameCounter + MatchResult[0..7] + NoContest
+			for (uint32_t i = 0u; i < 4u; ++i)
+			{
+				mem.writeBE32(kMasterRngAddr + i * 4u, 0x7B4FD997u + i * 0x11111111u);
+				mem.writeBE32(kMasterRngAddr + 0x20u + i * 4u, 0x22223333u + i * 0x01010101u);
+			}
+			mem.writeU8(kMasterRngAddr + 0x40u, 1u);
+			mem.writeBE32(kMasterRngAddr + 0x44u, 0u);
+			mem.writeBE32(kMatchFrameCounterAddr, 17u);
+			for (uint32_t i = 0u; i < 8u; ++i)
+			{
+				const uint32_t pb = kMatchResultPortsBase + i * kMatchResultPortStride;
+				mem.writeU8(pb + kMatchResultStatusOff, i < 4u ? 1u : 0u);
+				mem.writeU8(pb + kMatchResultStocksOff, i < 4u ? 3u : 0u);
+			}
+			mem.writeU8(kMatchResultNoContestAddr, 0u);
+
+			const uint32_t fmPtr = 0x18000000u + heapDelta;
+			mem.writeBE32(kFighterManagerPtrAddr, fmPtr);
+			mem.writeBE32(fmPtr + kFmSlotCountOff, 4u);
+
+			const std::array<uint16_t, 4> pads = { pad0, pad1, pad2, pad3 };
+			for (uint32_t s = 0u; s < 4u; ++s)
+			{
+				const uint32_t base = 0x19000000u + heapDelta + s * 0x10000u;
+				const uint32_t entryPtr = base + 0x0000u;
+				const uint32_t ctrlPtr = base + 0x2000u;
+				const uint32_t fighterPtr = base + 0x3000u;
+				const uint32_t accPtr = base + 0x4000u;
+				const uint32_t posturePtr = base + 0x5000u;
+				const uint32_t statusPtr = base + 0x6000u;
+				const uint32_t kineticPtr = base + 0x7000u;
+				const uint32_t groundPtr = base + 0x8000u;
+				const uint32_t motionPtr = base + 0x9000u;
+				const uint32_t cancelPtr = base + 0xA000u;
+
+				mem.writeBE32(fmPtr + kFmEntriesOff + s * 4u, entryPtr);
+				mem.writeU8(entryPtr + kEntryStateOff, 6u);
+				mem.writeF32(entryPtr + kEntryDamageOff, 0.0f);
+				mem.writeBE32(entryPtr + kEntryCtrlPtrOff, ctrlPtr);
+				mem.writeBE32(entryPtr + kEntryFighterPtrOff, fighterPtr);
+				mem.writeBE32(fighterPtr + kFighterAccessorOff, accPtr);
+
+				// Ctrl (+0x08..+0x13)
+				mem.writeBE32(ctrlPtr + kCtrlButtonsOff, 0u);
+				mem.writeF32(ctrlPtr + kCtrlButtonsOff + 4u, 0.0f);
+				mem.writeF32(ctrlPtr + kCtrlButtonsOff + 8u, 0.0f);
+
+				// Module pointers on accessor
+				mem.writeBE32(accPtr + kAccPostureOff, posturePtr);
+				mem.writeBE32(accPtr + kAccStatusOff, statusPtr);
+				mem.writeBE32(accPtr + kAccKineticOff, kineticPtr);
+				mem.writeBE32(accPtr + kAccGroundOff, groundPtr);
+				mem.writeBE32(accPtr + kAccMotionOff, motionPtr);
+				mem.writeBE32(accPtr + kAccCancelOff, cancelPtr);
+
+				// Posture (+0x10..+0x23, +0x60)
+				const float sx = (s < 2u ? 1.0f : -1.0f) * (20.0f + 20.0f * static_cast<float>(s));
+				mem.writeF32(posturePtr + 0x10u, sx);
+				mem.writeF32(posturePtr + 0x14u, 24.24f);
+				mem.writeF32(posturePtr + 0x18u, 0.0f);
+				mem.writeF32(posturePtr + 0x1Cu, sx);
+				mem.writeF32(posturePtr + 0x20u, 24.24f);
+				mem.writeF32(posturePtr + 0x60u, s < 2u ? -1.0f : 1.0f);
+
+				// Status (+0x3C/+0x44 raw heap ptrs differ across peers; +0x40 count & +0x48..+0x4F kind match)
+				mem.writeBE32(statusPtr + 0x3Cu, 0x20000000u + heapDelta + s * 0x100u);
+				mem.writeBE32(statusPtr + 0x40u, 0x000001E0u + s);
+				mem.writeBE32(statusPtr + 0x44u, 0x21000000u + heapDelta + s * 0x100u);
+				mem.writeBE32(statusPtr + 0x48u, 0x000001DFu);
+				mem.writeBE32(statusPtr + 0x4Cu, 0xFFFFFFFFu);
+
+				// Kinetic (+0x10..+0x1B)
+				mem.writeF32(kineticPtr + 0x10u, 0.0f);
+				mem.writeF32(kineticPtr + 0x14u, 0.0f);
+				mem.writeF32(kineticPtr + 0x18u, 0.0f);
+
+				// Ground (+0x80..+0x87)
+				mem.writeF32(groundPtr + 0x80u, sx);
+				mem.writeF32(groundPtr + 0x84u, 24.24f);
+
+				// Motion (+0x38..+0x43, +0x58)
+				mem.writeBE32(motionPtr + 0x38u, 0x000001B1u + (s & 1u));
+				mem.writeF32(motionPtr + 0x3Cu, 0.0f);
+				mem.writeF32(motionPtr + 0x40u, 1.0f);
+				mem.writeF32(motionPtr + 0x58u, 0.0f);
+
+				// CancelModule (+0x0C int32=-1, +0x10 u8=0, +0x11 u8=0, +0x12..+0x13 UNINIT ExpHeap tail pad!)
+				mem.writeBE32(cancelPtr + 0x0Cu, 0xFFFFFFFFu);
+				mem.writeU8(cancelPtr + 0x10u, 0u);
+				mem.writeU8(cancelPtr + 0x11u, 0u);
+				mem.writeBE16(cancelPtr + 0x12u, pads[s]);
+			}
+			return mem;
+		};
+
+		auto evalDigest = [](const FakeGuestMem& mem) {
+			return compute_crossplay_digest_v2(
+				[&mem](uint32_t va, size_t len, uint8_t* dst) noexcept -> bool {
+					return mem.read(va, len, dst);
+				},
+				0ull);
+		};
+
+		// 1. RED-before-fix / GREEN-after-fix: live-observed CancelModule +0x12..+0x13 ExpHeap garbage
+		//    (0x94cd, 0xf130, 0xdc0f from reports #202/#208) MUST produce bit-identical CrossplayDigestV2!
+		const FakeGuestMem memClean = buildFourPlayerMem(0x0000u, 0x0000u, 0x0000u, 0x0000u, 0u);
+		const FakeGuestMem memDirtyPad = buildFourPlayerMem(0xDC0Fu, 0x94CDu, 0xF130u, 0xBEEFu, 0x00123400u);
+		const CrossplayDigestV2 dClean = evalDigest(memClean);
+		const CrossplayDigestV2 dDirtyPad = evalDigest(memDirtyPad);
+		SEV0_CHECK(dClean == dDirtyPad);
+		SEV0_CHECK(dClean.combined_xxh64 == dDirtyPad.combined_xxh64);
+		SEV0_CHECK(dClean.gameplay_crc() == dDirtyPad.gameplay_crc());
+		SEV0_CHECK(diff_crossplay_digests(dClean, dDirtyPad).identical);
+		for (uint8_t s = 0u; s < 4u; ++s)
+			SEV0_CHECK(diff_fighter_subfields(dClean, dDirtyPad, s) == 0u);
+		REACHED("v0319_cancel_module_tail_padding_immune");
+
+		// 2. Semantic CancelModule fields (+0x0C..+0x11) MUST still trigger mismatch + cancel sub-field bit!
+		{
+			FakeGuestMem memCancelSemantic = memClean;
+			memCancelSemantic.writeU8(0x1900A000u + 0x10u, 1u); // slot 0 m_enable_cancel = 1
+			const CrossplayDigestV2 dSem = evalDigest(memCancelSemantic);
+			SEV0_CHECK(dSem.combined_xxh64 != dClean.combined_xxh64);
+			SEV0_CHECK(dSem.fighters_crc[0] != dClean.fighters_crc[0]);
+			SEV0_CHECK(dSem.fighters_crc[1] == dClean.fighters_crc[1]);
+			SEV0_CHECK(diff_fighter_subfields(dClean, dSem, 0u) == static_cast<uint8_t>(1u << kFighterSubFieldCancel));
+			SEV0_CHECK(Rollback::FormatFighterSubFieldMismatchFlags(diff_fighter_subfields(dClean, dSem, 0u)) == "can");
+
+			FakeGuestMem memCancelDisabled = memClean;
+			memCancelDisabled.writeU8(0x1901A000u + 0x11u, 1u); // slot 1 m_is_cancel_disabled = 1
+			const CrossplayDigestV2 dDis = evalDigest(memCancelDisabled);
+			SEV0_CHECK(dDis.fighters_crc[1] != dClean.fighters_crc[1]);
+			SEV0_CHECK(diff_fighter_subfields(dClean, dDis, 1u) == static_cast<uint8_t>(1u << kFighterSubFieldCancel));
+		}
+
+		// 3. Exhaustive 8-sub-field attribution test (dmg/ctrl/pos/stat/kin/gnd/mot/can) + 'D','3' & 'D','2' wire!
+		struct SubFieldProbe
+		{
+			uint8_t bitIdx;
+			uint32_t addrInSlot0;
+			uint8_t xorByte;
+			const char* shortName;
+			const char* jsonName;
+		};
+		static constexpr SubFieldProbe kProbes[8] = {
+			{ kFighterSubFieldDamage,  0x19000000u + kEntryDamageOff, 0x42u, "dmg",  "damage" },
+			{ kFighterSubFieldCtrl,    0x19002000u + kCtrlButtonsOff, 0x01u, "ctrl", "ctrl" },
+			{ kFighterSubFieldPosture, 0x19005000u + 0x1Cu,           0x80u, "pos",  "posture" },
+			{ kFighterSubFieldStatus,  0x19006000u + 0x48u,           0x01u, "stat", "status" },
+			{ kFighterSubFieldKinetic, 0x19007000u + 0x10u,           0x3Fu, "kin",  "kinetic" },
+			{ kFighterSubFieldGround,  0x19008000u + 0x80u,           0x80u, "gnd",  "ground" },
+			{ kFighterSubFieldMotion,  0x19009000u + 0x3Cu,           0x40u, "mot",  "motion" },
+			{ kFighterSubFieldCancel,  0x1900A000u + 0x0Fu,           0x01u, "can",  "cancel" },
+		};
+		for (const auto& pr : kProbes)
+		{
+			FakeGuestMem mod = memClean;
+			mod.bytes[pr.addrInSlot0] ^= pr.xorByte;
+			const CrossplayDigestV2 dMod = evalDigest(mod);
+			SEV0_CHECK(dMod.fighters_crc[0] != dClean.fighters_crc[0]);
+			SEV0_CHECK(dMod.fighters_crc[1] == dClean.fighters_crc[1]);
+			const uint8_t subMask = diff_fighter_subfields(dClean, dMod, 0u);
+			SEV0_CHECK(subMask == static_cast<uint8_t>(1u << pr.bitIdx));
+			SEV0_CHECK(Rollback::FormatFighterSubFieldMismatchFlags(subMask) == pr.shortName);
+			const auto jflags = ForGloryOnline::DesyncReport::DecodeFighterSubFieldMismatchFlags(subMask);
+			SEV0_CHECK(jflags.size() == 1u && jflags[0] == pr.jsonName);
+		}
+		REACHED("v0319_all_8_fighter_subfields_attributed");
+
+		// Verify 'D','3' (175B <= 256B) round-trip + 'D','2' (22B) backward-compatible decode!
+		static_assert(Rollback::kDesyncDigestV3WireBytes <= wiiunet::kMaxGameSetupActionPayloadBytes);
+		auto toSummary = [](int32_t frame, const CrossplayDigestV2& xv2) {
+			Rollback::DesyncDigestV2Summary s{};
+			s.frame = frame;
+			s.rngCrc = xv2.rng_crc;
+			s.globalCrc = xv2.global_crc;
+			s.fighterCrcs = xv2.fighters_crc;
+			s.f0Crc = xv2.fighters_crc[0];
+			s.f1Crc = xv2.fighters_crc[1];
+			s.fighterSubCrc16 = xv2.fighter_sub_crc16;
+			s.slotCount = xv2.slot_count;
+			s.hasExtendedSlots = true;
+			s.hasSubFields = true;
+			s.valid = true;
+			return s;
+		};
+		{
+			const auto sumClean = toSummary(0, dClean);
+			std::array<uint8_t, Rollback::kDesyncDigestV3WireBytes> wire3{};
+			SEV0_CHECK(Rollback::EncodeDesyncDigestV3Wire(sumClean, wire3));
+			Rollback::DesyncDigestV2Summary dec3{};
+			SEV0_CHECK(Rollback::DecodeDesyncDigestV2Wire(wire3.data(), wire3.size(), dec3));
+			SEV0_CHECK(dec3.valid && dec3.hasExtendedSlots && dec3.hasSubFields && dec3.slotCount == 4u);
+			SEV0_CHECK(dec3.fighterCrcs == sumClean.fighterCrcs);
+			SEV0_CHECK(dec3.fighterSubCrc16 == sumClean.fighterSubCrc16);
+
+			std::array<uint8_t, Rollback::kDesyncDigestV2WireBytes> wire2{};
+			SEV0_CHECK(Rollback::EncodeDesyncDigestV2Wire(sumClean, wire2));
+			Rollback::DesyncDigestV2Summary dec2{};
+			SEV0_CHECK(Rollback::DecodeDesyncDigestV2Wire(wire2.data(), wire2.size(), dec2));
+			SEV0_CHECK(dec2.valid && !dec2.hasExtendedSlots && !dec2.hasSubFields);
+			SEV0_CHECK(dec2.f0Crc == sumClean.f0Crc && dec2.f1Crc == sumClean.f1Crc);
+		}
+		REACHED("v0319_digest_v3_and_v2_wire_roundtrip");
+
+		// 4. Live 4-peer loopback YATCBD M01 repro (#206/#210):
+		//    P1/P2/P3 agree; P0 diverges ONLY in f2 (motion) and f3 (posture)!
+		//    Matching peers P1 and P3 broadcast their 'D','3' digests to 0xFF FIRST;
+		//    P2 MUST ignore matching P1/P3 broadcasts, latch P0 (peer_slot=0), and report
+		//    mask = 0x30 (f2=1, f3=1) + sub=[f2:mot f3:pos] (NEVER mask=0x0!).
+		{
+			FakeGuestMem memP0 = memClean;
+			memP0.writeF32(0x19029000u + 0x3Cu, 4.0f);   // slot 2 motion frame diverges
+			memP0.writeF32(0x19035000u + 0x1Cu, -99.0f); // slot 3 posture pos_x diverges
+			const CrossplayDigestV2 dP0 = evalDigest(memP0);
+			const auto sumCommon = toSummary(0, dClean);
+			const auto sumP0 = toSummary(0, dP0);
+
+			std::array<Rollback::WiiuNetAdapter, 4> peers;
+			std::array<uint16_t, 4> ports{};
+			for (int s = 0; s < 4; ++s)
+			{
+				Rollback::WiiuNetConfig cfg{};
+				cfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				cfg.sessionId = 0x51000319u;
+				cfg.localSlot = s;
+				cfg.numPlayers = 4;
+				cfg.localDelay = 1;
+				cfg.maxRollback = 4;
+				cfg.gcMode = true;
+				cfg.enableEarlyInputs = false;
+				cfg.bindHost = "127.0.0.1";
+				cfg.disconnectTimeoutUs = 5'000'000ull;
+				std::string err;
+				SEV0_CHECK(peers[s].OpenSocket(cfg, err));
+				ports[s] = peers[s].BoundPort();
+			}
+			for (int s = 0; s < 4; ++s)
+			{
+				for (int o = 0; o < 4; ++o)
+				{
+					if (o == s) continue;
+					wiiunet::PeerEndpoint ep{ o, "127.0.0.1", ports[o] };
+					std::string err;
+					SEV0_CHECK(peers[s].SetPeer(ep, err));
+				}
+			}
+			std::array<bool, 4> hsOk{};
+			std::array<std::thread, 4> hsThreads;
+			for (int s = 0; s < 4; ++s)
+			{
+				hsThreads[s] = std::thread([&, s]() {
+					std::string err;
+					hsOk[s] = peers[s].CompleteHandshake(err);
+				});
+			}
+			for (auto& t : hsThreads) t.join();
+			SEV0_CHECK(hsOk[0] && hsOk[1] && hsOk[2] && hsOk[3]);
+
+			// Advance frame 0 on all 4 peers and submit checksums: P1/P2/P3 identical, P0 divergent!
+			std::vector<Rollback::WiiuNetAdvanceOp> ops;
+			for (int f = 0; f < 2; ++f)
+			{
+				const uint64_t nowUs = Rollback::WiiuNetAdapter::NowUs();
+				for (int s = 0; s < 4; ++s)
+					(void)peers[s].StepSession(MakeButtonInput(0u), nowUs, nullptr, ops, false);
+				std::this_thread::sleep_for(std::chrono::milliseconds(2)); // POLL-INTERVAL: loopback UDP drain
+				for (int s = 0; s < 4; ++s)
+					peers[s].PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+			}
+			const uint64_t csNow = Rollback::WiiuNetAdapter::NowUs();
+			peers[0].SubmitFrameChecksum(0, dP0.combined_xxh64, dP0.gameplay_crc(), csNow);
+			for (int s = 1; s < 4; ++s)
+				peers[s].SubmitFrameChecksum(0, dClean.combined_xxh64, dClean.gameplay_crc(), csNow);
+
+			bool p2Detected = false;
+			for (int i = 0; i < 60 && !p2Detected; ++i)
+			{
+				for (int s = 0; s < 4; ++s)
+					peers[s].PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				p2Detected = peers[2].Desync().detected;
+				if (!p2Detected)
+					std::this_thread::sleep_for(std::chrono::milliseconds(2)); // POLL-INTERVAL: loopback UDP drain
+			}
+			SEV0_CHECK(p2Detected);
+			SEV0_CHECK(peers[2].Desync().frame == 0 && peers[2].Desync().peer_slot == 0);
+
+			// Reset process-wide diagnostic store and latch strictly from P2's AdapterStats()!
+			Rollback::ResetLastWiiuNetDesyncDiagnostics();
+			const auto p2Stats = peers[2].AdapterStats();
+			SEV0_CHECK(p2Stats.desyncsDetected == 1u);
+			int32_t latchedFrame = -1;
+			int32_t latchedPeer = -1;
+			SEV0_CHECK(Rollback::GetLastWiiuNetDesyncFrame(latchedFrame) && latchedFrame == 0);
+			SEV0_CHECK(Rollback::GetLastWiiuNetDesyncPeerSlot(latchedPeer) && latchedPeer == 0);
+
+			// Matching peers P1 and P3 broadcast their 'D','3' digests to 0xFF BEFORE P0!
+			std::array<uint8_t, Rollback::kDesyncDigestV3WireBytes> wireCommon{};
+			SEV0_CHECK(Rollback::EncodeDesyncDigestV3Wire(sumCommon, wireCommon));
+			SEV0_CHECK(peers[1].SendGameSetupAction(
+				Rollback::kSetupActionDesyncDigestV2, 0xFFu,
+				std::span<const uint8_t>(wireCommon.data(), wireCommon.size()),
+				0u, Rollback::WiiuNetAdapter::NowUs()));
+			SEV0_CHECK(peers[3].SendGameSetupAction(
+				Rollback::kSetupActionDesyncDigestV2, 0xFFu,
+				std::span<const uint8_t>(wireCommon.data(), wireCommon.size()),
+				0u, Rollback::WiiuNetAdapter::NowUs()));
+
+			Rollback::DesyncDigestV2Summary rxP3{};
+			bool gotP3 = false;
+			for (int i = 0; i < 40 && !gotP3; ++i)
+			{
+				peers[2].PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				gotP3 = Rollback::GetLastWiiuNetRemoteDesyncDigestForPeer(3, rxP3);
+				if (!gotP3)
+					std::this_thread::sleep_for(std::chrono::milliseconds(2)); // POLL-INTERVAL: loopback UDP drain
+			}
+			SEV0_CHECK(gotP3 && rxP3.peerSlot == 3);
+			// CRITICAL INVARIANT: Matching P1/P3 broadcasts MUST NOT satisfy GetLastWiiuNetRemoteDesyncDigest
+			// or mask divergent peer 0 with mask=0x0!
+			Rollback::DesyncDigestV2Summary rxBeforeP0{};
+			SEV0_CHECK(!Rollback::GetLastWiiuNetRemoteDesyncDigest(rxBeforeP0));
+			SEV0_CHECK(!Rollback::GetLastWiiuNetRemoteDesyncDigestForPeer(0, rxBeforeP0));
+
+			// Now divergent P0 broadcasts its 'D','3' digest to 0xFF!
+			std::array<uint8_t, Rollback::kDesyncDigestV3WireBytes> wireP0{};
+			SEV0_CHECK(Rollback::EncodeDesyncDigestV3Wire(sumP0, wireP0));
+			SEV0_CHECK(peers[0].SendGameSetupAction(
+				Rollback::kSetupActionDesyncDigestV2, 0xFFu,
+				std::span<const uint8_t>(wireP0.data(), wireP0.size()),
+				0u, Rollback::WiiuNetAdapter::NowUs()));
+
+			Rollback::DesyncDigestV2Summary rxP0{};
+			bool gotP0 = false;
+			for (int i = 0; i < 40 && !gotP0; ++i)
+			{
+				peers[2].PollNetwork(Rollback::WiiuNetAdapter::NowUs());
+				gotP0 = Rollback::GetLastWiiuNetRemoteDesyncDigest(rxP0);
+				if (!gotP0)
+					std::this_thread::sleep_for(std::chrono::milliseconds(2)); // POLL-INTERVAL: loopback UDP drain
+			}
+			SEV0_CHECK(gotP0 && rxP0.valid && rxP0.peerSlot == 0 && rxP0.frame == 0);
+			const uint32_t mask4p = Rollback::ComputeCrossplayDigestMismatchMask(sumCommon, rxP0);
+			SEV0_CHECK(mask4p == ((1u << 4u) | (1u << 5u))); // f2=1 (bit4), f3=1 (bit5), f0=0, f1=0!
+			SEV0_CHECK(Rollback::ComputeFighterSubFieldMismatchMask(sumCommon, rxP0, 0u) == 0u);
+			SEV0_CHECK(Rollback::ComputeFighterSubFieldMismatchMask(sumCommon, rxP0, 1u) == 0u);
+			const uint8_t sm2 = Rollback::ComputeFighterSubFieldMismatchMask(sumCommon, rxP0, 2u);
+			const uint8_t sm3 = Rollback::ComputeFighterSubFieldMismatchMask(sumCommon, rxP0, 3u);
+			SEV0_CHECK(sm2 == static_cast<uint8_t>(1u << kFighterSubFieldMotion));
+			SEV0_CHECK(sm3 == static_cast<uint8_t>(1u << kFighterSubFieldPosture));
+			SEV0_CHECK(Rollback::FormatFighterSubFieldMismatchFlags(sm2) == "mot");
+			SEV0_CHECK(Rollback::FormatFighterSubFieldMismatchFlags(sm3) == "pos");
+
+			// Verify DesyncReportWriter JSON includes remote fighter2Crc/fighter3Crc + fighterSubFieldDiffs < 64 KiB!
+			ForGloryOnline::DesyncReport::DesyncReportPayload rp{};
+			rp.matchId = "yatcbd_m01_repro";
+			rp.mode = "room_teams";
+			rp.desyncFrame = 0;
+			rp.hasDigestMismatchMask = true;
+			rp.digestMismatchMask = mask4p;
+			rp.localDigest.available = true;
+			rp.localDigest.frame = 0;
+			rp.localDigest.hasSubDigests = true;
+			rp.localDigest.hasExtendedSlots = true;
+			rp.localDigest.fighterCrcs = sumCommon.fighterCrcs;
+			rp.localDigest.slotCount = 4u;
+			rp.remoteDigest.available = true;
+			rp.remoteDigest.frame = 0;
+			rp.remoteDigest.peerSlot = 0;
+			rp.remoteDigest.hasSubDigests = true;
+			rp.remoteDigest.hasExtendedSlots = true;
+			rp.remoteDigest.fighterCrcs = rxP0.fighterCrcs;
+			rp.remoteDigest.slotCount = 4u;
+			rp.fighterSubFieldDiffs.push_back({ 2, sm2 });
+			rp.fighterSubFieldDiffs.push_back({ 3, sm3 });
+			const std::string json = ForGloryOnline::DesyncReport::SerializeDesyncReportJson(rp);
+			SEV0_CHECK(json.size() < ForGloryOnline::DesyncReport::kMaxReportBytes);
+			SEV0_CHECK(json.find("\"fighter2Crc\"") != std::string::npos);
+			SEV0_CHECK(json.find("\"fighter3Crc\"") != std::string::npos);
+			SEV0_CHECK(json.find("\"fighterSubFieldDiffs\"") != std::string::npos);
+			SEV0_CHECK(json.find("\"motion\"") != std::string::npos);
+			SEV0_CHECK(json.find("\"posture\"") != std::string::npos);
+
+			for (int s = 0; s < 4; ++s) peers[s].Shutdown();
+			REACHED("v0319_4p_peer_slot_attribution_no_mask0_clobber");
+		}
+
+		std::printf("[OK] TestV0319Frame0CancelModulePaddingAnd4PSubFieldAttribution\n");
+	}
 }
 
 int main()
@@ -1415,6 +2148,8 @@ int main()
 	TestV0318P01DesyncReplayGatingAndResimCountdown();
 	TestV0318P01AndP05TelemetryHandoverAndDesyncDiag();
 	TestV0318P03PostS4cpPostS4ssSetupKeyBarrier();
+	TestV0319Frame0ReadyBarrierAndStaleLoadPingFilter();
+	TestV0319Frame0CancelModulePaddingAnd4PSubFieldAttribution();
 
 	// Deep-path reachability gate: ensure every critical fix path actually executed!
 	static constexpr const char* kRequiredTags[] = {
@@ -1458,6 +2193,15 @@ int main()
 		"p0_3_stage_id_mismatch_aborts_before_frame0",
 		"p0_3_stage_form_mismatch_aborts_before_frame0",
 		"p0_3_legacy_peer_without_s4sk_compat",
+		"v0319_frame0_barrier_dly1_and_dly2_zero_frame11_stall",
+		"v0319_frame0_barrier_multigame_reset_isolated",
+		"v0319_frame0_barrier_legacy_peer_compat",
+		"v0319_stale_load_stall_ping_filtered",
+		"v0319_frame0_barrier_3p_room_ffa_verified",
+		"v0319_cancel_module_tail_padding_immune",
+		"v0319_all_8_fighter_subfields_attributed",
+		"v0319_digest_v3_and_v2_wire_roundtrip",
+		"v0319_4p_peer_slot_attribution_no_mask0_clobber",
 	};
 	for (const char* tag : kRequiredTags)
 	{

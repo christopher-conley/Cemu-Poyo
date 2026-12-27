@@ -67,6 +67,7 @@ namespace ForGloryOnline::OnlineChatUi
 	{
 		bool active = false;
 		bool inMatch = false;
+		bool matchEnding = false;
 		bool onCss = false;
 		bool onStageSelect = false;
 		bool isRoom = false;
@@ -173,6 +174,13 @@ namespace ForGloryOnline::OnlineChatUi
 	// top-left Ping indicator can sit cleanly alongside Chat (T) without overlap.
 	void GetLastRenderedRect(bool& outVisible, bool& outCollapsed,
 	                         float& outX0, float& outY0, float& outX1, float& outY1) noexcept;
+
+	// True when the right-hand sub-header code label should be shown (omitted when empty
+	// or already identical to a displayed opponent label, avoiding "LOC#2  LOC#2" duplicates).
+	bool ShouldDisplayMenuBarCode(const FrameInput& frame) noexcept;
+
+	// Last rendered window opacity (0.0f when idle/empty/matchEnding faded out in-match, 1.0f active).
+	float GetLastRenderedAlpha() noexcept;
 
 	// True when chat has been rendered active on the last frame (or explicitly activated).
 	bool IsShown() noexcept;

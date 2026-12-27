@@ -521,10 +521,15 @@ namespace Smash4Online::Detail
 		WriteCssRuleBlock(true, setup.teamBattle, setup.stockCount, setup.timeMinutes, setup.teamAttack,
 			pauseEnabled, style, damageRatio, scoreDisplay, damageGauge, handicapMode);
 		uint32_t rememberedMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+		int localMatchSlot = 0;
 		{
 			std::lock_guard lk(g_mtx);
 			g_activeSetup.pauseEnabled = pauseEnabled;
 			rememberedMiiSlot = g_rememberedMiiSlot;
+			if (g_hasActiveHandover && g_activeHandover.localSlot >= 0 && g_activeHandover.localSlot < 8)
+				localMatchSlot = g_activeHandover.localSlot;
+			else if (g_inRoomSessionMode && g_lastRoomLocalSlot >= 0 && g_lastRoomLocalSlot < 4)
+				localMatchSlot = g_lastRoomLocalSlot;
 		}
 		g_activeMatchPauseEnabled.store(pauseEnabled, std::memory_order_release);
 
@@ -608,9 +613,16 @@ namespace Smash4Online::Detail
 					uint32_t liveMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
 					if (memory_isAddressRangeAccessible(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 4u))
 						liveMiiSlot = ReadBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff);
-					const uint32_t validMiiSlot = ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(
-						p.fighterId, liveMiiSlot,
-						(slot == 0u) ? rememberedMiiSlot : ForGloryOnline::Hygiene::kInvalidMiiSaveSlot);
+					const bool isLocalSlot = (static_cast<int>(slot) == localMatchSlot);
+					const uint32_t validMiiSlot = isLocalSlot
+						? ForGloryOnline::Hygiene::ResolvePostMatchCssMiiSaveSlot(
+							  p.fighterId, rememberedMiiSlot, liveMiiSlot,
+							  [](uint32_t candSlot, uint8_t expectedClass) noexcept {
+								  return ForGloryOnline::Extensions::IsSystemDataMiiSlotMatchingClass(
+									  candSlot, expectedClass);
+							  })
+						: ForGloryOnline::Hygiene::ResolveValidCssMiiSaveSlot(
+							  p.fighterId, liveMiiSlot, ForGloryOnline::Hygiene::kInvalidMiiSaveSlot);
 					smash4_online::CustomMiiSyncRecord resolved{};
 					if (ResolveLocalRenderMiiForSlot(slot, p, setup.allowCustomMiiSize, resolved))
 					{
@@ -1039,7 +1051,9 @@ namespace Smash4Online::Detail
 		       g_inOnlineStageStrike.load(std::memory_order_acquire) ||
 		       g_pendingReplaceSceneNameVa.load(std::memory_order_acquire) != 0u ||
 		       g_pendingLaunch ||
-		       g_pendingSaltyRunback;
+		       g_pendingSaltyRunback ||
+		       g_pendingReenterStageSelectAfterCss ||
+		       (g_pairedRematchState == PairedRematchState::PendingCssEntry);
 	}
 
 	bool CanPollLiveCssNameTagLocked(bool includeTestOverride) noexcept
@@ -1862,8 +1876,13 @@ namespace Smash4Online
 			sum.frame = simFrame;
 			sum.rngCrc = xv2.rng_crc;
 			sum.globalCrc = xv2.global_crc;
+			sum.fighterCrcs = xv2.fighters_crc;
 			sum.f0Crc = xv2.fighters_crc[0];
 			sum.f1Crc = xv2.fighters_crc[1];
+			sum.fighterSubCrc16 = xv2.fighter_sub_crc16;
+			sum.slotCount = std::clamp<uint8_t>(xv2.slot_count, 2u, 8u);
+			sum.hasExtendedSlots = true;
+			sum.hasSubFields = true;
 			sum.valid = true;
 			auto& cache = CrossplayDigestCache();
 			std::lock_guard lk(cache.mtx);

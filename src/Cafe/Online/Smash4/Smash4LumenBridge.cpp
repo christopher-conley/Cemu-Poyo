@@ -105,11 +105,34 @@ namespace Smash4Online::Detail
 		dst[24] = 0xFFu;
 		if (fid >= 1u && fid <= 3u)
 		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			uint32_t liveMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
+			if (slotIdx >= 0 && slotIdx < 8)
+			{
+				const uint32_t liveSlotVa = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride + 0x18u + 0x40u;
+				if (memory_isAddressRangeAccessible(liveSlotVa, 4u))
+					liveMiiSlot = ReadBE32(liveSlotVa);
+			}
+			(void)ForGloryOnline::Extensions::PopulateEntry92MiiFieldsFromSystemData(
+				dst,
+				static_cast<uint32_t>(std::max(slotIdx, 0)),
+				fid,
+				miiSlot,
+				liveMiiSlot,
+				GetActiveOnlineCustomMiiSize(),
+				/*injectGuestMiiManager=*/true);
+#else
 			const uint32_t resolvedMii = (miiSlot < 99u) ? miiSlot : static_cast<uint32_t>(fid - 1u);
+			const uint32_t slotId = (slotIdx >= 0 && slotIdx < 4) ? static_cast<uint32_t>(slotIdx) : 0xFFu;
+			dst[0x3Cu] = static_cast<uint8_t>((slotId >> 24) & 0xFFu);
+			dst[0x3Du] = static_cast<uint8_t>((slotId >> 16) & 0xFFu);
+			dst[0x3Eu] = static_cast<uint8_t>((slotId >> 8) & 0xFFu);
+			dst[0x3Fu] = static_cast<uint8_t>(slotId & 0xFFu);
 			dst[0x40u] = static_cast<uint8_t>((resolvedMii >> 24) & 0xFFu);
 			dst[0x41u] = static_cast<uint8_t>((resolvedMii >> 16) & 0xFFu);
 			dst[0x42u] = static_cast<uint8_t>((resolvedMii >> 8) & 0xFFu);
 			dst[0x43u] = static_cast<uint8_t>(resolvedMii & 0xFFu);
+#endif
 		}
 		// Preserve existing LocalCssBlock[slot] + 0x5C (entry92 + 0x44..0x59, 22B UTF-16BE nametag)
 		// for Human slots so CommitSlotEntry (START auto-drop, restore pick, X/Y team shade, Room
@@ -220,6 +243,36 @@ namespace Smash4Online::Detail
 					else if (res == 1u || res == 3u)
 						RespondRankedPingCheck(false);
 				}
+				else if (purpose == NativePopupPurpose::ConnectOnlineConfirm)
+				{
+					const ConnectOnlinePopupOutcome outcome = ResolveConnectOnlinePopupOutcome(res);
+					if (outcome == ConnectOnlinePopupOutcome::OpenOnlineMenu)
+					{
+						EnsureBrawlOnlineCoreInit();
+						if (MaybePromptMaintenanceIfBlocked(/*allowRefresh=*/true) ||
+						    MaybePromptUpdateRequiredIfBlocked(/*allowRefresh=*/true))
+						{
+							ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(false);
+							g_onlineMenuTransitionState.ClearMainMenuOpenFlow();
+							cemuLog_log(LogType::Force, "[Smash4OnlineUI] 'Connect to {}?' confirmed (res=0) -> blocked by native maintenance/update popup",
+								BrandName());
+						}
+						else
+						{
+							ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(true);
+							g_onlineMenuTransitionState.openOnlineMenuFromMain.store(true, std::memory_order_release);
+							cemuLog_log(LogType::Force, "[Smash4OnlineUI] 'Connect to {}?' confirmed (res=0) -> opening MenuViewWifiScene",
+								BrandName());
+						}
+					}
+					else
+					{
+						ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetOnlineMode(false);
+						g_onlineMenuTransitionState.ClearMainMenuOpenFlow();
+						cemuLog_log(LogType::Force, "[Smash4OnlineUI] 'Connect to {}?' declined (res={}) -> staying on Main Menu",
+							BrandName(), res);
+					}
+				}
 #if defined(ENABLE_4GLORY_PLUGIN)
 				else if (purpose == NativePopupPurpose::UpdateRequiredConfirm)
 				{
@@ -272,15 +325,26 @@ namespace Smash4Online::Detail
 					SetMsbtOverride("MmenPopup_button_2", "Play");
 					SetMsbtOverride("MmenPopup_button_1", "Cancel");
 				}
+				else
+				{
+					// Restore authentic native button labels ("No" / "OK") for ConnectOnlineConfirm,
+					// UpdateRequiredConfirm/Notice, and OnlineMenuNotice popups.
+					ClearMsbtOverride("MmenPopup_button_1");
+					ClearMsbtOverride("MmenPopup_button_2");
+				}
 				uint8_t* p = memory_getPointerFromVirtualOffset(popupParamVa);
 				std::memset(p, 0, 0xAC4u);
 				PoyoBridge::CallGuest(ctx, kVaPopupParamCtor, popupParamVa);
 				WriteRawUtf16Be(popupParamVa + 0x430u, req.bodyUtf8, 510u);
 				p[0x52] = 1u;
-				p[0x1C] = static_cast<uint8_t>((req.focusBtn >> 24) & 0xFFu);
-				p[0x1D] = static_cast<uint8_t>((req.focusBtn >> 16) & 0xFFu);
-				p[0x1E] = static_cast<uint8_t>((req.focusBtn >> 8) & 0xFFu);
-				p[0x1F] = static_cast<uint8_t>(req.focusBtn & 0xFFu);
+				// PopupManager::open (0x02880E10) reads initial focusBtn from mgr+0x28 = param+0x14
+				// (do NOT overwrite param+0x1C..+0x24 which PopupParam::ctor initializes via 0x03360290).
+				p[0x14] = static_cast<uint8_t>((req.focusBtn >> 24) & 0xFFu);
+				p[0x15] = static_cast<uint8_t>((req.focusBtn >> 16) & 0xFFu);
+				p[0x16] = static_cast<uint8_t>((req.focusBtn >> 8) & 0xFFu);
+				p[0x17] = static_cast<uint8_t>(req.focusBtn & 0xFFu);
+				p[0x50] = 1u; // TV screen (matches vanilla WifiViewTopScene 0x022BD294)
+				p[0x51] = 0u;
 				p[0x58] = 0u; // 0 = accept controller input (1 disables PopupManager pad loop at 0x0287FAFC!)
 				p[0x59] = 0u;
 				PoyoBridge::CallGuest(ctx, kVaPopupManagerOpen, mgr, req.kind, popupParamVa);
@@ -830,6 +894,8 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookBtn08CustomWidgetRefresh(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		if (IsCssVisualRefreshSuppressedDuringTransition())
+			return PoyoBridge::GuestHookAction::Return;
 		const uint32_t w = ctx.gpr[3];
 		if (w >= 0x10000000u)
 		{
@@ -1175,6 +1241,8 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookPanelNothingSetVisible(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		if (IsCssVisualRefreshSuppressedDuringTransition())
+			return PoyoBridge::GuestHookAction::Return;
 		const uint32_t w = ctx.gpr[3];
 		int slotIdx = -1;
 		if (w >= 0x10000000u && memory_isAddressRangeAccessible(w + 0x18u, 1u))
@@ -1204,6 +1272,8 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookPanelCtrRefresh(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		if (IsCssVisualRefreshSuppressedDuringTransition())
+			return PoyoBridge::GuestHookAction::Return;
 		const uint32_t w = ctx.gpr[3];
 		int slotIdx = -1;
 		if (w >= 0x10000000u && memory_isAddressRangeAccessible(w + 0x18u, 1u))

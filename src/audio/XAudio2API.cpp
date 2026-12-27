@@ -305,7 +305,8 @@ void XAudio2API::SubmitPendingLocked(bool allowFadeDrain)
 		if (m_ring.IsRepriming() && !needsFade && buffered < policy.reprimeThresholdFrames)
 			break;
 
-		m_ring.Pull(m_audio_buffer[m_offset].get(), m_samplesPerBlock, delay);
+		const size_t hwFrames = static_cast<size_t>(queued) * m_samplesPerBlock;
+		m_ring.Pull(m_audio_buffer[m_offset].get(), m_samplesPerBlock, delay, hwFrames);
 		XAUDIO2_BUFFER buffer{};
 		buffer.AudioBytes = m_bytesPerBlock;
 		buffer.pAudioData = m_audio_buffer[m_offset].get();

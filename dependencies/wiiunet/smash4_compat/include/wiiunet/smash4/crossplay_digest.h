@@ -57,6 +57,21 @@ inline constexpr uint32_t kAccGroundOff = 0x2Cu;
 inline constexpr uint32_t kAccMotionOff = 0x44u;
 inline constexpr uint32_t kAccCancelOff = 0x94u;
 
+// Per-fighter semantic sub-field indices (bitmask 1u << idx) for instant fighter desync attribution.
+inline constexpr uint8_t kFighterSubFieldDamage = 0u;   // entry+0xB4 (4B float damage)
+inline constexpr uint8_t kFighterSubFieldCtrl = 1u;     // ctrl+0x08 (12B buttons/stick)
+inline constexpr uint8_t kFighterSubFieldPosture = 2u;  // posture+0x10 (20B pos) & +0x60 (4B lr)
+inline constexpr uint8_t kFighterSubFieldStatus = 3u;   // status+0x40 (4B count) & +0x48 (8B kind)
+inline constexpr uint8_t kFighterSubFieldKinetic = 4u;  // kinetic+0x10 (12B 3xf32)
+inline constexpr uint8_t kFighterSubFieldGround = 5u;   // ground+0x80 (8B 2xf32)
+inline constexpr uint8_t kFighterSubFieldMotion = 6u;   // motion+0x38 (12B) & +0x58 (4B)
+inline constexpr uint8_t kFighterSubFieldCancel = 7u;   // cancel+0x0C (6B: status_kind + enable + disabled)
+inline constexpr size_t kFighterSubFieldCount = 8u;
+
+inline constexpr uint16_t fold_crc32_u16(uint32_t c) noexcept {
+    return static_cast<uint16_t>((c & 0xFFFFu) ^ (c >> 16u));
+}
+
 inline constexpr uint64_t kGameplayDigestSeed = 0x47414D45ull;  // "GAME"
 inline constexpr uint64_t kCrossplayV2Seed = 0x58504C32ull;     // "XPL2"
 
@@ -90,6 +105,20 @@ inline uint32_t crc_checked_span(uint32_t seed, uint8_t tag, ReadFn&& read_fn, u
     const uint32_t clamped = std::min<uint32_t>(len, static_cast<uint32_t>(sizeof(buf)));
     const bool ok = read_fn(addr, clamped, buf);
     return crc_append_span(seed, tag, ok, buf, clamped);
+}
+
+template <typename ReadFn>
+inline void crc_checked_span_pair(uint32_t& running_crc,
+                                  uint32_t& subfield_crc,
+                                  uint8_t tag,
+                                  ReadFn&& read_fn,
+                                  uint32_t addr,
+                                  uint32_t len) noexcept {
+    uint8_t buf[512]{};
+    const uint32_t clamped = std::min<uint32_t>(len, static_cast<uint32_t>(sizeof(buf)));
+    const bool ok = read_fn(addr, clamped, buf);
+    running_crc = crc_append_span(running_crc, tag, ok, buf, clamped);
+    subfield_crc = crc_append_span(subfield_crc, tag, ok, buf, clamped);
 }
 
 template <typename ReadFn, typename Hasher>
@@ -207,7 +236,9 @@ inline void hash_gameplay_guest_state_xxh64(Hasher& h, ReadFn&& read_fn, uint64_
 
         uint32_t cancel_ptr = 0u;
         if (read_be32(read_fn, acc_ptr + kAccCancelOff, cancel_ptr) && valid_mem2_ptr(cancel_ptr)) {
-            xxh_checked_span(h, 0x27u, read_fn, cancel_ptr + 0x0Cu, 8u);
+            // USA v304 CancelModule ctor (0x02E6F2D8, sizeof=0x14): +0x0C..+0x11 only;
+            // +0x12..+0x13 are uninitialized C++ struct tail padding on non-zeroing ExpHeap.
+            xxh_checked_span(h, 0x27u, read_fn, cancel_ptr + 0x0Cu, 6u);
         }
     }
 }
@@ -219,6 +250,7 @@ struct CrossplayDigestV2 {
     uint32_t rng_crc = 0u;                  // Master PRNG Slot 0 + Slot 2 + metadata
     uint32_t global_crc = 0u;               // MatchFrameCounter + MatchResult[8] + NoContest
     std::array<uint32_t, 8> fighters_crc{}; // Per-slot fighter module CRCs
+    std::array<std::array<uint16_t, kFighterSubFieldCount>, 8> fighter_sub_crc16{};
     uint8_t active_fighter_mask = 0u;
     uint8_t slot_count = 0u;
 
@@ -263,6 +295,19 @@ inline CrossplayDigestDiff diff_crossplay_digests(const CrossplayDigestV2& a,
     d.identical = !d.rng_mismatch && !d.global_mismatch && !d.slot_count_mismatch &&
                   d.fighter_mismatch_mask == 0u && a.combined_xxh64 == b.combined_xxh64;
     return d;
+}
+
+inline uint8_t diff_fighter_subfields(const CrossplayDigestV2& a,
+                                      const CrossplayDigestV2& b,
+                                      uint8_t slot) noexcept {
+    if (slot >= 8u) return 0u;
+    uint8_t mask = 0u;
+    for (uint8_t k = 0u; k < kFighterSubFieldCount; ++k) {
+        if (a.fighter_sub_crc16[slot][k] != b.fighter_sub_crc16[slot][k]) {
+            mask |= static_cast<uint8_t>(1u << k);
+        }
+    }
+    return mask;
 }
 
 template <typename ReadFn>
@@ -323,11 +368,12 @@ inline CrossplayDigestV2 compute_crossplay_digest_v2(ReadFn&& read_fn, uint64_t 
             }
             out.active_fighter_mask |= static_cast<uint8_t>(1u << slot);
 
-            fc = crc_checked_span(fc, 0x10u, read_fn, entry_ptr + kEntryDamageOff, 4u);
+            std::array<uint32_t, kFighterSubFieldCount> sub{};
+            crc_checked_span_pair(fc, sub[kFighterSubFieldDamage], 0x10u, read_fn, entry_ptr + kEntryDamageOff, 4u);
 
             uint32_t ctrl_ptr = 0u;
             if (read_be32(read_fn, entry_ptr + kEntryCtrlPtrOff, ctrl_ptr) && valid_mem2_ptr(ctrl_ptr)) {
-                fc = crc_checked_span(fc, 0x11u, read_fn, ctrl_ptr + kCtrlButtonsOff, 12u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldCtrl], 0x11u, read_fn, ctrl_ptr + kCtrlButtonsOff, 12u);
             }
 
             uint32_t fighter_ptr = 0u;
@@ -338,44 +384,52 @@ inline CrossplayDigestV2 compute_crossplay_digest_v2(ReadFn&& read_fn, uint64_t 
                 !valid_mem2_ptr(acc_ptr)) {
                 const uint8_t no_acc = 0u;
                 out.fighters_crc[slot] = crc32(&no_acc, 1u, fc);
+                for (size_t k = 0u; k < kFighterSubFieldCount; ++k) {
+                    out.fighter_sub_crc16[slot][k] = fold_crc32_u16(sub[k]);
+                }
                 continue;
             }
 
             uint32_t posture_ptr = 0u;
             if (read_be32(read_fn, acc_ptr + kAccPostureOff, posture_ptr) && valid_mem2_ptr(posture_ptr)) {
-                fc = crc_checked_span(fc, 0x20u, read_fn, posture_ptr + 0x10u, 20u);
-                fc = crc_checked_span(fc, 0x21u, read_fn, posture_ptr + 0x60u, 4u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldPosture], 0x20u, read_fn, posture_ptr + 0x10u, 20u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldPosture], 0x21u, read_fn, posture_ptr + 0x60u, 4u);
             }
 
             uint32_t status_ptr = 0u;
             if (read_be32(read_fn, acc_ptr + kAccStatusOff, status_ptr) && valid_mem2_ptr(status_ptr)) {
                 // Skip raw MEM2 heap pointers at +0x3C and +0x44; hash status table count (+0x40)
                 // and status_kind / prev_status_kind (+0x48..+0x4F) only.
-                fc = crc_checked_span(fc, 0x22u, read_fn, status_ptr + 0x40u, 4u);
-                fc = crc_checked_span(fc, 0x28u, read_fn, status_ptr + 0x48u, 8u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldStatus], 0x22u, read_fn, status_ptr + 0x40u, 4u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldStatus], 0x28u, read_fn, status_ptr + 0x48u, 8u);
             }
 
             uint32_t kinetic_ptr = 0u;
             if (read_be32(read_fn, acc_ptr + kAccKineticOff, kinetic_ptr) && valid_mem2_ptr(kinetic_ptr)) {
-                fc = crc_checked_span(fc, 0x23u, read_fn, kinetic_ptr + 0x10u, 12u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldKinetic], 0x23u, read_fn, kinetic_ptr + 0x10u, 12u);
             }
 
             uint32_t ground_ptr = 0u;
             if (read_be32(read_fn, acc_ptr + kAccGroundOff, ground_ptr) && valid_mem2_ptr(ground_ptr)) {
-                fc = crc_checked_span(fc, 0x24u, read_fn, ground_ptr + 0x80u, 8u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldGround], 0x24u, read_fn, ground_ptr + 0x80u, 8u);
             }
 
             uint32_t motion_ptr = 0u;
             if (read_be32(read_fn, acc_ptr + kAccMotionOff, motion_ptr) && valid_mem2_ptr(motion_ptr)) {
-                fc = crc_checked_span(fc, 0x25u, read_fn, motion_ptr + 0x38u, 12u);
-                fc = crc_checked_span(fc, 0x26u, read_fn, motion_ptr + 0x58u, 4u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldMotion], 0x25u, read_fn, motion_ptr + 0x38u, 12u);
+                crc_checked_span_pair(fc, sub[kFighterSubFieldMotion], 0x26u, read_fn, motion_ptr + 0x58u, 4u);
             }
 
             uint32_t cancel_ptr = 0u;
             if (read_be32(read_fn, acc_ptr + kAccCancelOff, cancel_ptr) && valid_mem2_ptr(cancel_ptr)) {
-                fc = crc_checked_span(fc, 0x27u, read_fn, cancel_ptr + 0x0Cu, 8u);
+                // USA v304 CancelModule ctor (0x02E6F2D8, sizeof=0x14): initializes +0x0C (int32),
+                // +0x10 (u8), +0x11 (u8) only; +0x12..+0x13 are uninitialized ExpHeap tail padding.
+                crc_checked_span_pair(fc, sub[kFighterSubFieldCancel], 0x27u, read_fn, cancel_ptr + 0x0Cu, 6u);
             }
             out.fighters_crc[slot] = fc;
+            for (size_t k = 0u; k < kFighterSubFieldCount; ++k) {
+                out.fighter_sub_crc16[slot][k] = fold_crc32_u16(sub[k]);
+            }
         }
     }
 

@@ -178,41 +178,22 @@ namespace Smash4Online::Detail
 	bool TryOpenPreMatchRelayBridge(const BrawlOnlineCore::MatchHandover& ho,
 	                                uint16_t localTransportPort,
 	                                bool sockIsV6,
-	                                std::unique_ptr<wiiunet::RelayClient>& relayOut,
+	                                std::shared_ptr<wiiunet::RelayClient>& relayOut,
 	                                std::vector<std::pair<int, Online::UdpEndpoint>>& remotesOut) noexcept
 	{
 		relayOut.reset();
 		if (ho.relayHost.empty() || ho.relayPort == 0u || localTransportPort == 0u)
 			return false;
 
-		ForGloryOnline::CoreBackend::NatTraversal::Ipv6HandoverBinding v6Bind{};
-		if (!ho.relayOnly)
-			v6Bind = ForGloryOnline::CoreBackend::NatTraversal::GlobalNatTraversal().ReleaseIpv6PortForBind();
-
-		wiiunet::RelayConfig rcfg = ForGloryOnline::CoreBackend::Detail::BuildPreMatchRelayConfig(
-			ho, v6Bind.externalPort6, v6Bind.bindHost6);
-		if (rcfg.peers.empty())
-			return false;
-
-		auto relay = std::make_unique<wiiunet::RelayClient>();
 		std::string err;
-		bool opened = relay->open(rcfg, err);
-		if (!opened && (rcfg.external_port != 0u || rcfg.external_port6 != 0u))
+		auto relay = ForGloryOnline::CoreBackend::Detail::AcquireOrReusePreMatchRelay(
+			ho, localTransportPort, &err);
+		if (!relay)
 		{
-			// Fallback to ephemeral external ports if ho.localPort/external_port6 cannot be rebound immediately.
-			rcfg.external_port = 0u;
-			rcfg.external_port6 = 0u;
-			err.clear();
-			opened = relay->open(rcfg, err);
-		}
-		if (!opened || !relay->start(err))
-		{
-			relay->close();
-			cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] RelayClient open/start failed ({}:{}): {}",
+			cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] Persistent RelayClient open/reuse failed ({}:{}): {}",
 				ho.relayHost, ho.relayPort, err);
 			return false;
 		}
-		relay->set_local_transport_port(localTransportPort);
 		const auto bridges = relay->bridge_endpoints();
 		std::vector<std::pair<int, Online::UdpEndpoint>> resolved;
 		for (const auto& bep : bridges)
@@ -223,21 +204,23 @@ namespace Smash4Online::Detail
 		}
 		if (resolved.empty())
 		{
-			relay->close();
+			ForGloryOnline::CoreBackend::Detail::DetachPreMatchRelayPhase(relay);
 			return false;
 		}
 		remotesOut = std::move(resolved);
 		relayOut = std::move(relay);
-		cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] Opened SM4R bridge (match={}, slot={}, bridgePort={}, extPort={}, extPort6={}, relay={}:{}, peers={})",
-			rcfg.match_id, rcfg.local_slot, localTransportPort, rcfg.external_port, rcfg.external_port6, ho.relayHost, ho.relayPort, remotesOut.size());
+		cemuLog_log(LogType::Force, "[Smash4PreMatchRelay] Attached persistent SM4R bridge (match={}, slot={}, bridgePort={}, extPort={}, extPort6={}, relay={}:{}, peers={})",
+			ho.relayRoomId ? ho.relayRoomId : 1u, ho.localSlot, localTransportPort,
+			relayOut->external_bound_port(), relayOut->external_bound_port6(),
+			ho.relayHost, ho.relayPort, remotesOut.size());
 		return true;
 	}
 
 	// Opens the pre-match PeerUdpSocket without squatting on ho.localPort when TryOpenPreMatchRelayBridge
-	// is active, so RelayClient binds ho.localPort (+ IPv6 probe6 port) directly and keeps WAN NAT pinholes alive.
+	// is active, reusing ONE persistent RelayClient across S4PG/S4CP/S4SS/S4MS -> BattleScene with zero unbind gap.
 	bool OpenPreMatchSocketWithRelayBridge(const BrawlOnlineCore::MatchHandover& ho,
 	                                       Online::PeerUdpSocket& sockOut,
-	                                       std::unique_ptr<wiiunet::RelayClient>& relayOut,
+	                                       std::shared_ptr<wiiunet::RelayClient>& relayOut,
 	                                       std::vector<std::pair<int, Online::UdpEndpoint>>& remotesOut) noexcept
 	{
 		sockOut.Close();
@@ -274,7 +257,7 @@ namespace Smash4Online::Detail
 	std::mutex g_s4pgMtx;
 	Online::PeerUdpSocket g_s4pgSock;
 #if defined(ENABLE_4GLORY_PLUGIN)
-	std::unique_ptr<wiiunet::RelayClient> g_s4pgRelay;
+	std::shared_ptr<wiiunet::RelayClient> g_s4pgRelay;
 #endif
 	std::vector<Online::UdpEndpoint> g_s4pgRemotes;
 	uint32_t g_s4pgMatchHash = 0;
@@ -285,7 +268,7 @@ namespace Smash4Online::Detail
 	std::mutex g_s4cpMtx;
 	Online::PeerUdpSocket g_s4cpSock;
 #if defined(ENABLE_4GLORY_PLUGIN)
-	std::unique_ptr<wiiunet::RelayClient> g_s4cpRelay;
+	std::shared_ptr<wiiunet::RelayClient> g_s4cpRelay;
 #endif
 	std::vector<std::pair<int, Online::UdpEndpoint>> g_s4cpRemotes;
 	std::chrono::steady_clock::time_point g_s4cpNextSend{};
@@ -306,13 +289,13 @@ namespace Smash4Online::Detail
 	void CloseS4pgSocket() noexcept
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> relayToClose;
+		std::shared_ptr<wiiunet::RelayClient> relayToDetach;
 #endif
 		{
 			std::lock_guard lk(g_s4pgMtx);
 			g_s4pgSock.Close();
 #if defined(ENABLE_4GLORY_PLUGIN)
-			relayToClose = std::move(g_s4pgRelay);
+			relayToDetach = std::move(g_s4pgRelay);
 #endif
 			g_s4pgRemotes.clear();
 			g_s4pgMatchHash = 0;
@@ -320,29 +303,29 @@ namespace Smash4Online::Detail
 			g_s4pgTeardownDecision = 0u;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (relayToClose)
-			relayToClose->close();
+		if (relayToDetach)
+			ForGloryOnline::CoreBackend::Detail::DetachPreMatchRelayPhase(relayToDetach);
 #endif
 	}
 
 	void CloseS4cpSocket() noexcept
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> relayToClose;
+		std::shared_ptr<wiiunet::RelayClient> relayToDetach;
 #endif
 		{
 			std::lock_guard lk(g_s4cpMtx);
 			g_s4cpSock.Close();
 #if defined(ENABLE_4GLORY_PLUGIN)
-			relayToClose = std::move(g_s4cpRelay);
+			relayToDetach = std::move(g_s4cpRelay);
 #endif
 			g_s4cpRemotes.clear();
 			g_s4cpTeardown.Reset(0u, 0u);
 			g_s4cpPeerMiiSync.waitStartMs = 0u;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (relayToClose)
-			relayToClose->close();
+		if (relayToDetach)
+			ForGloryOnline::CoreBackend::Detail::DetachPreMatchRelayPhase(relayToDetach);
 #endif
 	}
 
@@ -366,7 +349,7 @@ namespace Smash4Online::Detail
 	std::mutex g_s4ssMtx;
 	Online::PeerUdpSocket g_s4ssSock;
 #if defined(ENABLE_4GLORY_PLUGIN)
-	std::unique_ptr<wiiunet::RelayClient> g_s4ssRelay;
+	std::shared_ptr<wiiunet::RelayClient> g_s4ssRelay;
 #endif
 	std::vector<Online::UdpEndpoint> g_s4ssRemotes;
 	uint32_t g_s4ssMatchHash = 0;
@@ -376,20 +359,20 @@ namespace Smash4Online::Detail
 	void CloseS4ssSocket() noexcept
 	{
 #if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> relayToClose;
+		std::shared_ptr<wiiunet::RelayClient> relayToDetach;
 #endif
 		{
 			std::lock_guard lk(g_s4ssMtx);
 			g_s4ssSock.Close();
 #if defined(ENABLE_4GLORY_PLUGIN)
-			relayToClose = std::move(g_s4ssRelay);
+			relayToDetach = std::move(g_s4ssRelay);
 #endif
 			g_s4ssRemotes.clear();
 			g_s4ssMatchHash = 0;
 		}
 #if defined(ENABLE_4GLORY_PLUGIN)
-		if (relayToClose)
-			relayToClose->close();
+		if (relayToDetach)
+			ForGloryOnline::CoreBackend::Detail::DetachPreMatchRelayPhase(relayToDetach);
 #endif
 		std::lock_guard lk(g_mtx);
 		g_s4ssRemoteHover = {};
@@ -401,7 +384,7 @@ namespace Smash4Online::Detail
 		Online::PeerUdpSocket sock;
 		std::vector<Online::UdpEndpoint> remotes;
 #if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> s4ssRelay;
+		std::shared_ptr<wiiunet::RelayClient> s4ssRelay;
 		std::vector<std::pair<int, Online::UdpEndpoint>> pairedRemotes;
 		if (!OpenPreMatchSocketWithRelayBridge(ho, sock, s4ssRelay, pairedRemotes))
 		{
@@ -428,7 +411,7 @@ namespace Smash4Online::Detail
 		{
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (s4ssRelay)
-				s4ssRelay->close();
+				ForGloryOnline::CoreBackend::Detail::DetachPreMatchRelayPhase(s4ssRelay);
 #endif
 			return;
 		}
@@ -1011,6 +994,9 @@ namespace Smash4Online::Detail
 			SendS4ssPeerLeaveBurst();
 		CloseS4ssSocket();
 		CloseS4cpSocket();
+#if defined(ENABLE_4GLORY_PLUGIN)
+		ForGloryOnline::CoreBackend::Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/sendPacket);
+#endif
 		g_cssDisconnectHoldFrames.store(0, std::memory_order_release);
 		for (auto& s : g_srcInput)
 			s.holdZ.Reset(/*keepWaitRelease=*/sendPacket);
@@ -1071,7 +1057,7 @@ namespace Smash4Online::Detail
 		CloseS4cpSocket();
 		Online::PeerUdpSocket sock;
 #if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> s4cpRelay;
+		std::shared_ptr<wiiunet::RelayClient> s4cpRelay;
 #endif
 		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1080,7 +1066,7 @@ namespace Smash4Online::Detail
 			if (remotes.empty())
 			{
 				if (s4cpRelay)
-					s4cpRelay->close();
+					ForGloryOnline::CoreBackend::Detail::DetachPreMatchRelayPhase(s4cpRelay);
 				s4cpRelay.reset();
 				sock.Close();
 			}
@@ -1176,7 +1162,7 @@ namespace Smash4Online::Detail
 		CloseS4cpSocket();
 		Online::PeerUdpSocket sock;
 #if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> s4cpRelay;
+		std::shared_ptr<wiiunet::RelayClient> s4cpRelay;
 #endif
 		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
 #if defined(ENABLE_4GLORY_PLUGIN)
@@ -1185,7 +1171,7 @@ namespace Smash4Online::Detail
 			if (remotes.empty())
 			{
 				if (s4cpRelay)
-					s4cpRelay->close();
+					ForGloryOnline::CoreBackend::Detail::DetachPreMatchRelayPhase(s4cpRelay);
 				s4cpRelay.reset();
 				sock.Close();
 			}
@@ -1439,6 +1425,9 @@ namespace Smash4Online::Detail
 				for (int k = 0; k < 3; ++k)
 					SendS4pgAnswer(txAns, measuredMs);
 				CloseS4pgSocket();
+#if defined(ENABLE_4GLORY_PLUGIN)
+				ForGloryOnline::CoreBackend::Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
+#endif
 				{
 					std::lock_guard lk(g_mtx);
 					g_pingCheckActive = false;
@@ -2311,7 +2300,7 @@ namespace Smash4Online::Detail
 		Online::PeerUdpSocket sock;
 		std::vector<std::pair<int, Online::UdpEndpoint>> remotes;
 #if defined(ENABLE_4GLORY_PLUGIN)
-		std::unique_ptr<wiiunet::RelayClient> preRelay;
+		std::shared_ptr<wiiunet::RelayClient> preRelay;
 		if (!OpenPreMatchSocketWithRelayBridge(ho, sock, preRelay, remotes))
 		{
 			cemuLog_log(LogType::Force, "[Smash4S4MS] Failed to open local UDP socket (port={}) - aborting match launch", ho.localPort);
@@ -3116,7 +3105,16 @@ namespace Smash4Online::Detail
 					}
 				}
 			}
-			preRelay->close();
+			if (mismatch)
+			{
+				ForGloryOnline::CoreBackend::Detail::ClosePersistentPreMatchRelay(/*sendDisconnectBurst=*/true);
+			}
+			else
+			{
+				// Keep the persistent RelayClient alive across BattleScene load with zero unbind gap;
+				// WiiuNetAdapter::OpenSocket() adopts this exact bound v4+v6 socket straight into Frame 0!
+				ForGloryOnline::CoreBackend::Detail::DetachPreMatchRelayPhase(preRelay);
+			}
 		}
 #endif
 		return mismatch ? PreMatchOutcome::Mismatch : PreMatchOutcome::Ok;

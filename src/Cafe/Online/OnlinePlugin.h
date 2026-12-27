@@ -85,6 +85,9 @@ namespace OnlinePlugin
 		                             uint32_t& hold, uint32_t& trig, uint32_t& release,
 		                             float& lx, float& ly, float& rx, float& ry) = 0;
 		virtual void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports) = 0;
+		// True while online menus (CSS, Stage Strike, modals, Practice waiting room) must
+		// suppress physical GameCube Adapter #2 (ports 4..7) outside active 5-8P rollback.
+		virtual bool ShouldBlockSecondaryGcAdapter() const { return false; }
 
 		// Overlay UI
 		virtual bool IsOverlayActive(bool padView) const = 0;
@@ -172,6 +175,7 @@ namespace OnlinePlugin
 	                     uint32_t& hold, uint32_t& trig, uint32_t& release,
 	                     float& lx, float& ly, float& rx, float& ry);
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports);
+	bool ShouldBlockSecondaryGcAdapter();
 
 	bool IsOverlayActive(bool padView);
 	bool WantsOverlayRender(bool padView);

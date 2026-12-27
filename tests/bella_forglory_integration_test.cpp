@@ -8713,7 +8713,7 @@ namespace
 			BFG_CHECK(Smash4Online::NeedsPracticeExitToCss(true, true));
 		}
 
-		// 2) PracticeScene START cancel (both crisp tap >= 2f and short hold >= 12f cancel after entry release):
+		// 2) PracticeScene START cancel (strict Hold START >= 36f after entry release; brief taps NEVER cancel):
 		{
 			bool waitRel = true;
 			int holdF = 0;
@@ -8724,14 +8724,14 @@ namespace
 			// Release clears waitRel without cancelling.
 			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(false, waitRel, holdF));
 			BFG_CHECK(!waitRel && holdF == 0);
-			// Single-frame bounce noise ignored.
-			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
-			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(false, waitRel, holdF));
-			// Deliberate 2-frame tap cancels on release.
-			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
-			BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
-			BFG_CHECK(Smash4Online::EvaluatePracticeCancelStart(false, waitRel, holdF));
-			BFG_CHECK(holdF == 0);
+			// Brief START taps (1..20 frames) must NEVER cancel on release.
+			for (int tapLen : { 1, 2, 12, 20 })
+			{
+				for (int f = 0; f < tapLen; ++f)
+					BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
+				BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(false, waitRel, holdF));
+				BFG_CHECK(holdF == 0);
+			}
 			// Continuous hold cancels on frame kPracticeCancelHoldThresholdFrames without waiting for release.
 			for (int i = 1; i < Smash4Online::kPracticeCancelHoldThresholdFrames; ++i)
 				BFG_CHECK(!Smash4Online::EvaluatePracticeCancelStart(true, waitRel, holdF));
@@ -8739,9 +8739,11 @@ namespace
 			BFG_CHECK(holdF == 0);
 		}
 
-		// 3) VPAD -> Smash4CrossplayHpad individual shoulder button parity (matches GameCubeAdapter & ProjectActiveControllerKeyConfigToGc):
+		// 3) VPAD -> Smash4CrossplayHpad individual shoulder button parity (Bug #201 fix:
+		//    honors Rollback::GetActiveMappedShoulderRouting(), NEVER mirroring ZL onto L!):
 		{
-			auto packSingleBtn = [](uint32_t vpadBtn) -> uint16_t {
+			Rollback::ResetActiveMappedShoulderRouting();
+			auto packSinglePad = [](uint32_t vpadBtn) -> GameCube::PadStatus {
 				Rollback::PadInput in{};
 				in.hasRawGC = false;
 				in.buttons = vpadBtn;
@@ -8751,16 +8753,22 @@ namespace
 				GameCube::PadStatus outGc{};
 				Rollback::UnpackWiiuNetBlobToPadInput(
 					blob, Rollback::WiiuNetWireMode::Smash4CrossplayHpad, /*gcMode=*/true, outPad, outGc);
-				return outGc.buttons;
+				return outGc;
 			};
-			// Left trigger (ZL=0x0080) and L (0x0020) MUST map strictly to GC L (NEVER GC Z!).
-			BFG_CHECK(packSingleBtn(0x0080u) == GameCube::BTN_L);
-			BFG_CHECK(packSingleBtn(0x0020u) == GameCube::BTN_L);
-			// Right trigger (ZR=0x0040) MUST map strictly to GC R (NEVER GC Z!).
-			BFG_CHECK(packSingleBtn(0x0040u) == GameCube::BTN_R);
-			// Right bumper (R=0x0010) and Minus (0x0004) MUST map strictly to GC Z (NEVER GC R!).
-			BFG_CHECK(packSingleBtn(0x0010u) == GameCube::BTN_Z);
-			BFG_CHECK(packSingleBtn(0x0004u) == GameCube::BTN_Z);
+			// Default retail Pro/GamePad parity (L=Shield, R=Shield, ZL=Grab, ZR=Grab):
+			// L (0x0020) -> GC L (+ digital triggerL=255), R (0x0010) -> GC R (+ triggerR=255),
+			// ZL (0x0080) -> GC Z, ZR (0x0040) -> GC Z, Minus (0x0004) -> GC Z. ZL MUST NOT mirror L!
+			const auto padL  = packSinglePad(0x0020u);
+			const auto padR  = packSinglePad(0x0010u);
+			const auto padZL = packSinglePad(0x0080u);
+			const auto padZR = packSinglePad(0x0040u);
+			const auto padM  = packSinglePad(0x0004u);
+			BFG_CHECK(padL.buttons == GameCube::BTN_L && padL.triggerL >= wiiunet::smash4::kTriggerMax && padL.triggerR == 0u);
+			BFG_CHECK(padR.buttons == GameCube::BTN_R && padR.triggerR >= wiiunet::smash4::kTriggerMax && padR.triggerL == 0u);
+			BFG_CHECK(padZL.buttons == GameCube::BTN_Z && padZL.triggerL == 0u);
+			BFG_CHECK(padZR.buttons == GameCube::BTN_Z && padZR.triggerR == 0u);
+			BFG_CHECK(padM.buttons == GameCube::BTN_Z);
+			BFG_CHECK(padZL.buttons != padL.buttons);
 
 			// ProGCC/Pro with BOTH L=Jump (0x02) and ZL=Shield (0x03) customized -> Left Trigger (ZL) takes priority for GC L.
 			std::array<uint8_t, 60> kc{};
@@ -8774,7 +8782,14 @@ namespace
 			BFG_CHECK(Smash4Online::ProjectActiveControllerKeyConfigToGc(kc, Smash4Online::LocalPadSource::Vpad));
 			BFG_CHECK(kc[0x00u] == 0x03u); // GC L <- ZL (Shield)
 			BFG_CHECK(kc[0x01u] == 0x03u); // GC R <- ZR (Shield)
-			BFG_CHECK(kc[0x02u] == 0x02u); // GC Z <- R (Jump)
+			BFG_CHECK(kc[0x02u] == 0x02u); // GC Z <- R/L (Jump)
+			Rollback::SetActiveMappedShoulderRouting(Smash4Online::ComputeMappedShoulderRouting(kc, false));
+			BFG_CHECK(packSinglePad(0x0080u).buttons == GameCube::BTN_L); // ZL -> GC L (Shield)
+			BFG_CHECK(packSinglePad(0x0080u).triggerL >= wiiunet::smash4::kTriggerMax);
+			BFG_CHECK(packSinglePad(0x0040u).buttons == GameCube::BTN_R); // ZR -> GC R (Shield)
+			BFG_CHECK(packSinglePad(0x0020u).buttons == GameCube::BTN_Z); // L -> GC Z (Jump)
+			BFG_CHECK(packSinglePad(0x0010u).buttons == GameCube::BTN_Z); // R -> GC Z (Jump)
+			Rollback::ResetActiveMappedShoulderRouting();
 		}
 
 		// 4) Canonical Ranked matchId resolution ("m-{match_id}-{session_seed:016x}"):
@@ -13415,7 +13430,7 @@ namespace
 			BFG_CHECK(rcfg.enable_low_ttl_opener);
 			BFG_CHECK(rcfg.enable_low_port_punch);
 			BFG_CHECK(rcfg.enable_port_stride_prediction);
-			BFG_CHECK(rcfg.direct_prefer_ms == 500u);
+			BFG_CHECK(rcfg.direct_prefer_ms == 3500u);
 			BFG_CHECK(rcfg.policy == wiiunet::RelayPolicy::kAuto);
 
 			// Open loopback local bridge socket on 0u (ephemeral) and RelayClient on ho.localPort!
@@ -13780,6 +13795,414 @@ namespace
 
 		std::printf("  [PASS] Suite 58: v0.3.18 Public-Room Routing Parity, Dynamic FFA<->Teams Sync & Direct Rematch SSS\n");
 	}
+
+	// =========================================================================
+	// Suite 59: v0.3.19 Native Vanilla Smash 4 GAME!/TIME! Sequence, 110f Slow-Mo
+	//           Parity, Zero Pre-GAME! Stall, Sudden Death Guard, Fadeout,
+	//           Display-Swap Leak Clear & Asymmetric Post-KO Desync Fence
+	// =========================================================================
+	void TestV0319NativeGameEndSequenceAndPostKoDesyncFence()
+	{
+		using namespace Smash4Online;
+
+		// 1. Retail BattleController::NeedsSuddenDeath (0x02FD1934) bit-exact mirror:
+		//    - Non-team tie (numWinners=2) with SD enabled -> true (MUST NOT set bit 16!).
+		//    - Non-team 1 winner -> false (arm bit 16).
+		//    - Team Battle tie (numWinTeams=2) -> true; Team Battle 1 winning team (2 winners on 1 team) -> false.
+		//    - Already in Sudden Death (inSuddenDeath58 != 0) or SD disabled (rulesA14 bit 11) -> false.
+		BFG_CHECK(IsRetailNeedsSuddenDeath(0u, 0u, 0u, false, 2u, 0u));
+		BFG_CHECK(!IsRetailNeedsSuddenDeath(0u, 0u, 0u, false, 1u, 0u));
+		BFG_CHECK(IsRetailNeedsSuddenDeath(0u, 0u, 0u, true, 4u, 2u));
+		BFG_CHECK(!IsRetailNeedsSuddenDeath(0u, 0u, 0u, true, 2u, 1u));
+		BFG_CHECK(!IsRetailNeedsSuddenDeath(0u, 0u, 1u, false, 2u, 0u));
+		BFG_CHECK(!IsRetailNeedsSuddenDeath(0x00100000u, 0u, 0u, false, 2u, 0u));
+		BFG_CHECK(!IsRetailNeedsSuddenDeath(0x00200020u, 0u, 0u, false, 2u, 0u));
+		BFG_CHECK(!IsRetailNeedsSuddenDeath(0u, 0x00000010u, 0u, false, 2u, 0u));
+
+		// 2. ShouldArmNativeNoResultGameEnd gating:
+		//    - Online + autoSkipResults + normal KO/TIME -> arm bit 16!
+		//    - Sudden Death, Offline/Training (!startNetSession), autoSkip=false, LRAS abort, Salty Runback -> DO NOT arm!
+		BFG_CHECK(ShouldArmNativeNoResultGameEnd(true, true, false, false, false));
+		BFG_CHECK(!ShouldArmNativeNoResultGameEnd(true, true, false, false, true));
+		BFG_CHECK(!ShouldArmNativeNoResultGameEnd(false, true, false, false, false));
+		BFG_CHECK(!ShouldArmNativeNoResultGameEnd(true, false, false, false, false));
+		BFG_CHECK(!ShouldArmNativeNoResultGameEnd(true, true, true, false, false));
+		BFG_CHECK(!ShouldArmNativeNoResultGameEnd(true, true, false, true, false));
+
+		// 3. Vanilla Local VS 110f (1.83s) slow(4) parity floor (0x02FD7A34):
+		BFG_CHECK(kVanillaGameEndSlowMoFrames == 110u);
+		BFG_CHECK(ShouldHoldNativeNoResultWait(true, false, false, 0u));
+		BFG_CHECK(ShouldHoldNativeNoResultWait(true, false, false, 109u));
+		BFG_CHECK(!ShouldHoldNativeNoResultWait(true, false, false, 110u));
+		BFG_CHECK(!ShouldHoldNativeNoResultWait(false, false, false, 0u));
+		BFG_CHECK(!ShouldHoldNativeNoResultWait(true, true, false, 50u));
+		BFG_CHECK(!ShouldHoldNativeNoResultWait(true, false, true, 50u));
+
+		// 4. Full Native Slot 0x71 GAME! lifecycle (Online autoSkipResults == true):
+		//    - Frame 1000: KO -> HookOnMatchEnd arms native_no_result_armed.
+		//    - Frame 1001: BattleController::State_MatchEndBanner (0x02FD77EC) MUST return kRunRetailResult
+		//      IMMEDIATELY (0ms pre-GAME! stall -> 0x02FD29C0 fires on Frame 1!).
+		//    - Frame 1008: MatchResult commits silently while Slot 0x71 slow(4) runs.
+		//    - Frame 1111 (~111f later): onEnterResult skips xscene_result, starts native FadeManager fadeout;
+		//      HookUpdateResult sees confirmed (1105) >= KO (1000) + 8 -> 0ms instant detach on tick 1!
+		//    - Post-detach: holds isResultFinished == false while FadeManager fades to black, then returns true!
+		{
+			MatchEndResultGateState gate{};
+			gate.on_finalize_winner(1000, false);
+			gate.on_native_no_result_armed(1000, false);
+			BFG_CHECK(gate.native_no_result_armed);
+
+			const auto bannerAct = gate.on_match_end_banner_state(
+				/*rollback_active=*/true, /*is_resim=*/false, /*start_net=*/true,
+				/*aborting=*/false, /*salty=*/false, /*needs_sd=*/false,
+				/*cur_sim=*/1001, /*confirmed=*/998, /*peer_disc=*/false);
+			BFG_CHECK(bannerAct == UpdateResultAction::kRunRetailResult);
+
+			// Silent mid-GAME! MatchResult confirmation at confirmed == 1000.
+			BFG_CHECK(!gate.should_commit_match_result(999, false, true, false, false));
+			BFG_CHECK(gate.should_commit_match_result(1000, false, true, false, false));
+			gate.mark_match_result_committed();
+
+			// After ~110f of native GAME!, onEnterResult runs at Frame 1111 with confirmed=1105.
+			gate.on_enter_result(1111, false);
+			gate.mark_native_fade_started();
+			const auto detachAct = gate.on_update_result(
+				/*rollback_active=*/true, /*is_resim=*/false, /*start_net=*/true,
+				/*aborting=*/false, /*salty=*/false,
+				/*cur_sim=*/1111, /*confirmed=*/1105, /*auto_skip=*/true,
+				/*wipe_pending=*/false, /*wipe_started=*/false, /*script_loaded=*/false,
+				/*peer_disc=*/false, /*native_fade_complete=*/false);
+			BFG_CHECK(detachAct == UpdateResultAction::kTriggerDetachAndHold);
+
+			// Post-detach: while FadeManager is still fading to black, hold Result scene open.
+			const auto fadeWaitAct = gate.on_update_result(
+				false, false, true, false, false, 1111, 1105, true, false, false, false, false, false);
+			BFG_CHECK(fadeWaitAct == UpdateResultAction::kRunRetailResult);
+			BFG_CHECK(gate.on_is_result_finished(false, true, false, false, true, false, false, false, false, false) ==
+			          IsResultFinishedAction::kReturnFalse);
+
+			// Once FadeManager finishes fading to black, exit Result scene immediately!
+			(void)gate.on_update_result(
+				false, false, true, false, false, 1111, 1105, true, false, false, false, false, true);
+			BFG_CHECK(gate.on_is_result_finished(false, true, false, false, true, false, false, false, false, true) ==
+			          IsResultFinishedAction::kReturnTrue);
+		}
+
+		// 5. Bounded native fadeout ceiling: even if FadeManager flag never flips, exits within kNativeNoResultFadeMaxTicks!
+		{
+			MatchEndResultGateState gate{};
+			gate.on_finalize_winner(2000, false);
+			gate.on_native_no_result_armed(2000, false);
+			gate.on_enter_result(2110, false);
+			gate.mark_native_fade_started();
+			bool exited = false;
+			for (uint32_t t = 0u; t < kNativeNoResultFadeMaxTicks + 2u; ++t)
+			{
+				(void)gate.on_update_result(false, false, true, false, false, 2110, 2108, true, false, false, false, false, false);
+				if (gate.on_is_result_finished(false, true, false, false, true, false, false, false, false, false) ==
+				    IsResultFinishedAction::kReturnTrue)
+				{
+					exited = true;
+					break;
+				}
+			}
+			BFG_CHECK(exited);
+		}
+
+		// 6. Speculative KO rollback rewind clears native_no_result_armed cleanly; resim re-arms cleanly!
+		{
+			MatchEndResultGateState gate{};
+			gate.on_finalize_winner(500, false);
+			gate.on_native_no_result_armed(500, false);
+			BFG_CHECK(gate.native_no_result_armed);
+
+			// Rewind before KO (Frame 498) -> cancels unconfirmed speculative KO & native_no_result_armed!
+			gate.on_sim_frame_observed(498);
+			BFG_CHECK(!gate.native_no_result_armed);
+			BFG_CHECK(!gate.match_end_candidate_seen);
+
+			// If KO still occurs on resim at Frame 500 -> re-arms candidate & commits once live + confirmed!
+			gate.on_native_no_result_armed(500, /*is_resim=*/true);
+			BFG_CHECK(gate.native_no_result_armed);
+			BFG_CHECK(gate.match_end_candidate_seen && gate.match_end_candidate_sim_frame == 500);
+			BFG_CHECK(!gate.should_commit_match_result(500, /*is_resim=*/true, true, false, false));
+			BFG_CHECK(gate.should_commit_match_result(500, /*is_resim=*/false, true, false, false));
+
+			// Exact 1-frame rollback restore (targetSimFrame == K) MUST cancel speculative KO,
+			// native_no_result_armed, result_entered, and native_fade_started (<=, not <), while
+			// in-frame on_sim_frame_observed(K) preserves frame K's own candidate!
+			MatchEndResultGateState oneFrame{};
+			oneFrame.on_finalize_winner(600, false);
+			oneFrame.on_native_no_result_armed(600, false);
+			oneFrame.on_enter_result(600, false);
+			oneFrame.mark_native_fade_started();
+			oneFrame.on_sim_frame_observed(600);
+			BFG_CHECK(oneFrame.match_end_candidate_seen && oneFrame.native_no_result_armed &&
+			          oneFrame.result_entered && oneFrame.native_fade_started);
+			oneFrame.on_rollback_restore(600);
+			BFG_CHECK(!oneFrame.match_end_candidate_seen && oneFrame.match_end_candidate_sim_frame == -1);
+			BFG_CHECK(!oneFrame.native_no_result_armed);
+			BFG_CHECK(!oneFrame.result_entered && oneFrame.result_entered_sim_frame == -1);
+			BFG_CHECK(!oneFrame.native_fade_started);
+			BFG_CHECK(!oneFrame.should_commit_match_result(600, false, true, false, false));
+		}
+
+		// 7. Victory Results Screen path (autoSkipResults == false):
+		//    BattleController::State_MatchEndBanner (0x02FD77EC) holds Slot 0x71 with slow(4) active
+		//    until confirmed >= KO + 8, eliminating the 1x full-speed HUD-less snap!
+		{
+			MatchEndResultGateState gate{};
+			gate.on_finalize_winner(800, false);
+			BFG_CHECK(!gate.native_no_result_armed);
+			const auto hold1 = gate.on_match_end_banner_state(
+				true, false, true, false, false, false, 804, 804, false);
+			BFG_CHECK(hold1 == UpdateResultAction::kHoldForRollbackDetach);
+			const auto trig = gate.on_match_end_banner_state(
+				true, false, true, false, false, false, 808, 808, false);
+			BFG_CHECK(trig == UpdateResultAction::kTriggerDetachAndHold);
+			// Once detached, 0x02FD77EC runs retail into native xscene_result Victory Screen.
+			const auto runPost = gate.on_match_end_banner_state(
+				false, false, true, false, false, false, 808, 808, false);
+			BFG_CHECK(runPost == UpdateResultAction::kRunRetailResult);
+		}
+
+		// 8. Asymmetric skip_results=1 vs 0 Post-KO Desync Fence:
+		//    - Never suppresses gameplay desyncs on frames <= KO or before KO confirmation!
+		//    - Strictly suppresses post-KO frames > KO after match_result_committed == true!
+		BFG_CHECK(!ShouldSuppressPostMatchDesync(false, 295, 300));
+		BFG_CHECK(!ShouldSuppressPostMatchDesync(true, -1, 300));
+		BFG_CHECK(!ShouldSuppressPostMatchDesync(true, 295, 0));
+		BFG_CHECK(!ShouldSuppressPostMatchDesync(true, 295, 270));
+		BFG_CHECK(!ShouldSuppressPostMatchDesync(true, 295, 295));
+		BFG_CHECK(ShouldSuppressPostMatchDesync(true, 295, 296));
+		BFG_CHECK(ShouldSuppressPostMatchDesync(true, 295, 300));
+
+		// 9. Universal Bug #5 display-swap disable clear predicate + host fallback headroom:
+		BFG_CHECK(!ShouldClearDisplayBufferSwapDisable(0u));
+		BFG_CHECK(ShouldClearDisplayBufferSwapDisable(1u));
+		BFG_CHECK(kMatchEndHostWallClockFallbackMs >= 5000u);
+
+		// 10. Mid-GAME! peer disconnect during native Slot 0x71: host-side detach unblocks cleanly!
+		{
+			MatchEndResultGateState gate{};
+			gate.on_finalize_winner(3000, false);
+			gate.on_native_no_result_armed(3000, false);
+			gate.mark_match_result_committed();
+			// Normal connected GAME! at 2500ms (< 5000ms) with 0 stall MUST NOT force-detach prematurely.
+			BFG_CHECK(!gate.should_host_force_detach(true, true, false, false, true, false, 0u, 2500u));
+			// Mid-GAME! peer disconnect IMMEDIATELY detaches rollback so local player finishes GAME! smoothly!
+			BFG_CHECK(gate.should_host_force_detach(true, true, false, false, true, true, 0u, 200u));
+		}
+
+		std::printf("  [PASS] Suite 59: v0.3.19 Native Vanilla GAME!/TIME! Sequence, 110f Floor, Sudden Death & Post-KO Desync Fence\n");
+	}
+
+	// Suite 60: v0.3.19 Controls (#201 ZL/L Unmirrored + 4-Distinct Shoulders), Ranked Bo3
+	// Game 2 Custom Controls, Custom Mii CSS Rematch (BRAWLER1232), & Offline/Online 8P Adapter #2
+	void TestV0319ControlsMiiAndOffline8pAdapterFixes()
+	{
+		// 1) Bug #201: 4 distinct shoulder actions (L=Jump, R=Shield, ZL=Grab, ZR=Special) on
+		//    GamePad/Pro MUST route all 4 shoulders losslessly without mirroring L and ZL.
+		{
+			std::array<uint8_t, 60> kc{};
+			std::copy(Smash4Online::kDefaultSmash4KeyConfigGcSlice.begin(),
+			          Smash4Online::kDefaultSmash4KeyConfigGcSlice.end(), kc.begin());
+			std::copy(Smash4Online::kDefaultSmash4KeyConfigProSlice.begin(),
+			          Smash4Online::kDefaultSmash4KeyConfigProSlice.end(), kc.begin() + 0x21u);
+			kc[0x3Bu] = 0xF0u;
+			kc[0x21u] = 0x02u; // L  = Jump
+			kc[0x22u] = 0x03u; // R  = Shield
+			kc[0x23u] = 0x04u; // ZL = Grab
+			kc[0x24u] = 0x01u; // ZR = Special
+			BFG_CHECK(Smash4Online::ProjectActiveControllerKeyConfigToGc(kc, Smash4Online::LocalPadSource::Vpad));
+			const auto routing = Smash4Online::ComputeMappedShoulderRouting(kc, false);
+			auto gcAction = [&](uint16_t gcBit) -> uint8_t {
+				if (gcBit == GameCube::BTN_L) return kc[0x00u];
+				if (gcBit == GameCube::BTN_R) return kc[0x01u];
+				if (gcBit == GameCube::BTN_Z) return kc[0x02u];
+				if (gcBit == GameCube::BTN_Y) return kc[0x09u];
+				if (gcBit == GameCube::BTN_X) return kc[0x0Au];
+				if (gcBit == GameCube::BTN_A) return kc[0x06u];
+				if (gcBit == GameCube::BTN_B) return kc[0x07u];
+				return 0xFFu;
+			};
+			BFG_CHECK(gcAction(routing.gcBitForL)  == 0x02u); // Jump
+			BFG_CHECK(gcAction(routing.gcBitForR)  == 0x03u); // Shield
+			BFG_CHECK(gcAction(routing.gcBitForZL) == 0x04u); // Grab
+			BFG_CHECK(gcAction(routing.gcBitForZR) == 0x01u); // Special
+			BFG_CHECK(routing.gcBitForL != routing.gcBitForZL);
+			// Explicit Smash 4 "None" (0x0D) on L must emit 0u instead of mirroring ZL.
+			std::array<uint8_t, 60> kcNone = kc;
+			kcNone[0x21u] = 0x0Du; // L = None
+			kcNone[0x22u] = 0x03u; // R = Shield
+			kcNone[0x23u] = 0x04u; // ZL = Grab
+			kcNone[0x24u] = 0x02u; // ZR = Jump
+			BFG_CHECK(Smash4Online::ProjectActiveControllerKeyConfigToGc(kcNone, Smash4Online::LocalPadSource::Vpad));
+			const auto routingNone = Smash4Online::ComputeMappedShoulderRouting(kcNone, false);
+			BFG_CHECK(routingNone.gcBitForL == 0u);
+			BFG_CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0020u, routingNone) == 0u);
+			BFG_CHECK(Rollback::MapVpadButtonsToGcWithRouting(0x0080u, routingNone) == routingNone.gcBitForZL);
+			// Pack/unpack round-trip preserves 4-bit shoulder codes including face button spill & 0u.
+			const uint16_t packed = Rollback::PackMappedShoulderRouting(routing);
+			const auto unpacked = Rollback::UnpackMappedShoulderRouting(packed);
+			BFG_CHECK(unpacked.gcBitForL  == routing.gcBitForL);
+			BFG_CHECK(unpacked.gcBitForR  == routing.gcBitForR);
+			BFG_CHECK(unpacked.gcBitForZL == routing.gcBitForZL);
+			BFG_CHECK(unpacked.gcBitForZR == routing.gcBitForZR);
+			Rollback::ResetActiveMappedShoulderRouting();
+		}
+
+		// 2) Ranked Bo3 Game 1 -> Stage Strike -> Game 2 -> Game 3 custom controls persistence:
+		//    SyncCssNameTagFrame settle window (kCssNameTagSettleFrame=22) defends against late
+		//    CSS init resets to 120, and ResolveMatchLaunchMappedShoulderRouting re-arms identically
+		//    for Game 2 and Game 3 after ReturningToCss resets active shoulder routing.
+		{
+			using namespace ForGloryOnline::Hygiene;
+			RememberedNameTagState rem{};
+			rem.idx = 3u;
+			rem.hasKeyConfig = true;
+			rem.nameTag = "Tope";
+			rem.keyConfig.fill(0u);
+			std::copy(Smash4Online::kDefaultSmash4KeyConfigGcSlice.begin(),
+			          Smash4Online::kDefaultSmash4KeyConfigGcSlice.end(), rem.keyConfig.begin());
+			std::copy(Smash4Online::kDefaultSmash4KeyConfigProSlice.begin(),
+			          Smash4Online::kDefaultSmash4KeyConfigProSlice.end(), rem.keyConfig.begin() + 0x21u);
+			rem.keyConfig[0x3Bu] = 0xF0u;
+			rem.keyConfig[0x21u] = 0x02u; // L = Jump
+			rem.keyConfig[0x23u] = 0x03u; // ZL = Shield
+			rem.keyConfig[0x2Du] = 0x00u; // Tap Jump OFF
+			const std::array<uint8_t, 60> topeKc = rem.keyConfig;
+			auto lookupTope = [&](uint8_t idx, const std::string& name, uint8_t& outIdx, std::array<uint8_t, 60>& outKc, std::string& outTag) -> bool {
+				if (idx != 3u && name != "Tope")
+					return false;
+				outIdx = 3u;
+				outTag = "Tope";
+				outKc = topeKc;
+				return true;
+			};
+			// Frames 2..21: retail CSS tryJoinAllPads resets slot byte to 120 -> MUST re-restore to 3
+			// and keep rem intact without marking restoredThisCssVisit settled!
+			for (uint32_t f = 2u; f < kCssNameTagSettleFrame; ++f)
+			{
+				uint8_t liveIdx = kNoNameTagIdx;
+				BFG_CHECK(SyncCssNameTagFrame(liveIdx, f, rem, false, lookupTope, kCssNameTagSettleFrame));
+				BFG_CHECK(liveIdx == 3u);
+				BFG_CHECK(rem.hasKeyConfig && rem.idx == 3u && rem.nameTag == "Tope" && rem.keyConfig[0x2Du] == 0x00u);
+				BFG_CHECK(!rem.restoredThisCssVisit);
+			}
+			// Frame 22: final settle restore marks restoredThisCssVisit = true; Frame 23+: explicit user
+			// removal to No Name clears rem cleanly.
+			{
+				uint8_t liveIdx = 3u;
+				BFG_CHECK(SyncCssNameTagFrame(liveIdx, kCssNameTagSettleFrame, rem, false, lookupTope, kCssNameTagSettleFrame));
+				BFG_CHECK(rem.restoredThisCssVisit && rem.hasKeyConfig && rem.idx == 3u);
+				liveIdx = kNoNameTagIdx;
+				BFG_CHECK(!SyncCssNameTagFrame(liveIdx, kCssNameTagSettleFrame + 1u, rem, false, lookupTope, kCssNameTagSettleFrame));
+				BFG_CHECK(!rem.hasKeyConfig && rem.idx == kNoNameTagIdx);
+			}
+			// Re-arming shoulder routing across Game 1 -> ReturningToCss -> Game 2 -> Game 3 is idempotent.
+			Smash4Online::MatchSetup setup{};
+			setup.players[1].active = true;
+			setup.players[1].hasKeyConfig = true;
+			setup.players[1].keyConfig = topeKc;
+			const auto g1 = Smash4Online::ResolveMatchLaunchMappedShoulderRouting(
+				setup, 1, true, Smash4Online::LocalPadSource::Vpad);
+			Rollback::ResetActiveMappedShoulderRouting();
+			const auto g2 = Smash4Online::ResolveMatchLaunchMappedShoulderRouting(
+				setup, 1, true, Smash4Online::LocalPadSource::Vpad);
+			Rollback::ResetActiveMappedShoulderRouting();
+			const auto g3 = Smash4Online::ResolveMatchLaunchMappedShoulderRouting(
+				setup, 1, true, Smash4Online::LocalPadSource::Vpad);
+			BFG_CHECK(g1.gcBitForL == g2.gcBitForL && g2.gcBitForL == g3.gcBitForL);
+			BFG_CHECK(g1.gcBitForZL == g2.gcBitForZL && g2.gcBitForZL == g3.gcBitForZL);
+			BFG_CHECK(g1.gcBitForZL == GameCube::BTN_L);
+			BFG_CHECK(g1.gcBitForL != g1.gcBitForZL);
+		}
+
+		// 3) Custom Mii CSS rematch preservation (BRAWLER1232 -> never reverts to default 1111):
+		{
+			using namespace ForGloryOnline::Hygiene;
+			auto isBrawlerSlotValid = [](uint32_t slot, uint8_t cls) noexcept -> bool {
+				return cls == 0u && (slot == 0u || slot == 14u);
+			};
+			// ResolvePostMatchCssMiiSaveSlot prefers remembered custom slot 14 over stale default 0 or invalid.
+			BFG_CHECK(ResolvePostMatchCssMiiSaveSlot(1u, 14u, 0u, isBrawlerSlotValid) == 14u);
+			BFG_CHECK(ResolvePostMatchCssMiiSaveSlot(1u, 14u, kInvalidMiiSaveSlot, isBrawlerSlotValid) == 14u);
+			BFG_CHECK(ResolvePostMatchCssMiiSaveSlot(1u, kInvalidMiiSaveSlot, 14u, isBrawlerSlotValid) == 14u);
+			// START auto-drop (0xFFFFFFFF) or pre-settle default (0 during cssF < 22) must not wipe slot 14.
+			BFG_CHECK(ResolveObservedCssRememberedMiiSlot(1u, kInvalidMiiSaveSlot, 1u, 14u, 30u) == 14u);
+			BFG_CHECK(ResolveObservedCssRememberedMiiSlot(1u, 0u, 1u, 14u, 10u) == 14u);
+			BFG_CHECK(ResolveObservedCssRememberedMiiSlot(1u, 17u, 1u, 14u, 10u) == 17u);
+			// Build synthetic SaveData system_data.bin buffer with BRAWLER1232 at slot 14 (0x26FC20 + 14*0x298).
+			constexpr size_t kTableOff = 0x26FC20u;
+			constexpr size_t kStride = 0x298u;
+			std::vector<uint8_t> sysBuf(kTableOff + 15u * kStride, 0u);
+			uint8_t* e = sysBuf.data() + kTableOff + 14u * kStride;
+			// FFLStoreData +0x18 (u16 LE): bits 10..13 = favColor (7)
+			const uint16_t fflInfo = static_cast<uint16_t>(7u << 10u);
+			e[0x18u] = static_cast<uint8_t>(fflInfo & 0xFFu);
+			e[0x19u] = static_cast<uint8_t>((fflInfo >> 8u) & 0xFFu);
+			const char* kName = "BRAWL1232";
+			for (size_t i = 0; kName[i] != '\0' && i < 10u; ++i)
+			{
+				e[0x6Cu + i * 2u] = 0u;
+				e[0x6Cu + i * 2u + 1u] = static_cast<uint8_t>(kName[i]);
+			}
+			e[0x082u] = 0x00u; e[0x083u] = 0x00u; // class 0 = Brawler (BE16)
+			e[0x084u] = 0x00u; e[0x085u] = 0x1Au; // hat = 0x001A (BE16)
+			e[0x086u] = 0x00u; e[0x087u] = 0x0Du; // outfit = 0x000D (BE16)
+			e[0x092u] = 0x00u; e[0x093u] = 0x00u; // neutral = 1 (0-indexed 0)
+			e[0x094u] = 0x00u; e[0x095u] = 0x01u; // side    = 2 (0-indexed 1)
+			e[0x096u] = 0x00u; e[0x097u] = 0x02u; // up      = 3 (0-indexed 2)
+			e[0x098u] = 0x00u; e[0x099u] = 0x01u; // down    = 2 (0-indexed 1)
+			e[0x0B0u] = 0x01u; // active flag
+			BFG_CHECK(IsSystemDataMiiEntryMatchingClass(sysBuf.data(), sysBuf.size(), 14u, 0u));
+			BFG_CHECK(!IsSystemDataMiiEntryMatchingClass(sysBuf.data(), sysBuf.size(), 14u, 1u));
+			CssMiiSelectionFields fields{};
+			BFG_CHECK(ExtractCssMiiSelectionFieldsFromSystemData(sysBuf.data(), sysBuf.size(), 1u, 2u, 14u, fields));
+			std::array<uint8_t, 92u> entry92{};
+			ApplyCssMiiSelectionFieldsToEntry92(entry92.data(), fields);
+			BFG_CHECK(entry92[0x0Cu] == 0u && entry92[0x0Du] == 1u && entry92[0x0Eu] == 2u && entry92[0x0Fu] == 1u);
+			BFG_CHECK(entry92[0x1Au] == 0x00u && entry92[0x1Bu] == 0x0Du); // outfit
+			BFG_CHECK(entry92[0x1Cu] == 0x00u && entry92[0x1Du] == 0x1Au); // hat
+			BFG_CHECK(entry92[0x1Eu] == 7u); // favColor
+			BFG_CHECK(entry92[0x21u] == 'B' && entry92[0x31u] == '2'); // UTF-16BE Mii name
+			BFG_CHECK(entry92[0x3Fu] == 2u); // slotId
+			BFG_CHECK(entry92[0x43u] == 14u); // miiSaveSlot
+		}
+
+		// 4) Offline local 8P AND Online 5-8P Physical GameCube Adapter #2 + FilterGCAdapterPorts:
+		{
+			// Offline local Smash with 2nd physical WUP-028 connected -> Adapter #2 MUST be active!
+			BFG_CHECK(Rollback::EvaluateHpadAdapter1Active(false, 0x00u, 0x00u, true, true));
+			// Offline with only 1 adapter -> Adapter #2 stays inactive.
+			BFG_CHECK(!Rollback::EvaluateHpadAdapter1Active(false, 0x00u, 0x00u, true, false));
+			// Online 2P-4P match even with 2nd physical adapter plugged in -> Adapter #2 MUST stay inactive (zero leak!).
+			BFG_CHECK(!Rollback::EvaluateHpadAdapter1Active(true, 0x0Fu, 0x0Fu, true, true));
+			// Online 5P-8P room match -> Adapter #2 deterministically active even with 0 physical adapter #2!
+			BFG_CHECK(Rollback::EvaluateHpadAdapter1Active(true, 0xFFu, 0xFFu, true, false));
+			// Pre-Frame-0 rollback GC fill handles BOTH Adapter #0 (ports 0..3) and Adapter #1 (ports 4..7).
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> a0{}, a1{};
+			BFG_CHECK(Rollback::FillPreFrameZeroRollbackAdapterGcPorts(0u, false, true, true, 0xFFu, 0xFFu, a0, true));
+			BFG_CHECK(Rollback::FillPreFrameZeroRollbackAdapterGcPorts(1u, false, true, true, 0xFFu, 0xFFu, a1, true));
+			for (size_t p = 0; p < GameCube::kNumPorts; ++p)
+			{
+				BFG_CHECK(a0[p].IsConnected() && a0[p].buttons == 0u);
+				BFG_CHECK(a1[p].IsConnected() && a1[p].buttons == 0u);
+			}
+			// Offline (not running rollback) never short-circuits live USB polling for Adapter #0 or #1.
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> off0{}, off1{};
+			BFG_CHECK(!Rollback::FillPreFrameZeroRollbackAdapterGcPorts(0u, false, false, false, 0x00u, 0x00u, off0, false));
+			BFG_CHECK(!Rollback::FillPreFrameZeroRollbackAdapterGcPorts(1u, false, false, false, 0x00u, 0x00u, off1, false));
+			// FilterGCAdapterPorts secondary-port blocking policy: offline local Smash MUST NEVER block ports 2..8!
+			BFG_CHECK(!Smash4Online::ShouldFilterGcAdapterBlockSecondaryPorts(false, false, false));
+			BFG_CHECK(Smash4Online::ShouldFilterGcAdapterBlockSecondaryPorts(true, false, false));
+			BFG_CHECK(Smash4Online::ShouldFilterGcAdapterBlockSecondaryPorts(false, true, false));
+			BFG_CHECK(Smash4Online::ShouldFilterGcAdapterBlockSecondaryPorts(false, false, true));
+		}
+
+		std::printf("  [PASS] Suite 60: v0.3.19 #201 ZL/L Routing, Ranked Bo3 Controls, Custom Mii Rematch & Offline/Online 8P Adapter #2\n");
+	}
 } // namespace
 
 int main()
@@ -13957,10 +14380,16 @@ int main()
 		std::printf("[57/58] TestV0317FinalFixesMaintenanceAndRankedLrasBan...\n");
 		std::fflush(stdout);
 		TestV0317FinalFixesMaintenanceAndRankedLrasBan();
-		std::printf("[58/58] TestV0318RoomRoutingParityDynamicTeamsAndDirectRematch...\n");
+		std::printf("[58/59] TestV0318RoomRoutingParityDynamicTeamsAndDirectRematch...\n");
 		std::fflush(stdout);
 		TestV0318RoomRoutingParityDynamicTeamsAndDirectRematch();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 58 SUITES PASSED\n");
+		std::printf("[59/60] TestV0319NativeGameEndSequenceAndPostKoDesyncFence...\n");
+		std::fflush(stdout);
+		TestV0319NativeGameEndSequenceAndPostKoDesyncFence();
+		std::printf("[60/60] TestV0319ControlsMiiAndOffline8pAdapterFixes...\n");
+		std::fflush(stdout);
+		TestV0319ControlsMiiAndOffline8pAdapterFixes();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 60 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

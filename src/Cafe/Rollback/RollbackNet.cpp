@@ -1,5 +1,6 @@
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/CafeSystem.h"
@@ -325,20 +326,8 @@ namespace Rollback
 
 		inline uint16_t VpadMaskToGCButtons(uint32_t vpadMask) noexcept
 		{
-			uint16_t b = 0;
-			if (vpadMask & 0x8000u) b |= GameCube::BTN_A;
-			if (vpadMask & 0x4000u) b |= GameCube::BTN_B;
-			if (vpadMask & 0x2000u) b |= GameCube::BTN_X;
-			if (vpadMask & 0x1000u) b |= GameCube::BTN_Y;
-			if (vpadMask & 0x0800u) b |= GameCube::BTN_LEFT;
-			if (vpadMask & 0x0400u) b |= GameCube::BTN_RIGHT;
-			if (vpadMask & 0x0100u) b |= GameCube::BTN_DOWN;
-			if (vpadMask & 0x0200u) b |= GameCube::BTN_UP;
-			if (vpadMask & 0x0008u) b |= GameCube::BTN_START;
-			if (vpadMask & 0x0010u || vpadMask & 0x0004u) b |= GameCube::BTN_Z;
-			if (vpadMask & 0x0040u) b |= GameCube::BTN_R;
-			if (vpadMask & 0x0080u || vpadMask & 0x0020u) b |= GameCube::BTN_L;
-			return b;
+			return Rollback::MapVpadButtonsToGcWithRouting(
+				vpadMask, Rollback::GetActiveMappedShoulderRouting());
 		}
 
 		uint32_t ParseButtons(const char* str)

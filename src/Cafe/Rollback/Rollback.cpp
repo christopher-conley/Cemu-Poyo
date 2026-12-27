@@ -26,6 +26,7 @@
 #include "Cafe/OS/libs/snd_core/ax_internal.h"
 #include "Common/CafeStaticVar.h"
 #include "audio/IAudioAPI.h"
+#include "audio/RollbackAudioClockPacer.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/CemuConfig.h"
 #include "config/LaunchSettings.h"
@@ -171,15 +172,6 @@ namespace Rollback
 			return out;
 		}
 
-		void NotifyHostAudioTransitionFade()
-		{
-			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
-			if (g_tvAudio)
-				g_tvAudio->NotifyTransitionFade();
-			if (g_padAudio)
-				g_padAudio->NotifyTransitionFade();
-		}
-
 		void NotifyHostAudioRollbackBurst(uint32_t rollbackFrames)
 		{
 			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
@@ -196,6 +188,12 @@ namespace Rollback
 				g_tvAudio->NotifyDiscontinuity(rollbackFrames);
 			if (g_padAudio)
 				g_padAudio->NotifyDiscontinuity(rollbackFrames);
+		}
+
+		bool HostAudioNeedsAdditionalBlocks()
+		{
+			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+			return g_tvAudio && g_tvAudio->NeedAdditionalBlocks();
 		}
 
 		std::vector<WritableSpan> CollectWritableSpans()
@@ -358,6 +356,8 @@ namespace Rollback
 		std::atomic<uint64_t> g_virtualCycles{0};
 		uint64_t g_nextVsyncCycle = 0;
 		uint64_t g_nextAxCycle = 0;
+		uint64_t g_lastAllowedAxCycle = 0;
+		RollbackAudioClockPacer g_audioClockPacer;
 		uint64_t g_resimFrameStartCycle = 0;
 		bool g_resimAxFallbackLoggedThisFrame = false;
 		uint64_t g_resimAxFallbackCount = 0;
@@ -919,9 +919,12 @@ namespace Rollback
 			};
 			std::vector<SavedByteSpan> savedSubPages;
 			std::vector<SavedAudioThread> savedAudioThreads;
+			// Always notify the active online plugin BEFORE g_cow.Restore() regardless of
+			// preserveAudio, so speculative-KO match-end gates rewind cleanly even when
+			// rollback-free audio is off (CEMU_ROLLBACK_FREE_AUDIO=0 / full-RAM verify).
+			OnlinePlugin::OnBeforeRollbackRestore(static_cast<int32_t>(targetSimFrame));
 			if (preserveAudio)
 			{
-				OnlinePlugin::OnBeforeRollbackRestore(static_cast<int32_t>(targetSimFrame));
 				audioLayout = CollectActiveAudioExclusionLayout();
 				savedSubPages.reserve(audioLayout.ram.subPagePreserved.size());
 				for (const auto& [s0, s1] : audioLayout.ram.subPagePreserved)
@@ -965,6 +968,7 @@ namespace Rollback
 				g_virtualCycles.store(snap.virtualCycles, std::memory_order_relaxed);
 				g_nextVsyncCycle = snap.nextVsyncCycle;
 				g_nextAxCycle = snap.nextAxCycle;
+				g_lastAllowedAxCycle = snap.virtualCycles;
 				ppcMainThreadDECCycleStart = snap.decStart;
 				ppcMainThreadDECCycleValue = snap.decValue;
 				ppcCyclesSince2000TimerClock = snap.cyclesSince2000Timer;
@@ -1309,7 +1313,23 @@ namespace Rollback
 				}
 			}
 			g_nextAxCycle += kAxPeriodCycles;
-			snd_core::AXOut_updateDeterministic();
+			if (!wantSkipAx && g_audioClockPacer.IsInitialized())
+			{
+				const bool needRefill = HostAudioNeedsAdditionalBlocks();
+				g_audioClockPacer.TopUp(NowNs(), needRefill);
+				const bool fenceFallback = (cur > g_lastAllowedAxCycle) &&
+					((cur - g_lastAllowedAxCycle) >= kResimSkipAxMaxCycles);
+				if (g_audioClockPacer.TryConsumeTick(needRefill, fenceFallback))
+				{
+					g_lastAllowedAxCycle = cur;
+					snd_core::AXOut_updateDeterministic();
+				}
+			}
+			else
+			{
+				g_lastAllowedAxCycle = cur;
+				snd_core::AXOut_updateDeterministic();
+			}
 		}
 		if (cur >= g_nextVsyncCycle)
 		{
@@ -1469,6 +1489,15 @@ namespace Rollback
 		BrawlOnline::Shutdown();
 	}
 
+	void NotifyHostAudioTransitionFade()
+	{
+		std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+		if (g_tvAudio)
+			g_tvAudio->NotifyTransitionFade();
+		if (g_padAudio)
+			g_padAudio->NotifyTransitionFade();
+	}
+
 	bool CaptureBaseSnapshot(int32_t coreIndex)
 	{
 		NotifyHostAudioTransitionFade();
@@ -1566,6 +1595,7 @@ namespace Rollback
 		if (!g_baseRam.IsValid())
 			return false;
 
+		g_audioClockPacer.Disarm();
 		NotifyHostAudioTransitionFade();
 		OnlinePlugin::OnRollbackMatchEnd();
 		const uint64_t t0 = NowNs();
@@ -1612,6 +1642,8 @@ namespace Rollback
 		g_virtualCycles.store(g_baseHle.virtualCycles, std::memory_order_relaxed);
 		g_nextVsyncCycle = g_baseHle.nextVsyncCycle;
 		g_nextAxCycle = g_baseHle.nextAxCycle;
+		g_lastAllowedAxCycle = g_baseHle.virtualCycles;
+		g_audioClockPacer.Reset(NowNs());
 		ppcMainThreadDECCycleStart = g_baseHle.decStart;
 		ppcMainThreadDECCycleValue = g_baseHle.decValue;
 		ppcCyclesSince2000TimerClock = g_baseHle.cyclesSince2000Timer;
@@ -1653,6 +1685,15 @@ namespace Rollback
 		const bool isGameplayMode = OnlinePlugin::IsGameplayRollbackEnabled();
 		const bool wantRollbackFreeAudio = startNetSession && g_net.IsConfigured() && isGameplayMode;
 		OnlinePlugin::OnRollbackMatchBegin(isGameplayMode, !wantRollbackFreeAudio, GetAxIstThreadGuestVa());
+		if (OnlinePlugin::IsRollbackFreeAudioActive())
+		{
+			g_audioClockPacer.Reset(NowNs());
+			g_lastAllowedAxCycle = g_virtualCycles.load(std::memory_order_relaxed);
+		}
+		else
+		{
+			g_audioClockPacer.Disarm();
+		}
 
 		if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 		{
@@ -1755,6 +1796,15 @@ namespace Rollback
 	{
 		g_net.SetPostMatchStallTimeoutMs(0u);
 		g_net.CancelPreMatchAsync();
+		if (g_audioClockPacer.IsInitialized())
+		{
+			cemuLog_log(LogType::Force,
+				"[RollbackAudio] ClockPacer summary: allowed={} suppressed={} fenceOverrides={}",
+				g_audioClockPacer.TicksAllowed(),
+				g_audioClockPacer.TicksSuppressed(),
+				g_audioClockPacer.FenceOverrides());
+			g_audioClockPacer.Disarm();
+		}
 		NotifyHostAudioTransitionFade();
 		OnlinePlugin::OnRollbackMatchEnd();
 		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)
@@ -2085,8 +2135,11 @@ namespace Rollback
 		{
 			~FrameStartResetGuard()
 			{
-				g_resimFrameStartCycle = g_virtualCycles.load(std::memory_order_relaxed);
+				const uint64_t vc = g_virtualCycles.load(std::memory_order_relaxed);
+				g_resimFrameStartCycle = vc;
 				g_resimAxFallbackLoggedThisFrame = false;
+				if (!g_resimulating.load(std::memory_order_relaxed))
+					g_lastAllowedAxCycle = vc;
 			}
 		} frameStartResetGuard;
 

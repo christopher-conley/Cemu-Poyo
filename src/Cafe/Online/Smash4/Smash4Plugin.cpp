@@ -748,6 +748,10 @@ namespace Smash4Online
 			{
 				Smash4Online::FilterGCAdapterPorts(ports);
 			}
+			bool ShouldBlockSecondaryGcAdapter() const override
+			{
+				return Smash4Online::ShouldBlockSecondaryGcAdapter();
+			}
 
 			bool IsOverlayActive(bool padView) const override
 			{
@@ -938,7 +942,8 @@ namespace Smash4Online
 
 			void OnBeforeRollbackRestore(int32_t targetFrame) override
 			{
-				Smash4AudioRollback::OnBeforeRestore(targetFrame);
+				if (IsRollbackFreeAudioActive())
+					Smash4AudioRollback::OnBeforeRestore(targetFrame);
 				Smash4Online::OnRollbackBeforeRestore(targetFrame);
 			}
 

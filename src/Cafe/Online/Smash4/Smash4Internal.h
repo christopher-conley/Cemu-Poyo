@@ -187,6 +187,7 @@ namespace Smash4Online::Detail
 		RankedPingCheck = 2,
 		UpdateRequiredConfirm = 3,
 		UpdateRequiredNotice = 4,
+		ConnectOnlineConfirm = 5,
 	};
 
 	struct PendingNativePopup
@@ -206,6 +207,7 @@ namespace Smash4Online::Detail
 		int dirHoldFrames = 0;
 		int64_t dirLastTickUs = -1;
 		int bHoldFramesWhileLocked = 0;
+		bool ignoreLockedBReleaseUntilNeutral = false;
 		int practiceCancelHoldFrames = 0;
 		bool practiceWaitStartRelease = false;
 		bool practiceBlockCssStart = false;
@@ -343,8 +345,28 @@ namespace Smash4Online::Detail
 		AwaitingState2ReengageRanked = 3,
 	};
 
+	struct PendingOnlineMenuTransitionState
+	{
+		std::atomic<bool> sssPreBuildSetup{ false };
+		std::atomic<bool> openOnlineMenuFromMain{ false };
+		std::atomic<bool> switchMenuToWifiView{ false };
+
+		void ClearMainMenuOpenFlow() noexcept
+		{
+			openOnlineMenuFromMain.store(false, std::memory_order_release);
+			switchMenuToWifiView.store(false, std::memory_order_release);
+		}
+
+		void ResetAll() noexcept
+		{
+			sssPreBuildSetup.store(false, std::memory_order_release);
+			ClearMainMenuOpenFlow();
+		}
+	};
+
 	extern std::atomic<bool> g_pendingExitPracticeToCss;
 	extern std::atomic<bool> g_awaitingEnterState3;
+	extern PendingOnlineMenuTransitionState g_onlineMenuTransitionState;
 	extern std::atomic<SssSceneLifecycle> g_sssLifecycle;
 	extern bool g_hasReplaceSceneIfNamed;
 	extern bool g_hasScenePush;
@@ -357,14 +379,22 @@ namespace Smash4Online::Detail
 	extern bool g_hasHomeButtonSetLock;
 	extern std::atomic<bool> g_bootToOnlinePending;
 	extern std::atomic<bool> g_bootToOnlineWantWifiView;
+	extern std::atomic<bool> g_returnToOnlineMenuOnExit;
+	extern std::atomic<int> g_practiceCancelHoldFrames;
 	extern std::atomic<bool> g_bootJoinCurtainActive;
+	extern bool g_bootJoinCurtainIsMatchLaunch;
 	extern bool g_bootJoinCurtainFading;
 	extern std::chrono::steady_clock::time_point g_bootJoinCurtainArmedAt;
 	extern std::chrono::steady_clock::time_point g_bootJoinCurtainFadeStartAt;
 	extern std::string g_bootJoinCurtainLabel;
 	void ArmBootJoinCurtain(const char* label) noexcept;
+	void ArmMatchLaunchTransitionCurtain() noexcept;
+	void ClearMatchLaunchTransitionCurtain() noexcept;
+	void DisarmMatchLaunchCurtainIfTimedOut() noexcept;
 	void BeginBootJoinCurtainFadeOut() noexcept;
 	void ClearBootJoinCurtain() noexcept;
+	bool IsCssVisualRefreshSuppressedDuringTransition() noexcept;
+	bool HasActiveLocalCssSubWidget() noexcept;
 	EffectiveHandicapPolicy GetActiveOnlineHandicapPolicy() noexcept;
 	extern std::atomic<int32_t> g_activeMenuViewId;
 	extern std::atomic<uint32_t> g_activeMenuViewVtbl;
@@ -514,6 +544,7 @@ namespace Smash4Online::Detail
 	extern bool g_hasPopScene;
 	extern bool g_hasMenuSeqTransition;
 	extern bool g_hasMenuBtnSeqUpdate;
+	extern bool g_hasMenuBtnSwitchView;
 	extern bool g_hasCssBaseFinalize;
 	extern bool g_hasSetTeamRules;
 	extern bool g_hasGetGameState;
@@ -1023,8 +1054,11 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookCheckMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookFinalizeWinner(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnMatchEnd(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookBattleCtrlMatchEndBanner(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookBattleCtrlMatchEndWait(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	void ResetMatchEndGateLocked() noexcept;
 	bool IsMatchEndResultEnteredLocked() noexcept;
+	bool IsMatchEndPostKoDesyncSuppressedLocked(int32_t desyncFrame) noexcept;
 	void NotifyMatchEndResultOutcomeLocked(uint8_t endReason, uint8_t numWinners, bool isTeamBattle) noexcept;
 	void CommitConfirmedMatchResultIfReadyLocked(bool forceOnExit = false) noexcept;
 	bool EvaluateHostPostMatchDetachLocked(bool rollbackActive,

@@ -8,9 +8,32 @@
 
 namespace Smash4Online::Detail
 {
-	static uint32_t g_sssPeerTimeoutFrames = 0u;
-	// INVARIANT-TIMING(3 seconds at 60fps grace past 0s turn timer before waiting peer aborts cleanly to CSS)
-	static constexpr uint32_t kSssPeerTimeoutGraceFrames = 180u;
+	struct SssPeerTimeoutGraceState
+	{
+		std::chrono::steady_clock::time_point expiredSince{};
+		// INVARIANT-TIMING(5s wall-clock grace past 0s turn timer regardless of menu FPS so waiting peer never aborts before acting peer's auto-action packet arrives)
+		static constexpr int64_t kGraceMs = 5000;
+
+		void Reset() noexcept { expiredSince = {}; }
+
+		bool TickAndShouldAbort(bool peerTimerExpiredNow) noexcept
+		{
+			if (!peerTimerExpiredNow)
+			{
+				expiredSince = {};
+				return false;
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (expiredSince.time_since_epoch().count() == 0)
+			{
+				expiredSince = now;
+				return false;
+			}
+			return std::chrono::duration_cast<std::chrono::milliseconds>(now - expiredSince).count() >= kGraceMs;
+		}
+	};
+
+	static SssPeerTimeoutGraceState s_sssPeerTimeout{};
 
 	static void PopStageSelectSceneToCssGuest(PoyoBridge::GuestHookContext& ctx, uint32_t seqThis) noexcept
 	{
@@ -57,7 +80,7 @@ namespace Smash4Online::Detail
 
 	static void AbortStageStrikeOnPeerTimeoutToCss(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
-		g_sssPeerTimeoutFrames = 0u;
+		s_sssPeerTimeout.Reset();
 		CloseS4ssSocket();
 		g_inOnlineStageStrike.store(false, std::memory_order_release);
 		g_pendingEnterStageSelect.store(false, std::memory_order_release);
@@ -84,7 +107,7 @@ namespace Smash4Online::Detail
 			ForGloryOnline::Extensions::ClearRankedSssSet();
 #endif
 		TransitionPhase(MatchLifecyclePhase::ReturningToCss, ExitDisposition::ReturnToCssClear);
-		cemuLog_log(LogType::Force, "[Smash4Online] Stage strike peer timeout (!myTurn, 0s + 3s grace) -> returning to CSS");
+		cemuLog_log(LogType::Force, "[Smash4Online] Stage strike peer timeout (!myTurn, 0s + 5s wall-clock grace) -> returning to CSS");
 		PopStageSelectSceneToCssGuest(ctx, seqThis);
 	}
 
@@ -566,7 +589,7 @@ namespace Smash4Online::Detail
 			g_sssLastHeaderText.clear();
 			g_sssDumpedStageTable = false;
 			g_sssBottomBarHiddenCount = 0u;
-			g_sssPeerTimeoutFrames = 0u;
+			s_sssPeerTimeout.Reset();
 			if (striking)
 				g_currentScene = "StageSelectScene";
 		}
@@ -1003,19 +1026,16 @@ namespace Smash4Online::Detail
 					FinishOnlineStageStrike(ssNow.decidedStage);
 					return PoyoBridge::GuestHookAction::RunOriginal;
 				}
-				// P0-2: Waiting peer never silently mutates Ranked SSS on 20s expiry; wait on
-				// acting peer's authoritative S4SS with bounded 3s grace before clean CSS abort.
-				if (ssNow.active && !ssNow.anyonePicks && !ssNow.myTurn && ssNow.seconds == 0)
+				// P0-2: Waiting peer never silently mutates Ranked SSS on 30s expiry; gate strictly
+				// on RankedSssPlugin's authoritative waiting_peer_timed_out() plus bounded 5s
+				// wall-clock grace (never CoreBackend's separate timer or FPS-dependent frame count).
+				const bool rankedWaitingPeerExpired =
+					ssNow.active && !ssNow.anyonePicks &&
+					ForGloryOnline::Extensions::IsRankedSssWaitingPeerTimedOut();
+				if (s_sssPeerTimeout.TickAndShouldAbort(rankedWaitingPeerExpired))
 				{
-					if (++g_sssPeerTimeoutFrames >= kSssPeerTimeoutGraceFrames)
-					{
-						AbortStageStrikeOnPeerTimeoutToCss(ctx);
-						return PoyoBridge::GuestHookAction::Return;
-					}
-				}
-				else
-				{
-					g_sssPeerTimeoutFrames = 0u;
+					AbortStageStrikeOnPeerTimeoutToCss(ctx);
+					return PoyoBridge::GuestHookAction::Return;
 				}
 			}
 			PoyoBridge::GuestHookAction extAct{};
@@ -1117,7 +1137,7 @@ namespace Smash4Online::Detail
 		// Enforce turn timeout on Ranked / turn-based strikes only (never in Direct / Anyone-Picks!).
 		if (!ss.anyonePicks && ss.myTurn && ss.seconds == 0 && !ss.selectable.empty())
 		{
-			g_sssPeerTimeoutFrames = 0u;
+			s_sssPeerTimeout.Reset();
 			const uint8_t autoStage = ss.selectable[0];
 			if (BrawlOnlineCore::StageSetupAct(autoStage))
 			{
@@ -1135,7 +1155,7 @@ namespace Smash4Online::Detail
 		}
 		else if (!ss.anyonePicks && !ss.myTurn && ss.seconds == 0)
 		{
-			if (++g_sssPeerTimeoutFrames >= kSssPeerTimeoutGraceFrames)
+			if (s_sssPeerTimeout.TickAndShouldAbort(true))
 			{
 				AbortStageStrikeOnPeerTimeoutToCss(ctx);
 				return PoyoBridge::GuestHookAction::Return;
@@ -1143,7 +1163,7 @@ namespace Smash4Online::Detail
 		}
 		else
 		{
-			g_sssPeerTimeoutFrames = 0u;
+			s_sssPeerTimeout.Reset();
 		}
 
 		const int sfx = g_sssPendingSfx.exchange(-1, std::memory_order_acq_rel);

@@ -176,13 +176,17 @@ namespace nn::hpad
 			out.error = 0;
 		}
 
+		bool IsRollbackTopologyActive() noexcept
+		{
+			return Rollback::IsNetConnected() ||
+			       Rollback::IsSessionRunning() ||
+			       Rollback::IsPreFrameZeroRollbackIsolationActive() ||
+			       OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+		}
+
 		bool IsAdapter0Active() noexcept
 		{
-			const bool rollbackTopologyActive =
-				Rollback::IsNetConnected() ||
-				Rollback::IsSessionRunning() ||
-				Rollback::IsPreFrameZeroRollbackIsolationActive() ||
-				OnlinePlugin::IsMatchActiveForSlot(0xFFu);
+			const bool rollbackTopologyActive = IsRollbackTopologyActive();
 			return nsyshid::GameCubeAdapterDevice::IsEmulationEnabled() ||
 			       (rollbackTopologyActive &&
 			        ((Rollback::GetNetActiveSlotMask() & Rollback::GetGCModeSlotMask() & 0x0Fu) != 0u));
@@ -190,13 +194,19 @@ namespace nn::hpad
 
 		bool IsAdapter1RollbackActive() noexcept
 		{
-			const bool rollbackTopologyActive =
-				Rollback::IsNetConnected() ||
-				Rollback::IsSessionRunning() ||
-				Rollback::IsPreFrameZeroRollbackIsolationActive() ||
-				OnlinePlugin::IsMatchActiveForSlot(0xFFu);
-			return rollbackTopologyActive &&
+			return IsRollbackTopologyActive() &&
 			       ((Rollback::GetNetActiveSlotMask() & Rollback::GetGCModeSlotMask() & 0xF0u) != 0u);
+		}
+
+		bool IsAdapter1Active() noexcept
+		{
+			return Rollback::EvaluateHpadAdapter1Active(
+				IsRollbackTopologyActive(),
+				Rollback::GetNetActiveSlotMask(),
+				Rollback::GetGCModeSlotMask(),
+				nsyshid::GameCubeAdapterDevice::IsEmulationEnabled(),
+				nsyshid::GameCubeAdapterDevice::IsPhysicalAdapterConnected(1u),
+				OnlinePlugin::ShouldBlockSecondaryGcAdapter());
 		}
 
 		void TickFunction(PPCInterpreter_t* hCPU)
@@ -219,7 +229,8 @@ namespace nn::hpad
 			}
 
 			const bool adapter0Connected = IsAdapter0Active();
-			const bool adapter1Connected = IsAdapter1RollbackActive();
+			const bool adapter1Rollback = IsAdapter1RollbackActive();
+			const bool adapter1Connected = IsAdapter1Active();
 
 			// Notify GGGG connect & power supply state transitions.
 			for (uint32 gggg = 0; gggg < kMaxAdapters; ++gggg)
@@ -239,19 +250,24 @@ namespace nn::hpad
 				}
 			}
 
-			// Notify per-port controller connect state transitions.
-			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
+			// Notify per-port controller connect state transitions across Adapter 0 (0..3) & Adapter 1 (4..7).
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports0{};
 			if (adapter0Connected)
-				nsyshid::GameCubeAdapterDevice::SampleEffectivePorts(ports);
-			const uint8_t rbActiveGcMask = adapter1Connected
+				nsyshid::GameCubeAdapterDevice::SampleEffectiveAdapterPorts(0u, ports0);
+			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports1{};
+			if (adapter1Connected && !adapter1Rollback)
+				nsyshid::GameCubeAdapterDevice::SampleEffectiveAdapterPorts(1u, ports1);
+			const uint8_t rbActiveGcMask = adapter1Rollback
 				? static_cast<uint8_t>(Rollback::GetNetActiveSlotMask() & Rollback::GetGCModeSlotMask())
 				: 0u;
 
 			for (uint32 chan = 0; chan < kMaxChannels; ++chan)
 			{
 				const bool connected = (chan < GameCube::kNumPorts)
-					? (adapter0Connected && ports[chan].IsConnected())
-					: (adapter1Connected && ((rbActiveGcMask & static_cast<uint8_t>(1u << chan)) != 0u));
+					? (adapter0Connected && ports0[chan].IsConnected())
+					: (adapter1Rollback
+						? ((rbActiveGcMask & static_cast<uint8_t>(1u << chan)) != 0u)
+						: (adapter1Connected && ports1[chan - GameCube::kNumPorts].IsConnected()));
 				const sint8 state = connected ? 1 : 0;
 				if (g_hpad.rt.lastNotifiedPortConnected[chan] != state)
 				{
@@ -266,7 +282,7 @@ namespace nn::hpad
 				}
 			}
 
-			// Fire sampling callbacks for active adapters (adapter 1 only during 5-8P rollback).
+			// Fire sampling callbacks for all active adapters (0 = ports 0..3, 1 = ports 4..7).
 			if (adapter0Connected && g_hpad.rt.samplingCallback[0] != MPTR_NULL)
 			{
 				PPCCoreCallback(g_hpad.rt.samplingCallback[0], 0u);
@@ -320,7 +336,7 @@ namespace nn::hpad
 		StopAlarm();
 		nsyshid::GameCubeAdapterDevice::UninstallHardwareReportHook();
 		nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
-		for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+		for (uint32 p = 0; p < static_cast<uint32>(kMaxChannels); ++p)
 			nsyshid::GameCubeAdapterDevice::ForwardPortRumble(p, false);
 		g_hpad.rt.initialized = false;
 		return 0;
@@ -337,39 +353,46 @@ namespace nn::hpad
 		const uint32 port = chan % kPortsPerAdapter;
 		if (ggggChan == 1)
 		{
-			if (!IsAdapter1RollbackActive())
+			if (IsAdapter1RollbackActive())
+			{
+				GameCube::PadStatus rbPad = GameCube::PadStatus::Neutral();
+				(void)Rollback::TryGetRollbackGCInput(static_cast<int32_t>(chan), rbPad);
+				Rollback::EnsureWritable(buffers, sizeof(HPADStatus));
+				FillHPADStatus(chan, rbPad, buffers[0]);
+				return 1;
+			}
+			if (!IsAdapter1Active())
 				return 0;
-			GameCube::PadStatus rbPad = GameCube::PadStatus::Neutral();
-			(void)Rollback::TryGetRollbackGCInput(static_cast<int32_t>(chan), rbPad);
-			Rollback::EnsureWritable(buffers, sizeof(HPADStatus));
-			FillHPADStatus(chan, rbPad, buffers[0]);
-			return 1;
 		}
-		if (ggggChan != 0 || !IsAdapter0Active())
+		else if (ggggChan != 0 || !IsAdapter0Active())
+		{
 			return 0;
+		}
 
 		if (!nsyshid::GameCubeAdapterDevice::IsLiveSubframeRingAllowed())
 		{
 			// Rollback or headless script path: flush host ring and use deterministic single sample.
 			nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
 			std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
-			nsyshid::GameCubeAdapterDevice::SampleEffectivePorts(ports);
+			nsyshid::GameCubeAdapterDevice::SampleEffectiveAdapterPorts(ggggChan, ports);
 
 			Rollback::EnsureWritable(buffers, sizeof(HPADStatus));
 			FillHPADStatus(chan, ports[port], buffers[0]);
 			return 1;
 		}
 
-		// Live adapter 0: drain 16-entry sub-frame hardware ring oldest -> newest,
+		// Live adapter 0/1: drain 16-entry sub-frame hardware ring oldest -> newest,
 		// OR-accumulate trigger/release edges so sub-frame taps/releases are never dropped,
 		// and write newest-first into buffers[0..min(n,count)-1].
 		std::array<GameCube::PadStatus, nsyshid::GameCubeAdapterDevice::kSubframeRingCapacity> ringSamples{};
 		const size_t n = nsyshid::GameCubeAdapterDevice::DrainSubframeRing(
-			port, ringSamples.data(), ringSamples.size());
+			chan, ringSamples.data(), ringSamples.size());
 		if (n > 0u)
 		{
 			// Hoist online plugin check and connected-port mask ONCE outside the up-to-16-sample loop.
-			const bool filterActive = (OnlinePlugin::GetActive() != nullptr && OnlinePlugin::IsOverlayActive(false));
+			// Adapter 1 (ports 4..7) passes straight through in offline local 5-8P Smash.
+			const bool filterActive = (ggggChan == 0u) &&
+			                          (OnlinePlugin::GetActive() != nullptr && OnlinePlugin::IsOverlayActive(false));
 			std::array<GameCube::PadStatus, GameCube::kNumPorts> baseConn{};
 			if (filterActive)
 			{
@@ -441,7 +464,7 @@ namespace nn::hpad
 		// Fallback when unread == 0 (first connection frame clearing is_new_connection,
 		// PhobGCC bootZeroInvalid -6, disconnects, or mapped controller fallback).
 		std::array<GameCube::PadStatus, GameCube::kNumPorts> ports{};
-		nsyshid::GameCubeAdapterDevice::SampleEffectivePorts(ports);
+		nsyshid::GameCubeAdapterDevice::SampleEffectiveAdapterPorts(ggggChan, ports);
 
 		Rollback::EnsureWritable(buffers, sizeof(HPADStatus));
 		FillHPADStatus(chan, ports[port], buffers[0]);
@@ -455,8 +478,7 @@ namespace nn::hpad
 		if (chan >= static_cast<uint32>(kMaxChannels))
 			return -6;
 		g_hpad.rt.motorCommand[chan] = command;
-		if (chan < GameCube::kNumPorts)
-			nsyshid::GameCubeAdapterDevice::ForwardPortRumble(chan, command == HPAD_MOTOR_COMMAND_RUMBLE);
+		nsyshid::GameCubeAdapterDevice::ForwardPortRumble(chan, command == HPAD_MOTOR_COMMAND_RUMBLE);
 		return 0;
 	}
 
@@ -467,12 +489,12 @@ namespace nn::hpad
 		if (chan >= static_cast<uint32>(kMaxChannels))
 			return -6;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (chan < GameCube::kNumPorts && !Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
+		if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
 		{
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
 				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				prov->reset_device_type(0, chan);
+				prov->reset_device_type(chan / kPortsPerAdapter, chan % kPortsPerAdapter);
 			}
 		}
 #endif
@@ -489,7 +511,7 @@ namespace nn::hpad
 		Rollback::EnsureWritable(status, sizeof(HPADGGGGStatus));
 		const bool active = (ggggChan == 0)
 			? IsAdapter0Active()
-			: IsAdapter1RollbackActive();
+			: IsAdapter1Active();
 		status->connected = active ? 1u : 0u;
 		status->powerSupplyConnected = active ? 1u : 0u;
 		status->active = active ? 1u : 0u;
@@ -604,7 +626,7 @@ namespace nn::hpad
 			StopAlarm();
 			nsyshid::GameCubeAdapterDevice::UninstallHardwareReportHook();
 			nsyshid::GameCubeAdapterDevice::FlushSubframeRings();
-			for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+			for (uint32 p = 0; p < static_cast<uint32>(kMaxChannels); ++p)
 				nsyshid::GameCubeAdapterDevice::ForwardPortRumble(p, false);
 			ResetRuntimeState();
 			s_hpadStaticData.Deallocate();

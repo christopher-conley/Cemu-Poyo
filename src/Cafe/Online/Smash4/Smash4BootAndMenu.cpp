@@ -61,6 +61,13 @@ namespace Smash4Online::Detail
 
 	PoyoBridge::GuestHookAction HookMenuBtnSeqUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
+		const uint32_t menuBtnSeq = ctx.gpr[3];
+		if (menuBtnSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuBtnSeq + 0x94u, 4u))
+		{
+			const int32_t liveViewId = static_cast<int32_t>(ReadBE32(menuBtnSeq + 0x90u));
+			if (liveViewId >= 0 && liveViewId < 32)
+				g_activeMenuViewId.store(liveViewId, std::memory_order_release);
+		}
 		// Track clean return from Online CSS back to MenuButtonSequenceScene (e.g. via Go Back Hold-B)
 		// even when SceneManager pops back without calling replaceScene.
 		// Never overwrite g_currentScene back to MenuButtonSequenceScene while a newer Online CSS
@@ -82,6 +89,26 @@ namespace Smash4Online::Detail
 				g_currentScene = "MenuButtonSequenceScene";
 			}
 		}
+		// After the player confirms the native "Connect to 4Glory?" Yes/No dialog on Main Menu,
+		// switch natively from MenuViewMainScene (viewId=0) -> MenuViewWifiScene (viewId=2).
+		if (g_onlineMenuTransitionState.switchMenuToWifiView.exchange(false, std::memory_order_acq_rel))
+		{
+			if (g_hasMenuBtnSwitchView && menuBtnSeq >= 0x10000000u &&
+			    memory_isAddressRangeAccessible(menuBtnSeq + 0xA8u, 4u))
+			{
+				const uint32_t sr3 = ctx.gpr[3];
+				const uint32_t sr4 = ctx.gpr[4];
+				PoyoBridge::CallGuest(ctx, kVaMenuButtonSwitchView, menuBtnSeq, kMenuViewIdOnlineWifi);
+				ctx.gpr[3] = sr3;
+				ctx.gpr[4] = sr4;
+				g_activeMenuViewId.store(static_cast<int32_t>(kMenuViewIdOnlineWifi), std::memory_order_release);
+				g_activeMenuViewVtbl.store(kVtblMenuViewWifi, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] MenuButtonSequenceScene::switchView -> MenuViewWifiScene (viewId=2)");
+				return PoyoBridge::GuestHookAction::RunOriginal;
+			}
+			g_returnToOnlineMenuOnExit.store(true, std::memory_order_release);
+			g_pendingReplaceSceneNameVa.store(kVaMenuSequenceSceneName, std::memory_order_release);
+		}
 		// MenuButtonSequenceScene::update(r3=menuBtnSeq) at 0x029AD320.
 		// Transition natively to MenuButtonSequenceScene's own exit state (0x029AD5C0),
 		// which waits for the view exit animation and cleanly runs popScene + header/footer/wallpaper destroy
@@ -101,7 +128,6 @@ namespace Smash4Online::Detail
 				g_pendingReplaceSceneNameVa.store(0u, std::memory_order_release);
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			}
-			const uint32_t menuBtnSeq = ctx.gpr[3];
 			if (menuBtnSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuBtnSeq + 168u, 4))
 			{
 				{
@@ -110,6 +136,7 @@ namespace Smash4Online::Detail
 					g_wasOnCss = false;
 					g_cssExitingToMenu = false;
 				}
+				g_returnToOnlineMenuOnExit.store(false, std::memory_order_release);
 				g_pendingReplaceSceneNameVa.store(0u, std::memory_order_release);
 				g_pendingMenuSeqToCss.store(true, std::memory_order_release);
 				g_pendingMenuViewExit.store(true, std::memory_order_release);
@@ -129,12 +156,13 @@ namespace Smash4Online::Detail
 		// MenuSequenceScene::executeTransition(r3=MenuSequenceScene*) at 0x02C881D4.
 		// Setting *(this + 140) = 35 (0x23 = Regular 4-Player Smash) makes Smash 4 itself run its native
 		// MeleeLocalSequenceScene transition AND cleanly tear down MenuSequenceScene (zero orange banner!).
+		const uint32_t menuSeq = ctx.gpr[3];
 		if (g_pendingMenuSeqToCss.exchange(false, std::memory_order_acq_rel))
 		{
-			const uint32_t menuSeq = ctx.gpr[3];
 			if (menuSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuSeq + 140u, 4))
 			{
 				g_pendingMenuViewExit.store(false, std::memory_order_release);
+				g_returnToOnlineMenuOnExit.store(false, std::memory_order_release);
 				{
 					std::lock_guard lk(g_mtx);
 					g_cssEntryLifecycle.OnMenuSeqExecuteTransitionMode35(Rollback::GetBootSwapCount());
@@ -143,11 +171,30 @@ namespace Smash4Online::Detail
 					g_cssExitingToMenu = false;
 					g_currentScene = "MeleeLocalSequenceScene";
 				}
-				WriteBE32(menuSeq + 140u, 35u);
-				WriteBE32(kVaGlobalModeId, 0x01u);
+				WriteBE32(menuSeq + 140u, kMenuSeqModeMeleeLocalCss);
+				// ApplyOnlineCssRulesAndAutoJoin calls SaveOfflineRulesIfNeeded() BEFORE writing
+				// kVaGlobalModeId=0x01 so the saved offline globalMode is never polluted to 0x01.
 				ApplyOnlineCssRulesAndAutoJoin(true);
 				UpdateOnlineCssMsbtOverrides();
 				cemuLog_log(LogType::Force, "[Smash4OnlineUI] MenuSequenceScene::executeTransition -> native Online CSS handoff (mode=35, competitive rules + P1 auto-join)");
+			}
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+		// When exiting Online CSS (0x020523B8 / room reject), retail MenuSequenceScene::onEnter
+		// (0x02C84234) maps prevScene=="MeleeLocalSequenceScene" -> mode=3 (Local Smash).
+		// Redirect cleanly to mode=4 (MenuViewWifiScene) so Online CSS ALWAYS returns to the
+		// working native 4Glory Online menu rather than Local Smash!
+		if (g_returnToOnlineMenuOnExit.load(std::memory_order_acquire) &&
+		    menuSeq >= 0x10000000u && memory_isAddressRangeAccessible(menuSeq + 140u, 4))
+		{
+			const uint32_t curMode = ReadBE32(menuSeq + 140u);
+			const uint32_t nextMode = ResolveMenuSeqReturnMode(curMode, true);
+			if (nextMode != curMode)
+			{
+				WriteBE32(menuSeq + 140u, nextMode);
+				cemuLog_log(LogType::Force,
+					"[Smash4OnlineUI] MenuSequenceScene::executeTransition -> Online CSS return redirect (mode {} -> {} -> MenuViewWifiScene)",
+					curMode, nextMode);
 			}
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
@@ -475,6 +522,10 @@ namespace Smash4Online::Detail
 		{
 			vtbl = ReadBE32(viewThis + 0x54u);
 			g_activeMenuViewVtbl.store(vtbl, std::memory_order_release);
+			const int32_t prevViewId = g_activeMenuViewId.load(std::memory_order_acquire);
+			const int32_t syncedViewId = SyncActiveMenuViewIdFromLiveVtbl(vtbl, prevViewId);
+			if (syncedViewId != prevViewId)
+				g_activeMenuViewId.store(syncedViewId, std::memory_order_release);
 		}
 		if (vtbl == 0x1010F20Cu && !IsForGloryMode())
 			HideDisabledWifiMenuTiles(ctx, viewThis);
@@ -546,6 +597,19 @@ namespace Smash4Online::Detail
 		if (g_sceneReplaceFadeState.roomRejectFadeClear.exchange(false, std::memory_order_acq_rel))
 			ClearStuckFadeOutIfNeeded(ctx);
 		DrainAndPollNativePopup(ctx);
+		if (g_onlineMenuTransitionState.openOnlineMenuFromMain.exchange(false, std::memory_order_acq_rel))
+		{
+			if (vtbl == kVtblMenuViewMain && viewThis >= 0x10000000u &&
+			    memory_isAddressRangeAccessible(viewThis + 0x228u, 4u))
+			{
+				const uint32_t savedR3 = ctx.gpr[3];
+				const uint32_t savedR4 = ctx.gpr[4];
+				PoyoBridge::CallGuest(ctx, 0x029ABF58u, viewThis, 0u);
+				ctx.gpr[3] = savedR3;
+				ctx.gpr[4] = savedR4;
+			}
+			g_onlineMenuTransitionState.switchMenuToWifiView.store(true, std::memory_order_release);
+		}
 		(void)TryConsumePendingSceneReplace(ctx);
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -662,6 +726,8 @@ namespace Smash4Online::Detail
 			}
 		}
 #endif
+		if (ShouldPromptConnectToOnlineOnMainMenuClick(vtable, globalButtonId, g_hasNativePopup, /*maintenanceActive=*/false))
+			return true;
 		if (vtable == 0x1010F20Cu && (globalButtonId == 13u || IsDisabledOnlineButtonId(globalButtonId)))
 			return true;
 		if (vtable == 0x1010F05Cu && (globalButtonId == 23u || globalButtonId == 24u))
@@ -742,6 +808,18 @@ namespace Smash4Online::Detail
 			}
 		}
 #endif
+
+		// 0b. Native "Connect to 4Glory?" (Yes/No) confirmation when clicking Online (btnId=1)
+		//     on the Main Menu (MenuViewMainScene 0x1010E208). Boot-to-Online and Launcher
+		//     quick-launch bypass Main Menu directly; clicking No stays cleanly on Main Menu.
+		if (ShouldPromptConnectToOnlineOnMainMenuClick(vtable, globalButtonId, g_hasNativePopup, /*maintenanceActive=*/false))
+		{
+			CancelMenuViewDecisionAndFade(ctx, viewThis);
+			const std::string promptBody = std::string("Connect to ") + BrandName() + "?";
+			QueueNativePopup(1u, promptBody, 0u, NativePopupPurpose::ConnectOnlineConfirm);
+			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Main Menu Online clicked -> native Yes/No prompt '{}'", promptBody);
+			return true;
+		}
 
 		// 0. #345 Update-before-online native gate (blocks With Friends / With Anyone / For Fun / For Glory
 		//    cleanly with a Nintendo-native Yes/No or OK popup, never mid-match, never nagging optional updates).
@@ -872,6 +950,7 @@ namespace Smash4Online::Detail
 		if (vtable == 0x1010F05Cu && globalButtonId == 23u)
 		{
 			cancelWithoutReopen();
+			SaveOfflineRulesIfNeeded();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			{
 				std::lock_guard lk(g_mtx);
@@ -903,6 +982,7 @@ namespace Smash4Online::Detail
 		if (vtable == 0x1010F05Cu && globalButtonId == 24u)
 		{
 			cancelWithoutReopen();
+			SaveOfflineRulesIfNeeded();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			{
 				std::lock_guard lk(g_mtx);
@@ -951,13 +1031,36 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookMenuButtonOpenView(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		EnsureMenuCommonFullModeIfNeeded(ctx);
-		if (g_bootToOnlineWantWifiView.load(std::memory_order_acquire) && ctx.gpr[4] == 0u)
-		{
+		const uint32_t requestedViewId = ctx.gpr[4];
+		const MenuButtonOpenViewDecision dec = ResolveMenuButtonOpenViewDecision(
+			requestedViewId,
+			g_bootToOnlineWantWifiView.load(std::memory_order_acquire),
+			g_returnToOnlineMenuOnExit.load(std::memory_order_acquire));
+		if (dec.clearBootToOnlineWantWifiView)
 			g_bootToOnlineWantWifiView.store(false, std::memory_order_release);
-			ctx.gpr[4] = 2u; // MenuViewWifiScene (Online: With Friends / With Anyone)
-			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Boot-to-Online: opening MenuViewWifiScene (viewId=2) directly");
+		if (dec.clearReturnToOnlineMenuOnExit)
+			g_returnToOnlineMenuOnExit.store(false, std::memory_order_release);
+		if (dec.targetViewId != requestedViewId)
+		{
+			ctx.gpr[4] = dec.targetViewId;
+			if (dec.redirectedFromBoot)
+			{
+				cemuLog_log(LogType::Force, "[Smash4OnlineUI] Boot-to-Online: opening MenuViewWifiScene (viewId=2) directly");
+			}
+			else if (dec.redirectedFromOnlineCssExit)
+			{
+				cemuLog_log(LogType::Force,
+					"[Smash4OnlineUI] Online CSS exit -> redirecting MenuButtonSequenceScene::openView (viewId {} -> 2 MenuViewWifiScene)",
+					requestedViewId);
+			}
 		}
 		g_activeMenuViewId.store(static_cast<int32_t>(ctx.gpr[4]), std::memory_order_release);
+		if (ctx.gpr[4] == kMenuViewIdOnlineWifi)
+			g_activeMenuViewVtbl.store(kVtblMenuViewWifi, std::memory_order_release);
+		else if (ctx.gpr[4] == kMenuViewIdMain)
+			g_activeMenuViewVtbl.store(kVtblMenuViewMain, std::memory_order_release);
+		else
+			g_activeMenuViewVtbl.store(0u, std::memory_order_release);
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 

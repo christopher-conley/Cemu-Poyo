@@ -496,6 +496,7 @@ namespace Smash4Online
 			EnsureBrawlOnlineCoreInit();
 			BrawlOnlineCore::SetDirectSearchOptions(2u, false, 0xFFu);
 			UpdateOnlineCssMsbtOverrides();
+			SaveOfflineRulesIfNeeded();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			if (!envCode.empty())
 				StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, envCode);
@@ -560,6 +561,7 @@ namespace Smash4Online
 				g_cssReadyBannerShown = false;
 				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			}
+			SaveOfflineRulesIfNeeded();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			RoomCreate(true, false);
 			UpdateOnlineCssMsbtOverrides();
@@ -644,6 +646,7 @@ namespace Smash4Online
 				g_onlineCssSession = true;
 				g_filterSnapEpoch.fetch_add(1u, std::memory_order_release);
 			}
+			SaveOfflineRulesIfNeeded();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Submitted Direct Connect Code '{}' -> searching (onCss={})", *norm, alreadyOnCss ? 1 : 0);
 			StartMatchmaking(BrawlOnlineCore::SearchMode::Direct, *norm);
@@ -720,6 +723,7 @@ namespace Smash4Online
 					g_cssReadyBannerShown = false;
 				}
 			}
+			SaveOfflineRulesIfNeeded();
 			WriteBE32(kVaGlobalModeId, 0x01u);
 			UpdateOnlineCssMsbtOverrides();
 			cemuLog_log(LogType::Force, "[Smash4OnlineUI] Submitted Join Room Code '{}' -> joining room (rebuildCss={})", code, needRebuild ? 1 : 0);
@@ -1051,8 +1055,8 @@ namespace Smash4Online
 
 			// While waiting in Online Training (PracticeScene) during Unranked/Ranked search:
 			// allow full fighter control, swallow START/+ so native Pause never opens, and cancel
-			// reliably on either a crisp START press-and-release or short hold once initial entry
-			// START has been released.
+			// only on a deliberate continuous Hold START (>= 36 frames = 0.60s) once initial entry
+			// START has been released (brief START taps never exit).
 			if (g_inPracticeQueue.load(std::memory_order_acquire))
 			{
 				const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
@@ -1062,11 +1066,24 @@ namespace Smash4Online
 				if (newFrame)
 				{
 					st.lastTickFrame = frameNow;
-					if (EvaluatePracticeCancelStart((hold & kBtnPlus) != 0u, st.practiceWaitStartRelease, st.practiceCancelHoldFrames))
+					const bool cancelled = EvaluatePracticeCancelStart(
+						(hold & kBtnPlus) != 0u, st.practiceWaitStartRelease, st.practiceCancelHoldFrames);
+					if (cancelled)
 					{
 						st.practiceBlockCssStart = (hold & kBtnPlus) != 0u;
+						g_practiceCancelHoldFrames.store(0, std::memory_order_release);
 						g_pendingCssSfx.store(2u, std::memory_order_release);
 						CancelMatchmaking();
+					}
+					else
+					{
+						int maxHold = 0;
+						for (const auto& s : g_srcInput)
+						{
+							if (s.practiceCancelHoldFrames > maxHold)
+								maxHold = s.practiceCancelHoldFrames;
+						}
+						g_practiceCancelHoldFrames.store(maxHold, std::memory_order_release);
 					}
 				}
 				if ((hold | trig | release) & kBtnPlus)
@@ -1615,16 +1632,54 @@ namespace Smash4Online
 			// ---- PRIORITY 4: Locked / Searching State on Online CSS ----
 			if (onCss && locked)
 			{
+				const bool inActiveTransition = IsCssVisualRefreshSuppressedDuringTransition() ||
+				                                curState == State::LaunchingMatch ||
+				                                curState == State::StageStriking;
+				if (inActiveTransition)
+				{
+					// Fail completely closed during LaunchingMatch / StageStriking / Ready-To-Fight
+					// CSS exit so neither A clicks nor B/ZR unready packets leak mid-transition.
+					st.bHoldFramesWhileLocked = 0;
+					zeroAll();
+					return true;
+				}
+
+				const bool subWidgetOpen = HasActiveLocalCssSubWidget();
 				bool pairedRematchLocked = false;
+				bool charPickActiveCopy = false;
+				bool charPickMyLockedCopy = false;
+				bool pairedCssLocalReadyCopy = false;
 				std::string pairedOppLocked;
 				std::chrono::steady_clock::time_point searchStartCopy{};
 				{
 					std::lock_guard lk(g_mtx);
 					pairedRematchLocked = !inRoom && curState != State::Searching &&
 					                      (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+					charPickActiveCopy = g_charPickActive;
+					charPickMyLockedCopy = g_charPickMyLocked;
+					pairedCssLocalReadyCopy = g_pairedCssLocalReady;
 					pairedOppLocked = g_pairedOpponentName;
 					searchStartCopy = g_searchStartedAt;
 				}
+				const bool canBackOut = CanBackOutFromOnlineCss(
+					curState, snap.searchMode, inRoom, pairedRematchLocked, charPickActiveCopy);
+				const bool canUnready =
+					(ResolveCssUnselectFighterAction(
+						true, true, curState, snap.searchMode, inRoom,
+						pairedRematchLocked, charPickMyLockedCopy) ==
+					 CssUnselectFighterAction::UnreadyAndAllowUnselect);
+
+				// When a native CSS sub-widget (Nametag dropdown / Name Entry / Mii picker) is open,
+				// pass ALL stick/D-pad/A/B inputs cleanly to the dialog and ignore the closing B release.
+				if (subWidgetOpen)
+				{
+					st.bHoldFramesWhileLocked = 0;
+					st.ignoreLockedBReleaseUntilNeutral = true;
+					return consumedQuickChat;
+				}
+				if (st.ignoreLockedBReleaseUntilNeutral && (hold & kBtnB) == 0u)
+					st.ignoreLockedBReleaseUntilNeutral = false;
+
 				if (newFrame)
 				{
 					const bool rawZHeldLocked = (hold & kBtnZR) != 0u;
@@ -1659,23 +1714,11 @@ namespace Smash4Online
 						else if (edgeRelease & kBtnZR)
 						{
 							// Short Z tap while locked un-readies without disconnecting.
+							if (!canUnready)
 							{
-								std::lock_guard lk(g_mtx);
-								g_charPickMyLocked = false;
-								g_onlineCssLock = false;
-								g_cssMsbtRefreshPending = true;
+								g_pendingCssSfx.store(3u, std::memory_order_release);
 							}
-							SendS4cpPacket();
-							UpdateOnlineCssMsbtOverrides();
-							g_pendingCssSfx.store(2u, std::memory_order_release);
-						}
-						else if (hold & kBtnB)
-						{
-							++st.bHoldFramesWhileLocked;
-						}
-						else if (edgeRelease & kBtnB)
-						{
-							if (st.bHoldFramesWhileLocked < 38)
+							else
 							{
 								{
 									std::lock_guard lk(g_mtx);
@@ -1684,8 +1727,36 @@ namespace Smash4Online
 									g_cssMsbtRefreshPending = true;
 								}
 								SendS4cpPacket();
+								BumpFilterSnapEpoch();
 								UpdateOnlineCssMsbtOverrides();
 								g_pendingCssSfx.store(2u, std::memory_order_release);
+							}
+						}
+						else if (!st.ignoreLockedBReleaseUntilNeutral && (hold & kBtnB))
+						{
+							++st.bHoldFramesWhileLocked;
+						}
+						else if (!st.ignoreLockedBReleaseUntilNeutral && (edgeRelease & kBtnB))
+						{
+							if (st.bHoldFramesWhileLocked < 38)
+							{
+								if (!canUnready)
+								{
+									g_pendingCssSfx.store(3u, std::memory_order_release);
+								}
+								else
+								{
+									{
+										std::lock_guard lk(g_mtx);
+										g_charPickMyLocked = false;
+										g_onlineCssLock = false;
+										g_cssMsbtRefreshPending = true;
+									}
+									SendS4cpPacket();
+									BumpFilterSnapEpoch();
+									UpdateOnlineCssMsbtOverrides();
+									g_pendingCssSfx.store(2u, std::memory_order_release);
+								}
 							}
 							st.bHoldFramesWhileLocked = 0;
 						}
@@ -1708,25 +1779,32 @@ namespace Smash4Online
 					         prevHoldZFrames > 0 && prevHoldZFrames < kCssDisconnectHoldFrames)
 					{
 						// Short tap Z while locked-in waiting on a paired opponent unreadies without disconnecting.
-						bool wasPairedLocked = false;
+						if (!canUnready)
 						{
-							std::lock_guard lk(g_mtx);
-							if (g_pairedCssLocalReady)
-							{
-								g_pairedCssLocalReady = false;
-								g_onlineCssLock = false;
-								wasPairedLocked = true;
-							}
-						}
-						if (wasPairedLocked)
-						{
-							BumpFilterSnapEpoch();
-							UpdateOnlineCssMsbtOverrides();
-							g_pendingCssSfx.store(2u, std::memory_order_release);
+							g_pendingCssSfx.store(3u, std::memory_order_release);
 						}
 						else
 						{
-							CancelMatchmaking();
+							bool wasPairedLocked = false;
+							{
+								std::lock_guard lk(g_mtx);
+								if (g_pairedCssLocalReady)
+								{
+									g_pairedCssLocalReady = false;
+									g_onlineCssLock = false;
+									wasPairedLocked = true;
+								}
+							}
+							if (wasPairedLocked)
+							{
+								BumpFilterSnapEpoch();
+								UpdateOnlineCssMsbtOverrides();
+								g_pendingCssSfx.store(2u, std::memory_order_release);
+							}
+							else
+							{
+								CancelMatchmaking();
+							}
 						}
 					}
 					else if (!inRoom && !pairedRematchLocked && curState == State::Searching &&
@@ -1743,19 +1821,43 @@ namespace Smash4Online
 					}
 					else if (!holdZEligible && (edgePress & kBtnZR))
 					{
-						if (inRoom) RoomSetReady(false);
+						if (!canUnready) g_pendingCssSfx.store(3u, std::memory_order_release);
+						else if (inRoom) RoomSetReady(false);
 						else CancelMatchmaking();
 					}
-					else if (hold & kBtnB)
+					else if (!st.ignoreLockedBReleaseUntilNeutral && (hold & kBtnB))
 					{
 						++st.bHoldFramesWhileLocked;
+						if (!canBackOut && st.bHoldFramesWhileLocked == 10)
+							g_pendingCssSfx.store(3u, std::memory_order_release);
 					}
-					else if (edgeRelease & kBtnB)
+					else if (!st.ignoreLockedBReleaseUntilNeutral && (edgeRelease & kBtnB))
 					{
 						if (st.bHoldFramesWhileLocked < 38)
 						{
-							if (inRoom) RoomSetReady(false);
-							else CancelMatchmaking();
+							if (!canUnready)
+							{
+								g_pendingCssSfx.store(3u, std::memory_order_release);
+							}
+							else if (inRoom)
+							{
+								RoomSetReady(false);
+							}
+							else if (pairedCssLocalReadyCopy)
+							{
+								{
+									std::lock_guard lk(g_mtx);
+									g_pairedCssLocalReady = false;
+									g_onlineCssLock = false;
+								}
+								BumpFilterSnapEpoch();
+								UpdateOnlineCssMsbtOverrides();
+								g_pendingCssSfx.store(2u, std::memory_order_release);
+							}
+							else
+							{
+								CancelMatchmaking();
+							}
 						}
 						st.bHoldFramesWhileLocked = 0;
 					}
@@ -1764,23 +1866,35 @@ namespace Smash4Online
 						st.bHoldFramesWhileLocked = 0;
 					}
 				}
-				if ((hold & kBtnB) && st.bHoldFramesWhileLocked >= 10)
+				const LockedCssInputPolicyResult lockedPol = EvaluateLockedCssInputPolicy(
+					false, inActiveTransition, canBackOut, canUnready,
+					!st.ignoreLockedBReleaseUntilNeutral && (hold & kBtnB) != 0u && st.bHoldFramesWhileLocked >= 10);
+				if (lockedPol.allowHoldBBackOut)
 				{
 					hold = kBtnB;
 					trig = (st.bHoldFramesWhileLocked == 10) ? kBtnB : 0u;
 					release = 0u;
-					lx = ly = rx = ry = 0.0f;
+					rx = ry = 0.0f;
+					return true;
 				}
-				else
-				{
-					zeroAll();
-				}
-				return true;
+				// Preserve left analog stick (lx, ly) and A clicks so P1's CSS hand stays 100% free
+				// to move, open the nametag box, click the Back arrow, click Room controls, or pick up
+				// their own coin, while stripping costume-cycling/start buttons until unreadied.
+				const uint32_t allowedMask = lockedPol.allowButtonA ? kBtnA : 0u;
+				const bool hadStripped = (((hold | trig | release) & ~allowedMask) != 0u) ||
+				                         (rx != 0.0f) || (ry != 0.0f);
+				hold &= allowedMask;
+				trig &= allowedMask;
+				release &= allowedMask;
+				rx = ry = 0.0f;
+				return consumedQuickChat || hadStripped;
 			}
 
 			// ---- PRIORITY 5: Unlocked Online CSS (Choosing Fighter/Costume/Tag) ----
 			if (onCss && !locked)
 			{
+				if (HasActiveLocalCssSubWidget())
+					return consumedQuickChat;
 				SeedInitialLocalPadSourceIfUnchosen();
 				const auto primarySrc = static_cast<LocalPadSource>(g_activeLocalSource.load(std::memory_order_acquire));
 				const uint32_t primaryGcPort = g_activeLocalGcPort.load(std::memory_order_acquire);
@@ -2173,6 +2287,20 @@ namespace Smash4Online
 		return modified;
 	}
 
+	bool ShouldBlockSecondaryGcAdapter()
+	{
+		if (!g_enabled.load(std::memory_order_relaxed))
+			return false;
+		const State curState = GetState();
+		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
+		const bool inStageStrike = (curState == State::StageStriking) ||
+		                           g_inOnlineStageStrike.load(std::memory_order_acquire);
+		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
+		return ShouldFilterGcAdapterBlockSecondaryPorts(
+		           snap.onlineCssSession, snap.prompt != CodePromptKind::None, inStageStrike) ||
+		       inPractice;
+	}
+
 	void FilterGCAdapterPorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& ports)
 	{
 		if (!g_enabled.load(std::memory_order_relaxed))
@@ -2248,7 +2376,8 @@ namespace Smash4Online
 		const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
 		const bool inStageStrike = (curState == State::StageStriking) || g_inOnlineStageStrike.load(std::memory_order_acquire);
 		const bool inPractice = g_inPracticeQueue.load(std::memory_order_acquire);
-		const bool blockOthers = snap.onlineCssSession || snap.prompt != CodePromptKind::None || inStageStrike;
+		const bool blockOthers = ShouldFilterGcAdapterBlockSecondaryPorts(
+			snap.onlineCssSession, snap.prompt != CodePromptKind::None, inStageStrike);
 
 		const auto hasActiveGcInput = [](const GameCube::PadStatus& pad) noexcept -> bool {
 			return pad.buttons != 0u ||
