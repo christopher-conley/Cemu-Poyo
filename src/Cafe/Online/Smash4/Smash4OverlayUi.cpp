@@ -1321,10 +1321,12 @@ namespace
 		const float barW = std::round(wTap + wSep + wHold + padX * 2.0f);
 		const float barH = std::round(sz + padY * 2.0f + (showingHoldBar ? 4.0f * v.sc : 0.0f));
 
-		// Centered cleanly above Smash 4's native right-hand P2 chara_base card (type_3 2-panel CSS).
-		const float cx = std::round(v.px(0.735f));
+		// Centered cleanly in the open bottom-center gap between the P1 card (x<=0.265) and the
+		// bottom-right P2 chara_base card (x>=0.735), matching RenderCssHoldZDisconnectHint so the
+		// pill never straddles the P2 card border, overlaps portraits, or collides with START +.
+		const float cx = std::round(v.px(0.50f));
 		const float x0 = std::round(std::clamp(cx - barW * 0.5f, v.gx + 12.0f * v.sc, v.gx + v.gw - barW - 12.0f * v.sc));
-		const float y0 = std::round(v.py(0.610f));
+		const float y0 = std::round(v.py(0.946f) - barH * 0.5f);
 		const float x1 = x0 + barW;
 		const float y1 = y0 + barH;
 		const float rad = std::round(4.0f * v.sc);
