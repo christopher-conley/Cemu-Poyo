@@ -329,7 +329,12 @@ set(POYO_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/poyo" EXCLUDE_FROM_ALL)
 
 option(ENABLE_4GLORY_PLUGIN "Mount standardized libs/smash4_online + libwiiunet behind OnlinePlugin::IPlugin" ON)
-set(FORGLORY_SMASH4_ONLINE_DIR "${CMAKE_SOURCE_DIR}/../sm4shnet/libs/smash4_online" CACHE PATH "Path to shared libs/smash4_online library")
+if(EXISTS "${CMAKE_SOURCE_DIR}/../4glory/libs/smash4_online/CMakeLists.txt")
+  set(_forglory_default_s4_dir "${CMAKE_SOURCE_DIR}/../4glory/libs/smash4_online")
+else()
+  set(_forglory_default_s4_dir "${CMAKE_SOURCE_DIR}/../sm4shnet/libs/smash4_online")
+endif()
+set(FORGLORY_SMASH4_ONLINE_DIR "${_forglory_default_s4_dir}" CACHE PATH "Path to shared libs/smash4_online library")
 
 if(ENABLE_4GLORY_PLUGIN)
 	set(WIIUNET_BUILD_TESTS ${CEMU_BUILD_TESTS} CACHE BOOL "" FORCE)
