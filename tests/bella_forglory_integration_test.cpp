@@ -41,6 +41,7 @@ namespace fs = std::filesystem;
 #include "smash4_online/plugins/mod_ruleset_plugin.h"
 #include "smash4_online/replay_format.h"
 #include "smash4_online/save_unlock_plugin.h"
+#include "smash4_online/smash4_theme.h"
 #include "smash4_online/wave1_policy.h"
 #include "wiiunet/smash4/crossplay_digest.h"
 #include "wiiunet/smash4/session_seed.h"
@@ -8296,6 +8297,37 @@ namespace
 				Smash4Online::LocalPadSource::GameCube, 0u,
 				/*anyonePicks=*/true, /*plusHeldNow=*/true, needRel, prevPlus, /*allowYOmegaToggle=*/true);
 			BFG_CHECK(secondaryRes.blockAll);
+
+			// Ranked SSS Linked-Stage Fold-Out Drawer: B is passed through ONLY when drawer is open
+			// and SSS is interactive (across VPAD, KPAD, and GC HPAD); stripped otherwise.
+			for (auto src : { Smash4Online::LocalPadSource::Vpad,
+			                  Smash4Online::LocalPadSource::Kpad,
+			                  Smash4Online::LocalPadSource::GameCube })
+			{
+				const auto openRes = Smash4Online::EvaluateStageSelectControllerFilter(
+					src, 0, src, 0u,
+					/*anyonePicks=*/false, /*plusHeldNow=*/false, needRel, prevPlus,
+					/*allowYOmegaToggle=*/false, /*sssInteractiveReady=*/true, /*allowBCloseDrawer=*/true);
+				BFG_CHECK(!openRes.blockAll);
+				BFG_CHECK(!openRes.stripB);
+
+				const auto preReadyRes = Smash4Online::EvaluateStageSelectControllerFilter(
+					src, 0, src, 0u,
+					/*anyonePicks=*/false, /*plusHeldNow=*/false, needRel, prevPlus,
+					/*allowYOmegaToggle=*/false, /*sssInteractiveReady=*/false, /*allowBCloseDrawer=*/true,
+					/*stripPageTurnLR=*/true);
+				BFG_CHECK(!preReadyRes.blockAll);
+				BFG_CHECK(preReadyRes.stripB);
+				BFG_CHECK(preReadyRes.stripLR);
+
+				// Free-Pick Direct/Room SSS preserves L/R page turning (Normal <-> Extra).
+				const auto freePickLrRes = Smash4Online::EvaluateStageSelectControllerFilter(
+					src, 0, src, 0u,
+					/*anyonePicks=*/true, /*plusHeldNow=*/false, needRel, prevPlus,
+					/*allowYOmegaToggle=*/false, /*sssInteractiveReady=*/true, /*allowBCloseDrawer=*/false,
+					/*stripPageTurnLR=*/false);
+				BFG_CHECK(!freePickLrRes.stripLR);
+			}
 		}
 
 		// 33c. Muted dark transition curtain opacity during launcher join-room.json CSS boot.
@@ -8323,20 +8355,24 @@ namespace
 				BFG_CHECK(p30.handicapMode == 0u && p30.maxHandicapPct == 0u);
 				BFG_CHECK(p80.handicapMode == 0u && p80.maxHandicapPct == 0u);
 			}
-			// Direct (1v1 & 2v2): <= 30% on handicap-enabled mod, 0% on Vanilla
+			// Direct (1v1 & 2v2): up to 300% on handicap-enabled mod (#260), 0% on Vanilla
 			const auto dirVanilla = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Direct, false, false, 30u);
 			BFG_CHECK(dirVanilla.handicapMode == 0u && dirVanilla.maxHandicapPct == 0u);
 			const auto dir30 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Direct, false, true, 30u);
 			BFG_CHECK(dir30.handicapMode == 2u && dir30.maxHandicapPct == 30u);
-			const auto dirClamp80 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Direct, false, true, 80u);
-			BFG_CHECK(dirClamp80.handicapMode == 2u && dirClamp80.maxHandicapPct == 30u);
-			// Rooms / Custom rulesets: 0..80% enabling Turbo Mode (discrete snapping)
+			const auto dir80 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Direct, false, true, 80u);
+			BFG_CHECK(dir80.handicapMode == 2u && dir80.maxHandicapPct == 80u);
+			const auto dirClamp350 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Direct, false, true, 350u);
+			BFG_CHECK(dirClamp350.handicapMode == 2u && dirClamp350.maxHandicapPct == 300u);
+			// Rooms / Custom rulesets: 0..300% (#260, discrete 10%-step snapping)
 			const auto roomTurbo = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 80u);
 			BFG_CHECK(roomTurbo.handicapMode == 2u && roomTurbo.maxHandicapPct == 80u);
 			const auto roomSnap75 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 75u);
-			BFG_CHECK(roomSnap75.handicapMode == 2u && roomSnap75.maxHandicapPct == 60u);
+			BFG_CHECK(roomSnap75.handicapMode == 2u && roomSnap75.maxHandicapPct == 70u);
 			const auto roomClamp200 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 200u);
-			BFG_CHECK(roomClamp200.handicapMode == 2u && roomClamp200.maxHandicapPct == 80u);
+			BFG_CHECK(roomClamp200.handicapMode == 2u && roomClamp200.maxHandicapPct == 200u);
+			const auto roomClamp350 = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 350u);
+			BFG_CHECK(roomClamp350.handicapMode == 2u && roomClamp350.maxHandicapPct == 300u);
 			const auto roomOff = Smash4Online::ResolveEffectiveHandicapPolicy(SM::Teams, true, false, 80u);
 			BFG_CHECK(roomOff.handicapMode == 0u && roomOff.maxHandicapPct == 0u);
 		}
@@ -13130,20 +13166,20 @@ namespace
 			using namespace smash4_online;
 			using namespace smash4_online::plugins;
 
-			// (a) 4xM 1.8.2 built-in (#199): Room default resolves {2, 80}, Direct stays clamped to {2, 30},
+			// (a) 4xM 1.8.2 built-in (#260): Room default resolves {2, 300}, Direct resolves {2, 300},
 			//     and Queue config stays {0, 0} (INV-S2.8).
 			const auto fourXm = ModRulesetConfig::four_xm_182();
 			uint8_t rmMode = 0u;
 			uint16_t rmMax = 0u;
 			fourXm.resolve_room_default_handicap(rmMode, rmMax);
-			BFG_CHECK(rmMode == 2u && rmMax == 80u);
+			BFG_CHECK(rmMode == 2u && rmMax == 300u);
 			const auto fourXmRoomPol = ResolveEffectiveRoomHandicapPolicy(
 				/*hasHostOverride=*/false, /*roomHc=*/false, /*roomMax=*/0u,
 				/*hasExplicitRulesetHandicap=*/false, /*modAllows=*/(rmMode == 2u), /*modMaxPct=*/rmMax);
-			BFG_CHECK(fourXmRoomPol.handicapMode == 2u && fourXmRoomPol.maxHandicapPct == 80u);
+			BFG_CHECK(fourXmRoomPol.handicapMode == 2u && fourXmRoomPol.maxHandicapPct == 300u);
 			const auto fourXmDirectPol = ResolveEffectiveHandicapPolicy(
 				BrawlOnlineCore::SearchMode::Direct, /*inRoom=*/false, /*modOrRulesetEnabled=*/(rmMode == 2u), rmMax);
-			BFG_CHECK(fourXmDirectPol.handicapMode == 2u && fourXmDirectPol.maxHandicapPct == 30u);
+			BFG_CHECK(fourXmDirectPol.handicapMode == 2u && fourXmDirectPol.maxHandicapPct == 300u);
 
 			// (b) 4xM Ranked / Unranked / Twos queues STILL resolve strictly {0, 0}!
 			const bool queueModAllows = (fourXm.handicap_mode == 2u);
@@ -14415,6 +14451,92 @@ namespace
 
 		std::printf("  [PASS] Suite 61: v0.3.20 Live GC Port 0..7 Routing, Mixed gcMask=0x1 & Connected Mapped KPAD Selection\n");
 	}
+
+	// Suite 62: v0.3.21 Match Offline 3f default + env-override fix (#265),
+	//           60-frame rolling live rollback depth window, and native GC L/R/Z glyphs.
+	void TestV0321MatchOffline3fRollingRb60fAndGcGlyphs()
+	{
+		using namespace ForGloryOnline;
+		using namespace ForGloryOnline::Extensions;
+
+		// 62a. Match Offline env-override bug (#265): OFFLINE_INPUT_DELAY="0" + MATCH_OFFLINE_DELAY="1"
+		//      MUST preserve matchOnlineDelay=true and resolve to 3f default in Auto mode!
+		{
+			BFG_CHECK(kDefaultMatchOfflineDelayFrames == 3);
+
+			const auto pBugFix = ResolveOfflineDelayPolicyFixed("0", "1");
+			BFG_CHECK(pBugFix.enabled);
+			BFG_CHECK(pBugFix.matchOnlineDelay);
+
+			// Explicit non-zero frame count (1..6) still overrides MATCH_OFFLINE_DELAY=1 cleanly.
+			const auto pExplicit = ResolveOfflineDelayPolicyFixed("4", "1");
+			BFG_CHECK(pExplicit.enabled && !pExplicit.matchOnlineDelay && pExplicit.explicitFrames == 4);
+
+			// Explicit "off" disables even when MATCH_OFFLINE_DELAY=1.
+			const auto pOff = ResolveOfflineDelayPolicyFixed("off", "1");
+			BFG_CHECK(!pOff.enabled && !pOff.matchOnlineDelay);
+
+			// Both off -> disabled.
+			const auto pZeroZero = ResolveOfflineDelayPolicyFixed("0", "0");
+			BFG_CHECK(!pZeroZero.enabled && !pZeroZero.matchOnlineDelay);
+
+			// Effective delay in Auto mode with no prior online match -> 3f default!
+			DelayPolicyConfig autoPol{};
+			autoPol.mode = DelayMode::Auto;
+			autoPol.profile = AutoDelayProfile::Normal;
+			OfflineDelayRuntimeState offlineRt{};
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, std::nullopt, offlineRt) == 3);
+			// Once an online match reports 2f, Match Offline tracks 2f.
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, 2, offlineRt) == 2);
+			// Fixed online policy (4f) -> tracks 4f.
+			DelayPolicyConfig fixedPol{};
+			fixedPol.mode = DelayMode::Fixed;
+			fixedPol.fixedFrames = 4;
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, fixedPol, std::nullopt, offlineRt) == 4);
+			// Online rollback / menu / replay strictly suppress offline delay to 0f.
+			OfflineDelayRuntimeState onlineRt{};
+			onlineRt.rollbackActive = true;
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, std::nullopt, onlineRt) == 0);
+			OfflineDelayRuntimeState menuRt{};
+			menuRt.inOnlineMenuOrRoom = true;
+			BFG_CHECK(ComputeEffectiveOfflineDelayFrames3f(pBugFix, autoPol, std::nullopt, menuRt) == 0);
+		}
+
+		// 62b. Zero-allocation 60-frame RollingRollbackWindow60f: spike, 60f decay, burst, rewind.
+		{
+			RollingRollbackWindow60f win{};
+			BFG_CHECK(win.Observe(0u, 0u, 0u, 0u) == 0u);
+			for (uint64_t f = 1u; f <= 9u; ++f)
+				BFG_CHECK(win.Observe(f, 0u, 0u, 0u) == 0u);
+
+			// Frame 10: single 4f rollback spike.
+			BFG_CHECK(win.Observe(10u, 1u, 4u, 4u) == 4u);
+			// Remains 4f across frames 11..69 (59 frames after frame 10).
+			for (uint64_t f = 11u; f <= 69u; ++f)
+				BFG_CHECK(win.Observe(f, 1u, 4u, 4u) == 4u);
+			// Decays cleanly to 0f at frame 70 (60 frames elapsed since frame 10!).
+			BFG_CHECK(win.Observe(70u, 1u, 4u, 4u) == 0u);
+
+			// Burst of 2 rollbacks totaling 5 frames in one poll -> ceil(5/2) = 3f.
+			BFG_CHECK(win.Observe(72u, 3u, 9u, 4u) == 3u);
+			// Stall (same simFrame) holds 3f without falsely zeroing.
+			BFG_CHECK(win.Observe(72u, 3u, 9u, 4u) == 3u);
+			// New match rewind (simFrame drops back to 0) auto-resets cleanly to 0f!
+			BFG_CHECK(win.Observe(0u, 0u, 0u, 0u) == 0u);
+		}
+
+		// 62c. Native GameCube L/R/Z lumen_extra codepoints parity in smash4_online::theme.
+		{
+			BFG_CHECK(smash4_online::theme::button_icon_codepoint("L", true) == 0xE3A4u);
+			BFG_CHECK(smash4_online::theme::button_icon_codepoint("R", true) == 0xE3A5u);
+			BFG_CHECK(smash4_online::theme::button_icon_codepoint("Z", true) == 0xE3A3u);
+			BFG_CHECK(smash4_online::theme::button_icon_codepoint("L", false) == 0xE304u);
+			BFG_CHECK(smash4_online::theme::button_icon_codepoint("R", false) == 0xE305u);
+			BFG_CHECK(smash4_online::theme::button_icon_codepoint("Z", false) == 0u);
+		}
+
+		std::printf("  [PASS] Suite 62: v0.3.21 Match Offline 3f + Env Fix, 60f Rolling RB Window & GC L/R/Z Glyphs\n");
+	}
 } // namespace
 
 int main()
@@ -14601,10 +14723,13 @@ int main()
 		std::printf("[60/61] TestV0319ControlsMiiAndOffline8pAdapterFixes...\n");
 		std::fflush(stdout);
 		TestV0319ControlsMiiAndOffline8pAdapterFixes();
-		std::printf("[61/61] TestV0320ControllerPortRoutingMixedGcMaskAndKpadFixes...\n");
+		std::printf("[61/62] TestV0320ControllerPortRoutingMixedGcMaskAndKpadFixes...\n");
 		std::fflush(stdout);
 		TestV0320ControllerPortRoutingMixedGcMaskAndKpadFixes();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 61 SUITES PASSED\n");
+		std::printf("[62/62] TestV0321MatchOffline3fRollingRb60fAndGcGlyphs...\n");
+		std::fflush(stdout);
+		TestV0321MatchOffline3fRollingRb60fAndGcGlyphs();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 62 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

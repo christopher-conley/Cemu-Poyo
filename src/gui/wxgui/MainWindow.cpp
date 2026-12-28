@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/ForGloryCoreBackend.h"
 #endif
@@ -1831,14 +1832,16 @@ void MainWindow::OnMouseWheel(wxMouseEvent& event)
 
 void MainWindow::SetFullScreen(bool state)
 {
-	// only update config entry if we dont't have launch parameters
-	if (!LaunchSettings::FullscreenEnabled().has_value())
-	{
-		GetWxGUIConfig().fullscreen = state;
-		g_wxConfig.Save();
-	}
 	if (state && !m_game_launched)
+	{
+		if (!LaunchSettings::FullscreenEnabled().has_value())
+		{
+			GetWxGUIConfig().fullscreen = state;
+			g_wxConfig.Save();
+		}
 		return;
+	}
+	const uint64_t stallStartMs = Smash4Online::HostDisplayMonotonicNowMs();
 	g_window_info.is_fullscreen = state;
 	m_fullscreenMenuItem->Check(state);
 
@@ -1848,6 +1851,20 @@ void MainWindow::SetFullScreen(bool state)
 		m_menu_visible = false; // menu gets always disabled by wxFULLSCREEN_NOMENUBAR
 	else
 		SetMenuVisible(true);
+
+	// Persist config AFTER the fullscreen toggle completes, and notify Smash4Online of the
+	// swapchain/UI stall window so Ranked SSS peer timeouts do not false-fire on F11 (#214).
+	if (!LaunchSettings::FullscreenEnabled().has_value())
+	{
+		GetWxGUIConfig().fullscreen = state;
+		g_wxConfig.Save();
+	}
+	if (m_game_launched)
+	{
+		const uint64_t stallEndMs = Smash4Online::HostDisplayMonotonicNowMs();
+		const uint64_t stallMs = (stallEndMs >= stallStartMs) ? (stallEndMs - stallStartMs) : 0ull;
+		Smash4Online::NoteHostDisplayTransitionStall(stallMs);
+	}
 }
 
 void MainWindow::EndEmulation() // unfinished - memory leaks and crashes after repeated use (after 3x usually)

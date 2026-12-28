@@ -2663,11 +2663,17 @@ namespace ForGloryOnline::CoreBackend
 							g_room.rules.timeMinutes = std::clamp<uint8_t>(s4rr.time_minutes, 1u, 99u);
 							g_room.rules.teamAttack = s4rr.team_attack;
 							g_room.rules.damageRatio = std::clamp<uint8_t>(s4rr.launch_rate_x10, 5u, 20u);
-							g_room.rules.itemFrequency = s4rr.items_enabled ? 3u : 0u;
+							g_room.rules.itemFrequency = s4rr.items_enabled
+								? ((g_room.rules.itemFrequency > 0u && g_room.rules.itemFrequency <= 4u)
+									? g_room.rules.itemFrequency
+									: 3u)
+								: 0u;
 							g_room.rules.pauseNormal = (s4rr.extra_ruleset_bits & smash4_online::kRulePauseAllowed) != 0u;
 							g_room.rules.hazards = (s4rr.extra_ruleset_bits & smash4_online::kRuleHazardsOn) != 0u;
 							g_room.rules.stockControl = (s4rr.extra_ruleset_bits & smash4_online::kRuleStockControl) != 0u;
-							g_room.ruleset.bestOf = s4rr.best_of;
+							g_room.ruleset.bestOf = (s4rr.best_of == 3u || s4rr.best_of == 5u || s4rr.best_of == 7u)
+								? s4rr.best_of
+								: 0u;
 							g_room.ruleset.alternateStages = (s4rr.extra_ruleset_bits & smash4_online::kRuleAlternateStages) != 0u;
 						}
 					}

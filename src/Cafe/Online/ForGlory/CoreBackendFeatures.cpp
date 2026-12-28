@@ -56,6 +56,36 @@ namespace ForGloryOnline::CoreBackend
 		bool g_rankedAbortReported = false;
 		BrawlOnlineCore::RankedRankInfo g_rankedRankInfo{};
 
+		struct RankedLocalBo3Tracker
+		{
+			std::array<uint8_t, 2> wins{};
+			uint32_t recordedGamesMask = 0u;
+
+			void Reset() noexcept
+			{
+				wins = { 0u, 0u };
+				recordedGamesMask = 0u;
+			}
+
+			bool RecordNormalWinAndCheckDecided(uint32_t gameIndex, uint8_t winnerSlot) noexcept
+			{
+				if (winnerSlot >= 2u)
+					return false;
+				const uint32_t bit = (gameIndex >= 1u && gameIndex <= 31u)
+					? (1u << gameIndex)
+					: 0u;
+				if (bit != 0u)
+				{
+					if ((recordedGamesMask & bit) != 0u)
+						return wins[0] >= 2u || wins[1] >= 2u;
+					recordedGamesMask |= bit;
+				}
+				++wins[winnerSlot];
+				return wins[0] >= 2u || wins[1] >= 2u;
+			}
+		};
+		RankedLocalBo3Tracker g_rankedLocalBo3{};
+
 		namespace
 		{
 			struct HttpRespEx
@@ -1348,7 +1378,13 @@ namespace ForGloryOnline::CoreBackend
 			{
 				const size_t need = static_cast<size_t>(g_stage.bestOf / 2u + 1u);
 				if (g_stage.wonStages[0].size() >= need || g_stage.wonStages[1].size() >= need)
+				{
 					g_stage.setDone = true;
+					// Immediately mark local Ranked set complete so closing the window while the
+					// server report-game response is still PENDING never sends a spurious report-leave.
+					if (!g_rankedMatchId.empty())
+						g_rankedSetOver = true;
+				}
 			}
 			RebuildStageStepLocked();
 			g_stage.stepStartSteady = std::chrono::steady_clock::now();
@@ -1374,6 +1410,7 @@ namespace ForGloryOnline::CoreBackend
 			g_rankedEnteredStageSelect = false;
 			g_rankedAbortReported = false;
 			g_rankedRankInfo = {};
+			g_rankedLocalBo3.Reset();
 			g_officialRulesetsFetchInFlight = false;
 		}
 	} // namespace Detail
@@ -1851,6 +1888,7 @@ namespace ForGloryOnline::CoreBackend
 		Detail::g_rankedAbortReported = false;
 		Detail::g_rankedSetOver = false;
 		Detail::g_rankedEndNotice.clear();
+		Detail::g_rankedLocalBo3.Reset();
 	}
 
 	void RankedOnStageSelect()
@@ -1868,6 +1906,7 @@ namespace ForGloryOnline::CoreBackend
 		int localSlot = 0;
 		std::vector<std::pair<std::string, std::string>> postHeaders;
 		std::vector<std::pair<std::string, std::string>> getHeaders;
+		bool locallyDecidedNow = false;
 		{
 			std::lock_guard lk(Detail::g_mtx);
 			Detail::ParseUserJsonFileLocked(false);
@@ -1878,6 +1917,24 @@ namespace ForGloryOnline::CoreBackend
 			localSlot = Detail::g_rankedLocalSlot;
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
+			if (res.end == 0u && res.winner < 2u && !matchId.empty())
+			{
+				if (Detail::g_rankedLocalBo3.RecordNormalWinAndCheckDecided(std::max<uint32_t>(1u, res.game), res.winner))
+				{
+					Detail::g_rankedSetOver = true;
+					locallyDecidedNow = true;
+				}
+			}
+			else if ((res.end == 3u || (res.end == 1u && res.quitter == static_cast<uint8_t>(localSlot))) && !matchId.empty())
+			{
+				Detail::g_rankedAbortReported = true;
+			}
+		}
+		if (locallyDecidedNow)
+		{
+			Detail::EmitLog("[ForGlory:Ranked] Local Bo3 set decided on game " +
+				std::to_string(std::max<uint32_t>(1u, res.game)) +
+				" (matchId=" + matchId + ") -> g_rankedSetOver=true");
 		}
 		if (baseUrl.empty() || matchId.empty())
 		{
@@ -1953,6 +2010,7 @@ namespace ForGloryOnline::CoreBackend
 		bool beforeSss = true;
 		std::vector<std::pair<std::string, std::string>> postHeaders;
 		std::vector<std::pair<std::string, std::string>> getHeaders;
+		bool alreadySetOver = false;
 		{
 			std::lock_guard lk(Detail::g_mtx);
 			Detail::ParseUserJsonFileLocked(false);
@@ -1961,8 +2019,14 @@ namespace ForGloryOnline::CoreBackend
 			uid = Detail::g_userIdentity.uid_str;
 			playKey = Detail::g_userIdentity.play_key;
 			beforeSss = !Detail::g_rankedEnteredStageSelect;
+			alreadySetOver = Detail::g_rankedSetOver;
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
+		}
+		if (alreadySetOver)
+		{
+			Detail::EmitLog("[ForGlory:Ranked] RankedOnPeerGone skipped (set already locally decided, matchId=" + matchId + ")");
+			return;
 		}
 		if (baseUrl.empty() || matchId.empty())
 		{
@@ -2048,6 +2112,13 @@ namespace ForGloryOnline::CoreBackend
 			playKey = Detail::g_userIdentity.play_key;
 			postHeaders = Detail::BuildRankedHeadersLocked(true);
 			getHeaders = Detail::BuildRankedHeadersLocked(false);
+			// High-ping decline cleanly cancels before match start; never allow window-close
+			// shutdown to emit a penalized kind="left" report-leave afterwards.
+			if (!matchId.empty())
+			{
+				Detail::g_rankedAbortReported = true;
+				Detail::g_rankedSetOver = true;
+			}
 		}
 		if (baseUrl.empty() || matchId.empty())
 			return;

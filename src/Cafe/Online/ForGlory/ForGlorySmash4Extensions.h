@@ -257,6 +257,7 @@ namespace ForGloryOnline::Extensions
 	bool ApplyRemoteRankedSss1v1Action(uint8_t actorSlot, uint16_t stageId, bool isOmega = false);
 	bool IsStageInRankedSssPool(uint16_t uiStageId) noexcept;
 	bool IsRankedSssOmegaTogglePermittedNow() noexcept;
+	bool IsRankedSssDrawerOpenNow() noexcept;
 	smash4_online::stage_strike::RankedOpponentVisibility ResolveRankedOpponentVisibilityFromEnv() noexcept;
 	bool IsRankedSss2v2TeamsActive() noexcept;
 	Teams2v2StageStrikePlan GetActiveTeams2v2Plan() noexcept;
@@ -268,12 +269,194 @@ namespace ForGloryOnline::Extensions
 	bool ApplyRemoteRankedSss2v2Sync(const Teams2v2StageSyncPacket& pkt);
 	size_t PumpTeams2v2StageSync();
 	void ClearRankedSssSet() noexcept;
+	void ConfigureTwoPageFreePickSss(bool enabled, const std::vector<uint16_t>& legalStages = {}) noexcept;
 	void PrepareOverlay(float presentX, float presentY, float presentW, float presentH,
 	                    float windowW, float windowH);
 	void RenderOverlay(float windowW, float windowH);
 	void ReleaseOverlayGpuResources();
 
-	// ---- Local / Offline Input Delay ("Match Online Delay", 0..6f, 0f default) ----
+	// ---- Rolling 60-Frame Live Rollback Depth Window (Advanced Telemetry HUD) ----
+	struct RollingRollbackWindow60f
+	{
+		static constexpr size_t kWindowFrames = 60u;
+		std::array<uint8_t, kWindowFrames> ring{};
+		uint64_t lastSimFrame = 0u;
+		uint64_t lastRollbacksTriggered = 0u;
+		uint64_t lastRollbackFramesTotal = 0u;
+		uint64_t lastMaxRollbackDepth = 0u;
+		size_t cursor = 0u;
+		bool initialized = false;
+		uint8_t currentRecentMax = 0u;
+
+		void Reset() noexcept
+		{
+			ring.fill(0u);
+			lastSimFrame = 0u;
+			lastRollbacksTriggered = 0u;
+			lastRollbackFramesTotal = 0u;
+			lastMaxRollbackDepth = 0u;
+			cursor = 0u;
+			initialized = false;
+			currentRecentMax = 0u;
+		}
+
+		uint8_t Observe(uint64_t simFrame,
+		                uint64_t rollbacksTriggered,
+		                uint64_t rollbackFramesTotal,
+		                uint64_t maxRollbackDepth) noexcept
+		{
+			if (!initialized || simFrame < lastSimFrame ||
+			    rollbacksTriggered < lastRollbacksTriggered ||
+			    rollbackFramesTotal < lastRollbackFramesTotal)
+			{
+				Reset();
+				initialized = true;
+				lastSimFrame = simFrame;
+				lastRollbacksTriggered = rollbacksTriggered;
+				lastRollbackFramesTotal = rollbackFramesTotal;
+				lastMaxRollbackDepth = maxRollbackDepth;
+				if (rollbacksTriggered > 0u && maxRollbackDepth > 0u)
+				{
+					const uint8_t d = static_cast<uint8_t>(std::min<uint64_t>(maxRollbackDepth, 255u));
+					ring[cursor] = d;
+					currentRecentMax = d;
+				}
+				return currentRecentMax;
+			}
+
+			const uint64_t deltaSim = simFrame - lastSimFrame;
+			const uint64_t dTrigs = rollbacksTriggered - lastRollbacksTriggered;
+			const uint64_t dFrames = rollbackFramesTotal - lastRollbackFramesTotal;
+			uint8_t eventDepth = 0u;
+			if (dTrigs > 0u)
+			{
+				uint64_t est = (dFrames > 0u)
+					? ((dFrames + dTrigs - 1u) / dTrigs)
+					: 1u;
+				if (maxRollbackDepth > lastMaxRollbackDepth)
+					est = std::max(est, maxRollbackDepth);
+				if (maxRollbackDepth > 0u)
+					est = std::min(est, maxRollbackDepth);
+				eventDepth = static_cast<uint8_t>(std::min<uint64_t>(est, 255u));
+			}
+
+			if (deltaSim >= kWindowFrames)
+			{
+				ring.fill(0u);
+				cursor = 0u;
+				ring[0] = eventDepth;
+			}
+			else if (deltaSim > 0u)
+			{
+				for (uint64_t step = 0u; step < deltaSim; ++step)
+				{
+					cursor = (cursor + 1u) % kWindowFrames;
+					ring[cursor] = (step + 1u == deltaSim) ? eventDepth : 0u;
+				}
+			}
+			else if (eventDepth > ring[cursor])
+			{
+				ring[cursor] = eventDepth;
+			}
+
+			lastSimFrame = simFrame;
+			lastRollbacksTriggered = rollbacksTriggered;
+			lastRollbackFramesTotal = rollbackFramesTotal;
+			lastMaxRollbackDepth = maxRollbackDepth;
+
+			uint8_t mx = 0u;
+			for (uint8_t v : ring)
+			{
+				if (v > mx)
+					mx = v;
+			}
+			currentRecentMax = mx;
+			return mx;
+		}
+	};
+
+	int ObserveAndGetRecentRollbackDepth60f(uint64_t simFrame,
+	                                        uint64_t rollbacksTriggered,
+	                                        uint64_t rollbackFramesTotal,
+	                                        uint64_t maxRollbackDepth) noexcept;
+	int ObserveLiveRollbackDepth60f() noexcept;
+	int GetRecentRollbackDepth60f() noexcept;
+	void ResetRecentRollbackDepth60f() noexcept;
+
+	// ---- Local / Offline Input Delay ("Match Offline" 3f default + env-override fix) ----
+	inline constexpr int kDefaultMatchOfflineDelayFrames = 3;
+
+	inline OfflineDelayPolicyConfig ResolveOfflineDelayPolicyFixed(
+		std::string_view offlineDelayEnv,
+		std::string_view matchOnlineEnv,
+		std::optional<int> configOfflineFrames = std::nullopt,
+		std::optional<bool> configMatchOnline = std::nullopt) noexcept
+	{
+		OfflineDelayPolicyConfig cfg = ResolveOfflineDelayPolicy(
+			std::string_view{}, matchOnlineEnv, configOfflineFrames, configMatchOnline);
+
+		bool explicitMatchEnvTrue = false;
+		bool matchFlag = false;
+		if (detail::ParseOptionalBoolToken(matchOnlineEnv, matchFlag) && matchFlag)
+			explicitMatchEnvTrue = true;
+
+		const std::string raw = detail::TrimLowerAscii(offlineDelayEnv);
+		if (!raw.empty())
+		{
+			int parsedFrames = 0;
+			if (ParseClampedDelayFrames(raw, parsedFrames))
+			{
+				// Only an explicit non-zero frame override (1..6) supersedes MATCH_OFFLINE_DELAY=1;
+				// a default "0" alongside MATCH_OFFLINE_DELAY=1 preserves matchOnlineDelay=true.
+				if (parsedFrames > 0 || !explicitMatchEnvTrue)
+				{
+					cfg.explicitFrames = parsedFrames;
+					cfg.matchOnlineDelay = false;
+					cfg.enabled = (parsedFrames > 0);
+				}
+			}
+			else if (raw == "match" || raw == "match_online" || raw == "match-online" ||
+			         raw == "matchoffline" || raw == "auto" || raw == "true" || raw == "on" || raw == "yes")
+			{
+				cfg.enabled = true;
+				cfg.matchOnlineDelay = true;
+				cfg.explicitFrames = 0;
+			}
+			else if (raw == "off" || raw == "false" || raw == "no" || raw == "none" || raw == "disabled")
+			{
+				cfg.enabled = false;
+				cfg.matchOnlineDelay = false;
+				cfg.explicitFrames = 0;
+			}
+		}
+		return cfg;
+	}
+
+	inline int ComputeMatchedOnlineDelayFrames3f(
+		const DelayPolicyConfig& onlinePolicy,
+		std::optional<int> lastOnlineDelayFrames = std::nullopt) noexcept
+	{
+		if (onlinePolicy.mode == DelayMode::Fixed)
+			return std::clamp<int>(onlinePolicy.fixedFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+		if (lastOnlineDelayFrames.has_value())
+			return std::clamp<int>(*lastOnlineDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+		// Empirically matched to Wii U offline console latency vs Cemu-Poyo.
+		return kDefaultMatchOfflineDelayFrames;
+	}
+
+	inline int ComputeEffectiveOfflineDelayFrames3f(
+		const OfflineDelayPolicyConfig& offlinePolicy,
+		const DelayPolicyConfig& onlinePolicy,
+		std::optional<int> lastOnlineDelayFrames,
+		const OfflineDelayRuntimeState& runtime) noexcept
+	{
+		if (!offlinePolicy.enabled || runtime.rollbackActive || runtime.replayPlayback || runtime.inOnlineMenuOrRoom)
+			return 0;
+		if (offlinePolicy.matchOnlineDelay)
+			return ComputeMatchedOnlineDelayFrames3f(onlinePolicy, lastOnlineDelayFrames);
+		return std::clamp<int>(offlinePolicy.explicitFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
+	}
+
 	void SetOfflineInputDelayPolicy(const OfflineDelayPolicyConfig& policy) noexcept;
 	OfflineDelayPolicyConfig GetOfflineInputDelayPolicy() noexcept;
 	void SetOfflineInputDelayFrames(int frames) noexcept;

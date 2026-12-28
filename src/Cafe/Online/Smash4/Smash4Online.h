@@ -17,8 +17,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace picojson
@@ -310,12 +312,13 @@ namespace Smash4Online
 		bool setupPauseEnabled,
 		bool rankedMode,
 		bool startNetSession,
-		bool peerDisconnected) noexcept
+		bool peerDisconnected,
+		bool pendingMeleeAbort = false) noexcept
 	{
 		PauseHookDecision d{};
 		if (state == State::InMatchRollback)
 		{
-			if (peerDisconnected)
+			if (peerDisconnected || pendingMeleeAbort)
 			{
 				d.forceUnpauseFlag = true;
 				d.clearGlobalPauseMask = true;
@@ -1245,6 +1248,152 @@ namespace Smash4Online
 		}
 	};
 
+	// Pre-match connect failure abort action selector (#261/#259):
+	// When PreMatchConnectState::Failed happens before Frame-0 rollback ever engages while
+	// MeleeScene::State_IntroWait is still active, MeleePause abort flags would either be
+	// deferred (~1s of offline match play) or deadlock BattleFreeze. Replacing directly back
+	// to MeleeLocalSequenceScene exits cleanly on the next main-loop seam with 0 offline frames.
+	enum class PreMatchFailAbortAction : uint8_t
+	{
+		ApplyPauseAbortFlags = 0,
+		DirectSceneReplaceToCss = 1,
+	};
+
+	inline constexpr PreMatchFailAbortAction ResolvePreMatchConnectFailAbortAction(
+		bool inIntroWait,
+		bool hasBattleCtrl) noexcept
+	{
+		if (inIntroWait || !hasBattleCtrl)
+			return PreMatchFailAbortAction::DirectSceneReplaceToCss;
+		return PreMatchFailAbortAction::ApplyPauseAbortFlags;
+	}
+
+	// S4PG Ranked high-ping check threshold negotiation (#235):
+	// Packs the local ping-check threshold into unused upper bits of PingProbePacket::seq
+	// during S4PG kind=2 summary exchange (legacy 0.3.20 clients mask rx.seq & 0xFFu).
+	inline constexpr uint32_t kS4pgSeqAckMask = 0x000000FFu;
+	inline constexpr uint32_t kS4pgSeqFlagHasThreshold = 0x00000100u;
+	inline constexpr uint32_t kS4pgSeqThresholdShift = 16u;
+
+	inline constexpr uint32_t PackS4pgSummarySeq(uint8_t ackMask, uint32_t localThresholdMs) noexcept
+	{
+		const uint32_t clamped = (localThresholdMs > 0xFFFFu) ? 0xFFFFu : localThresholdMs;
+		return static_cast<uint32_t>(ackMask) |
+		       kS4pgSeqFlagHasThreshold |
+		       (clamped << kS4pgSeqThresholdShift);
+	}
+
+	inline constexpr void UnpackS4pgSummarySeq(uint32_t seq,
+	                                           uint8_t& outAckMask,
+	                                           bool& outHasThreshold,
+	                                           uint32_t& outThresholdMs) noexcept
+	{
+		outAckMask = static_cast<uint8_t>(seq & kS4pgSeqAckMask);
+		outHasThreshold = (seq & kS4pgSeqFlagHasThreshold) != 0u;
+		outThresholdMs = outHasThreshold ? ((seq >> kS4pgSeqThresholdShift) & 0xFFFFu) : 0u;
+	}
+
+	struct RankedPingNegotiationResult
+	{
+		bool enterPingCheck = false;
+		bool promptLocalUser = false;
+		bool autoAcceptForPeer = false;
+		uint32_t effectiveThresholdMs = 0u;
+	};
+
+	inline constexpr RankedPingNegotiationResult EvaluateRankedPingCheckNegotiation(
+		uint32_t agreedRttMs,
+		uint32_t myThresholdMs,
+		bool peerHasThreshold,
+		uint32_t peerThresholdMs) noexcept
+	{
+		RankedPingNegotiationResult res{};
+		const bool myActive = (myThresholdMs > 0u);
+		const bool peerActive = (peerHasThreshold && peerThresholdMs > 0u);
+		if (myActive && peerActive)
+			res.effectiveThresholdMs = (myThresholdMs < peerThresholdMs) ? myThresholdMs : peerThresholdMs;
+		else if (myActive)
+			res.effectiveThresholdMs = myThresholdMs;
+		else if (peerActive)
+			res.effectiveThresholdMs = peerThresholdMs;
+		else
+			res.effectiveThresholdMs = 0u;
+
+		const bool localExceeded = myActive && (agreedRttMs >= myThresholdMs);
+		const bool peerExceeded = peerActive && (agreedRttMs >= peerThresholdMs);
+		if (localExceeded)
+		{
+			res.enterPingCheck = true;
+			res.promptLocalUser = true;
+			res.autoAcceptForPeer = false;
+		}
+		else if (peerExceeded)
+		{
+			// Peer's threshold is lower than ours: stay on S4PG and auto-accept immediately
+			// so the peer never stalls waiting 20s on a closed S4PG socket.
+			res.enterPingCheck = true;
+			res.promptLocalUser = false;
+			res.autoAcceptForPeer = true;
+		}
+		return res;
+	}
+
+	// Host display / swapchain transition stall tracker (#214, e.g. F11 fullscreen toggle on SSS).
+	// Lock-free header-only singleton so CemuWxGui (MainWindow::SetFullScreen) can record
+	// swapchain stall windows without adding cross-library link coupling.
+	struct HostDisplayTransitionState
+	{
+		std::atomic<uint64_t> lastTransitionEndMs{ 0u };
+		std::atomic<uint64_t> lastStallMs{ 0u };
+		std::atomic<uint64_t> transitionEpoch{ 0u };
+
+		void RecordTransition(uint64_t nowMs, uint64_t stallMs) noexcept
+		{
+			lastStallMs.store(stallMs, std::memory_order_release);
+			lastTransitionEndMs.store(nowMs, std::memory_order_release);
+			transitionEpoch.fetch_add(1u, std::memory_order_acq_rel);
+		}
+
+		void Reset() noexcept
+		{
+			lastTransitionEndMs.store(0u, std::memory_order_release);
+			lastStallMs.store(0u, std::memory_order_release);
+			transitionEpoch.store(0u, std::memory_order_release);
+		}
+	};
+
+	inline HostDisplayTransitionState& GlobalHostDisplayTransitionState() noexcept
+	{
+		static HostDisplayTransitionState s_state{};
+		return s_state;
+	}
+
+	inline uint64_t HostDisplayMonotonicNowMs() noexcept
+	{
+		return static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
+
+	inline void NoteHostDisplayTransitionStall(uint64_t stallMs) noexcept
+	{
+		GlobalHostDisplayTransitionState().RecordTransition(HostDisplayMonotonicNowMs(), stallMs);
+	}
+
+	inline constexpr bool ShouldPauseSssTimeoutForHostDisplayStall(
+		uint64_t nowMs,
+		uint64_t lastTransitionEndMs,
+		uint64_t lastStallMs,
+		uint64_t frameGapMs) noexcept
+	{
+		if (frameGapMs >= 500ull)
+			return true;
+		if (lastTransitionEndMs == 0ull || nowMs < lastTransitionEndMs)
+			return false;
+		const uint64_t graceMs = (lastStallMs + 2000ull > 4000ull) ? (lastStallMs + 2000ull) : 4000ull;
+		return (nowMs - lastTransitionEndMs) <= graceMs;
+	}
+
 	// Ranked modes (1v1, 2v2, or any future Ranked mode) NEVER allow manual LRAS
 	// (in-match or pre-match handshake) and NEVER display the Start-to-LRAS quit hint.
 	// Automatic system aborts (peer disconnect 90f timeout / fatal desync abort / clean teardown)
@@ -1658,6 +1807,7 @@ namespace Smash4Online
 		std::string cssHeaderLine2;
 		std::string cssDirectStatusPill;
 		bool cssHeaderCanCycleVis = false;
+		bool is4xmCompactCss = false;
 
 		// Wave 2: Ranked ping check, char-first pick, 2v2 party, Stage Select cards/DSR/hovers, desync & pause hint
 		bool inTwosPartyMode = false;
@@ -1725,6 +1875,7 @@ namespace Smash4Online
 			uint8_t localPage = 0xFFu;
 			bool teamBattle = false;
 			bool rankedModal = false;
+			bool drawerOpen = false;
 			bool isLocalTurn = true;
 			int activeTurnSlot = -1; // 0..3 when a specific slot/captain holds the turn, -1 when anyone-picks/none
 			std::array<uint8_t, 4> slotTeamIds{ 0u, 1u, 2u, 3u };
@@ -2580,7 +2731,7 @@ namespace Smash4Online
 		switch (src)
 		{
 		case LocalPadSource::GameCube:
-			return static_cast<int8_t>(9u + (gcPort & 3u));
+			return static_cast<int8_t>(9u + (gcPort & 7u));
 		case LocalPadSource::Kpad:
 			return 2;
 		case LocalPadSource::Vpad:
@@ -3462,13 +3613,20 @@ namespace Smash4Online
 	struct EffectiveHandicapPolicy
 	{
 		uint8_t handicapMode = 0u;    // 0=Off, 2=On/Custom
-		uint16_t maxHandicapPct = 0u; // Discrete 0..80
+		uint16_t maxHandicapPct = 0u; // Discrete 0..300 in 10% steps
 	};
 
-	inline constexpr std::array<uint16_t, 8> kFourXmHandicapOptions = { 0u, 10u, 20u, 30u, 40u, 50u, 60u, 80u };
+	// Full retail Smash 4 Wii U 10%-step Handicap table (index 0..30 -> 0%..300%, matching
+	// PlayerSetup::handicapIdx and 4xM Direct 1v1 / Private Lobby 0..300% support, #260).
+	inline constexpr std::array<uint16_t, 31> kFourXmHandicapOptions = {
+		  0u,  10u,  20u,  30u,  40u,  50u,  60u,  70u,  80u,  90u,
+		100u, 110u, 120u, 130u, 140u, 150u, 160u, 170u, 180u, 190u,
+		200u, 210u, 220u, 230u, 240u, 250u, 260u, 270u, 280u, 290u,
+		300u
+	};
 	inline constexpr uint16_t kMaxQueueHandicapPct = 0u;
-	inline constexpr uint16_t kMaxDirectHandicapPct = 30u;
-	inline constexpr uint16_t kMaxRoomCustomHandicapPct = 80u;
+	inline constexpr uint16_t kMaxDirectHandicapPct = 300u;
+	inline constexpr uint16_t kMaxRoomCustomHandicapPct = 300u;
 	inline constexpr uint16_t kTurboHandicapPct = 80u;
 
 	inline constexpr EffectiveHandicapPolicy ResolveEffectiveHandicapPolicy(
@@ -3638,10 +3796,14 @@ namespace Smash4Online
 	// PreMatchRoomRulesPacket (S4RM) bans byte bit-packing for authoritative Host room handicap policy:
 	//   bits 0..2 (0x07): bans (0..5)
 	//   bit  3    (0x08): hasExplicitHandicapPolicy (0=legacy packet without handicap policy)
-	//   bits 4..7 (0xF0): handicapMaxPct / 10 (0=Off, 1..8=10%..80% snapped to kFourXmHandicapOptions)
+	//   bits 4..7 (0xF0): 4-bit code mapped via kS4rmHandicapWirePctTable (0=Off, 1..8=10..80% legacy
+	//                     exact match, 9..15=100,120,150,180,200,250,300%; old <=0.3.20 peers clamp >=9 to 80%).
 	inline constexpr uint8_t kS4rmBansMask = 0x07u;
 	inline constexpr uint8_t kS4rmBansFlagHasHandicapPolicy = 0x08u;
 	inline constexpr uint8_t kS4rmBansHandicapShift = 4u;
+	inline constexpr std::array<uint16_t, 16> kS4rmHandicapWirePctTable = {
+		0u, 10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u, 100u, 120u, 150u, 180u, 200u, 250u, 300u
+	};
 
 	inline constexpr EffectiveHandicapPolicy ResolveEffectiveRoomHandicapPolicy(
 		bool hasHandicapOverride,
@@ -3688,10 +3850,18 @@ namespace Smash4Online
 		wire |= kS4rmBansFlagHasHandicapPolicy;
 		const EffectiveHandicapPolicy pol = ResolveEffectiveHandicapPolicy(
 			BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, handicapEnabled, maxHandicapPct);
-		const uint8_t pctDiv10 = (pol.handicapMode == 2u && pol.maxHandicapPct > 0u)
-			? static_cast<uint8_t>(std::min<uint16_t>(pol.maxHandicapPct / 10u, 8u))
-			: 0u;
-		wire |= static_cast<uint8_t>((pctDiv10 & 0x0Fu) << kS4rmBansHandicapShift);
+		uint8_t code = 0u;
+		if (pol.handicapMode == 2u && pol.maxHandicapPct > 0u)
+		{
+			for (size_t i = 1u; i < kS4rmHandicapWirePctTable.size(); ++i)
+			{
+				if (kS4rmHandicapWirePctTable[i] <= pol.maxHandicapPct)
+					code = static_cast<uint8_t>(i);
+				else
+					break;
+			}
+		}
+		wire |= static_cast<uint8_t>((code & 0x0Fu) << kS4rmBansHandicapShift);
 		return wire;
 	}
 
@@ -3711,14 +3881,14 @@ namespace Smash4Online
 			outMaxHandicapPct = 0u;
 			return;
 		}
-		const uint8_t rawDiv10 = static_cast<uint8_t>((wireByte >> kS4rmBansHandicapShift) & 0x0Fu);
-		if (rawDiv10 == 0u)
+		const uint8_t code = static_cast<uint8_t>((wireByte >> kS4rmBansHandicapShift) & 0x0Fu);
+		if (code == 0u)
 		{
 			outHandicapEnabled = false;
 			outMaxHandicapPct = 0u;
 			return;
 		}
-		const uint16_t reqPct = static_cast<uint16_t>(std::min<uint8_t>(rawDiv10, 8u)) * 10u;
+		const uint16_t reqPct = kS4rmHandicapWirePctTable[code];
 		const EffectiveHandicapPolicy pol = ResolveEffectiveHandicapPolicy(
 			BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, reqPct);
 		outHandicapEnabled = (pol.handicapMode == 2u && pol.maxHandicapPct > 0u);
@@ -5300,13 +5470,77 @@ namespace Smash4Online
 		return "Counterpick - " + opp + " picked " + std::string(fighterLbl) + suffix;
 	}
 
-	// Clearance below the native CSS top-left circular "B Go Back (Hold)" corner icon so collapsed
-	// "> Chat (T)" (and expanded chat) sits cleanly below it with zero icon overlap.
-	inline float ComputeCssChatTopOffsetPx(float safeH) noexcept
+	// Clearance below the native CSS top-left circular "B Go Back (Hold)" corner icon and
+	// roster rows so collapsed "> Chat (T)" (and expanded chat) sits cleanly in open space:
+	// - Vanilla Smash 4 CSS: open dark sky left of Row 3 (~30.5% safeH, clear of Back button,
+	//   Row 1 Mario, Row 2 Link, Row 3 Duck Hunt, READY TO FIGHT! banner, and bottom cards).
+	// - 4xM compact CSS: centered in the dark band strictly under the back arrow and above Row 1 (~9.0% safeH).
+	inline float ComputeCssChatTopOffsetPx(float safeH, bool compact4xmCss = false) noexcept
 	{
 		if (!std::isfinite(safeH) || safeH <= 0.0f)
 			return 0.0f;
-		return std::round(safeH * 0.095f);
+		return std::round(safeH * (compact4xmCss ? 0.090f : 0.305f));
+	}
+
+	// Gate Stage Select cursor reticles cleanly:
+	// 1. Whenever a Linked-Stage Fold-Out Drawer is open, hide ALL background SSS cursor tokens so
+	//    neither P1 nor P2 bleeds on top of the drawer's variant cards.
+	// 2. During turn-based Ranked SSS, hide idle non-turn cursors so a parked opponent reticle never
+	//    obscures stage cards or mDSR/BANNED badges (matching native cursor visibility).
+	inline constexpr bool ShouldRenderSssCursorReticle(
+		bool drawerOpen,
+		bool rankedModal,
+		bool isLocal,
+		bool isActiveTurn) noexcept
+	{
+		(void)isLocal;
+		if (drawerOpen)
+			return false;
+		if (rankedModal && !isActiveTurn)
+			return false;
+		return true;
+	}
+
+	// Sync native READY TO FIGHT! banner visibility without 20-frame (~333ms) suppression lag:
+	// hiding an unwanted banner executes immediately on Frame 1+, while showing a newly placed coin
+	// waits for CSS intro settle (frame 20+) so intro animation never glitches.
+	inline constexpr bool ShouldSyncCssReadyBannerNow(
+		bool wantBanner,
+		bool bannerShownNow,
+		uint32_t cssFrame) noexcept
+	{
+		if (!wantBanner)
+			return bannerShownNow || cssFrame == 1u;
+		return (wantBanner != bannerShownNow) && cssFrame >= 20u;
+	}
+
+	// Cover brief automated CSS -> StageSelectScene pass-throughs (e.g. Bo3 Game 1 -> Game 2 Ban)
+	// with a clean matte dark curtain across the entire transition (including after Smash4MatchHooks:385
+	// exchanges g_pendingEnterStageSelect to false while g_inOnlineStageStrike is true and CSS is
+	// still exiting!) until BOTH StageSelectScene has mounted AND CharacterSelectNormalScene has exited.
+	inline constexpr bool ShouldShowBo3SssPassThroughCurtain(
+		State st,
+		bool pendingReenterSss,
+		bool pendingEnterSss,
+		bool inOnlineSss,
+		bool sssSceneMounted,
+		bool onCssLive,
+		bool charPickActive,
+		bool pairedRematchActive) noexcept
+	{
+		if (st == State::InMatchRollback || charPickActive || pairedRematchActive)
+			return false;
+		if (pendingReenterSss)
+			return true;
+		if ((pendingEnterSss || inOnlineSss) && (!sssSceneMounted || onCssLive))
+			return true;
+		return false;
+	}
+
+	// Single source of truth for CSS Lumen intro re-sync checkpoints (initial frame + post-chara_base intro).
+	inline constexpr bool IsCssIntroSettleCheckpoint(uint32_t cssFrame) noexcept
+	{
+		return cssFrame == 1u || cssFrame == 20u || cssFrame == 45u;
 	}
 
 	// Show native 1v1 P2 opponent fighter card on CSS when paired in Unranked/Direct rematch OR
@@ -6368,6 +6602,7 @@ namespace Smash4Online
 		bool stripB = false;
 		bool stripPlus = false;
 		bool stripY = false;
+		bool stripLR = false;
 		bool triggerRandom = false;
 	};
 
@@ -6386,7 +6621,9 @@ namespace Smash4Online
 		bool& startNeedReleaseInOut,
 		bool& prevPlusHeldInOut,
 		bool allowYOmegaToggle = false,
-		bool sssInteractiveReady = true) noexcept
+		bool sssInteractiveReady = true,
+		bool allowBCloseDrawer = false,
+		bool stripPageTurnLR = false) noexcept
 	{
 		StageSelectInputFilterResult res{};
 		if (src != lockedSource)
@@ -6410,8 +6647,9 @@ namespace Smash4Online
 				return res;
 			}
 		}
-		res.stripB = true;
+		res.stripB = !(allowBCloseDrawer && sssInteractiveReady);
 		res.stripY = !allowYOmegaToggle;
+		res.stripLR = stripPageTurnLR;
 		if (!sssInteractiveReady)
 		{
 			startNeedReleaseInOut = true;
@@ -7217,6 +7455,257 @@ namespace Smash4Online
 			{ 6,  "MarioCir", "Mario Circuit",        false, false },
 		};
 		return kCatalog;
+	}
+
+	// -------------------------------------------------------------------------
+	// 0.3.21 Native Local Smash CSS Parity, Room Rules Sync, Win Stars,
+	// Retail Announcer SE Resolver, and Virtual HPAD Self-Test Policies
+	// -------------------------------------------------------------------------
+
+	// Native Local Smash CSS parity: returning from ANY match/SSS/Rules within an active
+	// online CSS session preserves the player's fighter, costume, Mii, and tag (coin placed
+	// on tile via 0x0204F5A8, hand spawned at bottom panel via 0x0204F80C). Cold entry from
+	// MenuSequenceScene starts coin-in-hand (kAutoRestoreRememberedCssPick == false).
+	inline constexpr bool ShouldPreserveNativeLocalCssPickOnMatchReturn(
+		bool isOnlineCss,
+		uint8_t rememberedFid) noexcept
+	{
+		return isOnlineCss && rememberedFid != 0xFFu;
+	}
+
+	// On post-match Room CSS re-entry, when native 0x0204F5A8 + 0x0204F80C already seeded
+	// localSlot with the remembered placed fighter and active cursor, skip the redundant
+	// deactivate/reactivate/CommitSlotEntry cycle at cssF==22 that would otherwise displace
+	// the coin or arm g_cssCoinEntrySnapPending.
+	inline constexpr bool ShouldSkipRedundantRoomLocalSlotTransition(
+		int oldLocalSlot,
+		int newSlot,
+		bool localSlotAlreadyHuman,
+		uint8_t liveFid,
+		uint8_t holderSlot,
+		bool cursorActive) noexcept
+	{
+		return oldLocalSlot < 0 &&
+		       newSlot >= 0 &&
+		       localSlotAlreadyHuman &&
+		       liveFid != 0xFFu &&
+		       holderSlot == 0xFFu &&
+		       cursorActive;
+	}
+
+	// Retail two-branch B-deselect on locked Online CSS: when canUnready is true (Room Ready,
+	// Searching, or Paired Rematch Ready - NEVER Ranked Bo3 locked or active transition) and
+	// the coin is placed on a fighter, pressing B immediately unreadies on edge-press AND passes
+	// B through to Smash 4's native 0x02052700 -> 0x0204CD6C -> 0x0289D93C hitTest so pressing
+	// B outside face_group/collide_mc leaves the puck on the fighter and flies the hand to grab it.
+	inline constexpr bool ShouldPassLockedCssBPressToNativeUnselect(
+		bool inActiveTransition,
+		bool canUnready,
+		bool coinPlaced,
+		bool edgePressB) noexcept
+	{
+		return !inActiveTransition && canUnready && coinPlaced && edgePressB;
+	}
+
+	enum class CssBo3TransitionDisplay : uint8_t
+	{
+		None = 0,
+		EnteringStageSelect = 1,
+		EnteringCharPick = 2,
+		EnteringPairedRematch = 3,
+	};
+
+	// Suppresses transient idle "PRESS START TO SEARCH" / "Press START" / "1v1 Opponent" flashes
+	// during the 10-frame CSS settle window across Ranked Bo3 (G1 -> G2 SSS -> G2 CSS) and
+	// stay-paired Unranked/Direct rematch transitions.
+	inline constexpr CssBo3TransitionDisplay ResolveCssPendingTransitionDisplay(
+		bool pendingReenterStageSelect,
+		bool pendingBo3NextGame,
+		bool postStrikeCharPickActive,
+		bool pendingPairedRematchEntry) noexcept
+	{
+		if (postStrikeCharPickActive)
+			return CssBo3TransitionDisplay::EnteringCharPick;
+		if (pendingReenterStageSelect || pendingBo3NextGame)
+			return CssBo3TransitionDisplay::EnteringStageSelect;
+		if (pendingPairedRematchEntry)
+			return CssBo3TransitionDisplay::EnteringPairedRematch;
+		return CssBo3TransitionDisplay::None;
+	}
+
+	// Guest "Host changed the rules" toast gate: fires ONLY when a Guest is live on Room CSS
+	// (after onSetupLayout baseline sync, cssUpdateFrame >= 2) and receives a genuine live edit
+	// differing from the last synced rules signature.
+	inline constexpr bool ShouldFireGuestRulesChangedToast(
+		bool isHost,
+		bool onCssLive,
+		uint32_t cssUpdateFrame,
+		bool rulesSigInitialized,
+		bool allowToast,
+		std::string_view prevSig,
+		std::string_view nextSig) noexcept
+	{
+		return !isHost &&
+		       onCssLive &&
+		       cssUpdateFrame >= 2u &&
+		       rulesSigInitialized &&
+		       allowToast &&
+		       prevSig != nextSig;
+	}
+
+	// Preserve exact itemFrequency (1/2/3/4) across S4RR syncs when items_enabled already matches
+	// the live enabled/disabled state, avoiding spurious signature drift between S4RM and S4RR.
+	inline constexpr uint8_t NormalizeRoomS4rrItemFrequency(
+		uint8_t currentItemFrequency,
+		bool wireItemsEnabled) noexcept
+	{
+		if (!wireItemsEnabled)
+			return 0u;
+		return (currentItemFrequency > 0u && currentItemFrequency <= 4u) ? currentItemFrequency : 3u;
+	}
+
+	// Normalize S4RR wire bestOf (1 -> 0 for Free Play, 3/5/7 preserved) to match RoomSetBestOf.
+	inline constexpr uint8_t NormalizeRoomS4rrBestOf(uint8_t wireBestOf) noexcept
+	{
+		return (wireBestOf == 3u || wireBestOf == 5u || wireBestOf == 7u) ? wireBestOf : 0u;
+	}
+
+	// Bug #251 fix: never hijack bare L (Visibility) or R (Teams) shortcuts on Room CSS when
+	// locked, when non-Host (Guests must never be buzzed while cycling costumes), or when the
+	// local player has a coin placed on or hovering a fighter (native L/R costume cycling).
+	inline constexpr bool ShouldAllowRoomShoulderShortcuts(
+		bool inRoom,
+		bool isHost,
+		bool roomLobbyIdle,
+		bool locked,
+		bool localCoinPlaced,
+		uint8_t localLiveFid) noexcept
+	{
+		if (!inRoom || !isHost || !roomLobbyIdle || locked)
+			return false;
+		if (localCoinPlaced || localLiveFid != 0xFFu)
+			return false;
+		return true;
+	}
+
+	// Native Smash 4 chara_base.lm win_mc exposes "off" (0) and "win_1".."win_9" (1..9).
+	inline constexpr uint32_t ClampCssWinStarCount(uint16_t wins) noexcept
+	{
+		return (wins == 0u) ? 0u : ((wins > 9u) ? 9u : static_cast<uint32_t>(wins));
+	}
+
+	// Maps 1v1 match-slot win counts (g_setWins[0..1]) onto visual CSS panels (Panel 0 = Local,
+	// Panel 1 = Opponent), resetting cleanly to 0 whenever unpaired / idle.
+	inline constexpr void Compute1v1CssWinStars(
+		bool pairedOrActiveSet,
+		int localMatchSlot,
+		uint16_t setWinsSlot0,
+		uint16_t setWinsSlot1,
+		uint16_t& outPanel0Wins,
+		uint16_t& outPanel1Wins) noexcept
+	{
+		if (!pairedOrActiveSet)
+		{
+			outPanel0Wins = 0u;
+			outPanel1Wins = 0u;
+			return;
+		}
+		const bool localIsSlot1 = (localMatchSlot == 1);
+		outPanel0Wins = localIsSlot1 ? setWinsSlot1 : setWinsSlot0;
+		outPanel1Wins = localIsSlot1 ? setWinsSlot0 : setWinsSlot1;
+	}
+
+	// Exact retail snd_se_narration_menu.nus3bank announcer SE resolver for Online CSS entry
+	// (+0x3C4 -> CharacterSelectSceneBase::onEnter 0x02049C2C). Never emits 0x00370017 ("Special Smash!").
+	inline constexpr uint32_t ResolveOnlineCssAnnouncerSeId(
+		bool inRoom,
+		BrawlOnlineCore::SearchMode searchMode,
+		bool isTeamBattle,
+		uint8_t /*ruleStyle*/) noexcept
+	{
+		if (isTeamBattle ||
+		    searchMode == BrawlOnlineCore::SearchMode::Twos ||
+		    searchMode == BrawlOnlineCore::SearchMode::Teams)
+		{
+			return 0x00370021u; // "Team Battle!"
+		}
+		if (inRoom)
+			return 0x0037002Fu; // "Choose your character!"
+		if (searchMode == BrawlOnlineCore::SearchMode::Ranked)
+			return 0x0037004Bu; // "For Glory!"
+		if (searchMode == BrawlOnlineCore::SearchMode::Unranked)
+			return 0x0037004Cu; // "For Fun!"
+		if (searchMode == BrawlOnlineCore::SearchMode::Direct)
+			return 0x0037003Fu; // "1-on-1!"
+		return 0x0037002Fu; // "Choose your character!"
+	}
+
+	// Opt-in Virtual GameCube HPAD E2E self-test mode (FORGLORY_SELFTEST_PAD).
+	// Strictly inert (SelfTestPadMode::Off) unless explicitly set in the process environment.
+	enum class SelfTestPadMode : uint8_t
+	{
+		Off = 0,
+		GcPort = 1,
+		MappedKpad = 2,
+	};
+
+	struct SelfTestPadConfig
+	{
+		SelfTestPadMode mode = SelfTestPadMode::Off;
+		uint32_t gcPort = 0u; // 0..7 (gc_port1 = 0, gc_port3 = 2, ..., gc_port8 = 7)
+	};
+
+	inline SelfTestPadConfig ParseSelfTestPadEnv(const char* envVal) noexcept
+	{
+		SelfTestPadConfig cfg{};
+		if (!envVal || !envVal[0])
+			return cfg;
+		auto toLowerAscii = [](char c) noexcept -> char {
+			return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+		};
+		std::string s;
+		for (const char* p = envVal; *p; ++p)
+		{
+			if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+				s.push_back(toLowerAscii(*p));
+		}
+		if (s == "mapped_kpad" || s == "kpad")
+		{
+			cfg.mode = SelfTestPadMode::MappedKpad;
+			return cfg;
+		}
+		if (s.size() == 8u && s.compare(0u, 7u, "gc_port") == 0 && s[7] >= '1' && s[7] <= '8')
+		{
+			cfg.mode = SelfTestPadMode::GcPort;
+			cfg.gcPort = static_cast<uint32_t>(s[7] - '1');
+			return cfg;
+		}
+		return cfg;
+	}
+
+	inline SelfTestPadConfig GetCachedSelfTestPadConfig() noexcept
+	{
+		static const SelfTestPadConfig kCfg = []() noexcept -> SelfTestPadConfig {
+#if defined(_WIN32)
+			char* buf = nullptr;
+			size_t len = 0u;
+			SelfTestPadConfig cfg{};
+			if (_dupenv_s(&buf, &len, "FORGLORY_SELFTEST_PAD") == 0 && buf)
+			{
+				cfg = ParseSelfTestPadEnv(buf);
+				std::free(buf);
+			}
+			return cfg;
+#else
+			return ParseSelfTestPadEnv(std::getenv("FORGLORY_SELFTEST_PAD"));
+#endif
+		}();
+		return kCfg;
+	}
+
+	inline constexpr bool ShouldSuppressVpadKpadForVirtualGcSelfTest(const SelfTestPadConfig& cfg) noexcept
+	{
+		return cfg.mode == SelfTestPadMode::GcPort;
 	}
 
 	// Shutdown / reset state on emulator exit.

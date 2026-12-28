@@ -130,7 +130,8 @@ namespace
 	}
 
 	bool ResolveIconBadgeMetrics(ImFont* iconFont, const char* label, float h,
-	                             const ImFontGlyph*& outGlyph, float& outW, float& outGw, float& outGh)
+	                             const ImFontGlyph*& outGlyph, float& outW, float& outGw, float& outGh,
+	                             bool isGc = false)
 	{
 		outGlyph = nullptr;
 		outW = 0.0f;
@@ -138,7 +139,7 @@ namespace
 		outGh = 0.0f;
 		if (!iconFont || !label || !*label)
 			return false;
-		const ImWchar iconCp = Smash4Theme::ButtonIconCodepoint(label);
+		const ImWchar iconCp = Smash4Theme::ButtonIconCodepoint(label, isGc);
 		if (iconCp == 0)
 			return false;
 		const ImFontGlyph* g = iconFont->FindGlyphNoFallback(iconCp);
@@ -158,14 +159,15 @@ namespace
 		return true;
 	}
 
-	float CalcButtonBadgeWidth(ImFont* font, ImFont* iconFont, float badgeFontSize, const char* label)
+	float CalcButtonBadgeWidth(ImFont* font, ImFont* iconFont, float badgeFontSize, const char* label,
+	                           bool isGc = false)
 	{
 		if (!label || !*label)
 			return 0.0f;
 		const float h = std::ceil(badgeFontSize * 1.32f);
 		const ImFontGlyph* iconGlyph = nullptr;
 		float iconW = 0.0f, iconGw = 0.0f, iconGh = 0.0f;
-		if (ResolveIconBadgeMetrics(iconFont, label, h, iconGlyph, iconW, iconGw, iconGh))
+		if (ResolveIconBadgeMetrics(iconFont, label, h, iconGlyph, iconW, iconGw, iconGh, isGc))
 			return iconW;
 		if (std::strcmp(label, "START") == 0)
 		{
@@ -181,17 +183,34 @@ namespace
 	}
 
 	float DrawButtonBadge(ImDrawList* dl, ImFont* font, ImFont* iconFont, float size, const ImVec2& pos,
-	                      const char* label, ImU32 bgCol, ImU32 textCol)
+	                      const char* label, ImU32 bgCol, ImU32 textCol, bool isGc = false)
 	{
 		if (!label || !*label)
 			return 0.0f;
 		const float h = std::ceil(size * 1.32f);
 		const ImFontGlyph* g = nullptr;
 		float iconW = 0.0f, gw = 0.0f, gh = 0.0f;
-		if (ResolveIconBadgeMetrics(iconFont, label, h, g, iconW, gw, gh))
+		if (ResolveIconBadgeMetrics(iconFont, label, h, g, iconW, gw, gh, isGc))
 		{
 			const float ix = std::round(pos.x + (iconW - gw) * 0.5f);
 			const float iy = std::round(pos.y + (h - gh) * 0.5f);
+			// Give the purple GameCube Z glyph (0xE3A3) a subtle luminous lilac-white backdrop
+			// & rim so it pops crisply against dark charcoal pills.
+			if (isGc && std::strcmp(label, "Z") == 0)
+			{
+				const float pad = 1.5f;
+				const float rad = std::max(3.0f, h * 0.42f);
+				dl->AddRectFilled(
+					ImVec2(ix - pad, iy - pad),
+					ImVec2(ix + gw + pad, iy + gh + pad),
+					IM_COL32(236, 232, 255, 42),
+					rad);
+				dl->AddRect(
+					ImVec2(ix - pad, iy - pad),
+					ImVec2(ix + gw + pad, iy + gh + pad),
+					IM_COL32(216, 204, 255, 118),
+					rad, 0, 1.0f);
+			}
 			ImU32 tint = IM_COL32(255, 255, 255, 255);
 			if (std::strcmp(label, "A") == 0) tint = IM_COL32(180, 255, 200, 255);
 			else if (std::strcmp(label, "B") == 0) tint = IM_COL32(255, 196, 196, 255);
@@ -308,6 +327,7 @@ namespace
 		float gx = 0.0f, gy = 0.0f, gw = 1280.0f, gh = 720.0f;
 		float winW = 1280.0f, winH = 720.0f;
 		float sc = 1.0f;
+		bool isGc = false;
 		float px(float nx) const noexcept { return gx + nx * gw; }
 		float py(float ny) const noexcept { return gy + ny * gh; }
 
@@ -336,7 +356,7 @@ namespace
 		const bool isStart = (btnLabel && std::strcmp(btnLabel, "START") == 0);
 		ImFont* badgeFont = v.pickGothic(isStart ? CalcStartCapFontSize(bSz) : bSz);
 		ImFont* descFont = v.pickGothic(fontSz);
-		const float bw = DrawButtonBadge(v.dl, badgeFont, v.icons, bSz, ImVec2(x, y), btnLabel, btnBg, Pal().textPrimary);
+		const float bw = DrawButtonBadge(v.dl, badgeFont, v.icons, bSz, ImVec2(x, y), btnLabel, btnBg, Pal().textPrimary, v.isGc);
 		float cur = x + bw + 5.0f * v.sc;
 		if (desc && *desc)
 		{
@@ -936,17 +956,47 @@ namespace
 		if (s4.pingCheckWaitingPeer)
 		{
 			const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(ImGui::GetTime() * 6.0));
-			v.dl->AddRectFilled(ImVec2(cx0, rowY), ImVec2(cx0 + innerW, rowY + btnH), pal.cardRowIdle, rad);
-			v.dl->AddRect(ImVec2(cx0, rowY), ImVec2(cx0 + innerW, rowY + btnH), FadeColor(pal.accentAmber, 0.65f * pulse), rad, 0, 1.2f);
+			const float gap = 10.0f * v.sc;
+			const float cancelW = std::clamp(innerW * 0.28f, 96.0f * v.sc, 132.0f * v.sc);
+			const float statusW = innerW - cancelW - gap;
+			v.dl->AddRectFilled(ImVec2(cx0, rowY), ImVec2(cx0 + statusW, rowY + btnH), pal.cardRowIdle, rad);
+			v.dl->AddRect(ImVec2(cx0, rowY), ImVec2(cx0 + statusW, rowY + btnH), FadeColor(pal.accentAmber, 0.65f * pulse), rad, 0, 1.2f);
 			const char* wTxt = "Waiting for opponent...";
-			const float wSz = v.smallSz * 0.94f;
+			const float wSz = v.smallSz * 0.90f;
 			ImFont* const wFont = v.pickGothic(wSz);
 			const ImVec2 wsz = wFont->CalcTextSizeA(wSz, FLT_MAX, 0.0f, wTxt);
-			v.dl->AddCircleFilled(ImVec2(cx0 + (innerW - wsz.x) * 0.5f - 14.0f * v.sc, rowY + btnH * 0.5f),
-				4.0f * v.sc, FadeColor(pal.accentAmber, pulse));
+			v.dl->AddCircleFilled(ImVec2(cx0 + (statusW - wsz.x) * 0.5f - 10.0f * v.sc, rowY + btnH * 0.5f),
+				3.5f * v.sc, FadeColor(pal.accentAmber, pulse));
 			v.dl->AddText(wFont, wSz,
-				ImVec2(std::round(cx0 + (innerW - wsz.x) * 0.5f), std::round(rowY + (btnH - wsz.y) * 0.5f)),
+				ImVec2(std::round(cx0 + (statusW - wsz.x) * 0.5f + 4.0f * v.sc), std::round(rowY + (btnH - wsz.y) * 0.5f)),
 				pal.textPrimary, wTxt);
+
+			const float bx = cx0 + statusW + gap;
+			bool cancelHover = false;
+			ImGui::SetNextWindowPos(ImVec2(bx, rowY), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(cancelW, btnH + 2.0f), ImGuiCond_Always);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+			constexpr ImGuiWindowFlags wFlags =
+				ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDecoration |
+				ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
+			if (ImGui::Begin("##Smash4PingWaitCancel", nullptr, wFlags))
+			{
+				if (ImGui::InvisibleButton("pg_wait_cancel", ImVec2(cancelW, btnH)))
+					Smash4Online::RespondRankedPingCheck(false);
+				cancelHover = ImGui::IsItemHovered();
+			}
+			ImGui::End();
+			ImGui::PopStyleVar();
+			const ImU32 fill = FadeColor(pal.accentRed, cancelHover ? 0.92f : 0.66f);
+			const ImU32 brd = cancelHover ? pal.textPrimary : FadeColor(pal.accentRed, 0.65f);
+			v.dl->AddRectFilled(ImVec2(bx, rowY), ImVec2(bx + cancelW, rowY + btnH), fill, rad);
+			v.dl->AddRect(ImVec2(bx, rowY), ImVec2(bx + cancelW, rowY + btnH), brd, rad, 0, cancelHover ? 1.8f : 1.0f);
+			const float bSz = v.smallSz * 0.94f;
+			ImFont* const btnFont = v.pickFolk(bSz);
+			const ImVec2 lsz = btnFont->CalcTextSizeA(bSz, FLT_MAX, 0.0f, "CANCEL");
+			AddShadowText(v.dl, btnFont, bSz,
+				ImVec2(bx + (cancelW - lsz.x) * 0.5f, rowY + (btnH - lsz.y) * 0.5f),
+				pal.textPrimary, "CANCEL");
 			return;
 		}
 
@@ -1173,7 +1223,7 @@ namespace
 		s_fi.topOffsetPx = showInMatchPing
 			? ForGloryOnline::OnlineChatUi::ComputeTopLeftChatOffsetBelowPing(v.gh, dpiScale)
 			: ((s4.onOnlineCss || s4.cssSceneVisible || (rankedSssActive && !rankedSssSceneReady))
-				? Smash4Online::ComputeCssChatTopOffsetPx(v.gh) : 0.0f);
+				? Smash4Online::ComputeCssChatTopOffsetPx(v.gh, s4.is4xmCompactCss) : 0.0f);
 		// Pass true OS DPI scale (fontSize / 15.0f), NOT viewport height / 720, so Chat (T)
 		// matches BrawlOnline's crisp 12-18px font proportions across 720p/1080p/1440p/4K!
 		s_fi.scale = dpiScale;
@@ -1226,7 +1276,7 @@ namespace
 		const float wStatus = std::round(statusFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x);
 		const float wHold = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, cancelVerb).x);
 		const float badgeGap = std::round(2.5f * v.sc);
-		const float wBtn = CalcButtonBadgeWidth(startCapFont, v.icons, bSz, cancelBtn);
+		const float wBtn = CalcButtonBadgeWidth(startCapFont, v.icons, bSz, cancelBtn, v.isGc);
 		const float wTail = std::round(cancelFont->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x);
 		const float padX = std::round(18.0f * v.sc);
 		const float pillW = std::round(wMode + sepW + wStatus + sepW + wHold + badgeGap + wBtn + badgeGap + wTail + padX * 2.0f);
@@ -1266,7 +1316,7 @@ namespace
 		AddShadowText(v.dl, cancelFont, sz, ImVec2(tx, ty), cancelTxtCol, cancelVerb, nullptr, 220);
 		tx += wHold + badgeGap;
 		const ImU32 startBg = showingHoldBar ? pal.accentRed : 0u;
-		tx += DrawButtonBadge(v.dl, startCapFont, v.icons, bSz, ImVec2(std::round(tx), std::round(rowCenterY - badgeH * 0.5f)), cancelBtn, startBg, pal.textPrimary);
+		tx += DrawButtonBadge(v.dl, startCapFont, v.icons, bSz, ImVec2(std::round(tx), std::round(rowCenterY - badgeH * 0.5f)), cancelBtn, startBg, pal.textPrimary, v.isGc);
 		tx += badgeGap;
 		AddShadowText(v.dl, cancelFont, sz, ImVec2(tx, ty), cancelTxtCol, " to cancel", nullptr, 220);
 		if (showingHoldBar)
@@ -1305,7 +1355,18 @@ namespace
 	float RenderInMatchNetPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4, float dpiScale)
 	{
 		if (s4.state != Smash4Online::State::InMatchRollback || !s4.inMatchNet)
+		{
+#if defined(ENABLE_4GLORY_PLUGIN)
+			ForGloryOnline::Extensions::ResetRecentRollbackDepth60f();
+#endif
 			return 0.0f;
+		}
+
+#if defined(ENABLE_4GLORY_PLUGIN)
+		const int recentRb = ForGloryOnline::Extensions::ObserveLiveRollbackDepth60f();
+#else
+		const int recentRb = s4.rollbackDepth;
+#endif
 
 		const auto& pal = Pal();
 		const std::string pingText = Smash4Online::FormatInMatchPingText(s4.opponentPingMs);
@@ -1337,10 +1398,11 @@ namespace
 		if (s4.showAdvancedNetStats)
 		{
 			char advBuf[128]{};
+			const int maxRb = std::max(recentRb, s4.rollbackDepth);
 			const int jitRounded = static_cast<int>(std::lround(std::max(0.0f, s4.liveJitterMs)));
 			const char* rt = s4.liveNetRoute.empty() ? "udp" : s4.liveNetRoute.c_str();
-			std::snprintf(advBuf, sizeof(advBuf), "  |  RB %df  |  Jit %dms  |  Dly %df  |  %s",
-				s4.rollbackDepth, jitRounded, s4.inputDelay, rt);
+			std::snprintf(advBuf, sizeof(advBuf), "  |  RB %df (max %df)  |  Jit %dms  |  Dly %df  |  %s",
+				recentRb, maxRb, jitRounded, s4.inputDelay, rt);
 			advTail = advBuf;
 		}
 
@@ -1717,14 +1779,14 @@ namespace
 		ImFont* const badgeFont = v.pickGothic(bSz);
 		ImFont* const startCapFont = v.pickGothic(CalcStartCapFontSize(bSz));
 		const char* lead = "Hold ";
-		const char* lastBtn = "START";
+		const char* lastBtn = s4.localPadIsGc ? "START" : "+";
 		const char* tail = "to quit";
 		const ImVec2 lsz = textFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, lead);
 		const ImVec2 tsz = textFont->CalcTextSizeA(hSz, FLT_MAX, 0.0f, tail);
-		const float wL = CalcButtonBadgeWidth(badgeFont, v.icons, bSz, "L");
-		const float wR = CalcButtonBadgeWidth(badgeFont, v.icons, bSz, "R");
-		const float wA = CalcButtonBadgeWidth(badgeFont, v.icons, bSz, "A");
-		const float wLast = CalcButtonBadgeWidth(startCapFont, v.icons, bSz, lastBtn);
+		const float wL = CalcButtonBadgeWidth(badgeFont, v.icons, bSz, "L", v.isGc);
+		const float wR = CalcButtonBadgeWidth(badgeFont, v.icons, bSz, "R", v.isGc);
+		const float wA = CalcButtonBadgeWidth(badgeFont, v.icons, bSz, "A", v.isGc);
+		const float wLast = CalcButtonBadgeWidth(startCapFont, v.icons, bSz, lastBtn, v.isGc);
 		const float bGap = 5.0f * v.sc;
 		const float innerW = lsz.x + wL + bGap + wR + bGap + wA + bGap + wLast + bGap + tsz.x;
 		const float pw = innerW + 28.0f * v.sc;
@@ -1739,10 +1801,10 @@ namespace
 		const float cy = py0 + (ph - badgeH) * 0.5f;
 		v.dl->AddText(textFont, hSz, ImVec2(std::round(cx), std::round(py0 + (ph - lsz.y) * 0.5f)), pal.textPrimary, lead);
 		cx += lsz.x;
-		cx += DrawButtonBadge(v.dl, badgeFont, v.icons, bSz, ImVec2(cx, cy), "L", pal.cardRowSel, pal.textPrimary) + bGap;
-		cx += DrawButtonBadge(v.dl, badgeFont, v.icons, bSz, ImVec2(cx, cy), "R", pal.cardRowSel, pal.textPrimary) + bGap;
-		cx += DrawButtonBadge(v.dl, badgeFont, v.icons, bSz, ImVec2(cx, cy), "A", pal.accentUnranked, pal.textPrimary) + bGap;
-		cx += DrawButtonBadge(v.dl, startCapFont, v.icons, bSz, ImVec2(cx, cy), lastBtn, 0u, pal.textPrimary) + bGap;
+		cx += DrawButtonBadge(v.dl, badgeFont, v.icons, bSz, ImVec2(cx, cy), "L", pal.cardRowSel, pal.textPrimary, v.isGc) + bGap;
+		cx += DrawButtonBadge(v.dl, badgeFont, v.icons, bSz, ImVec2(cx, cy), "R", pal.cardRowSel, pal.textPrimary, v.isGc) + bGap;
+		cx += DrawButtonBadge(v.dl, badgeFont, v.icons, bSz, ImVec2(cx, cy), "A", pal.accentUnranked, pal.textPrimary, v.isGc) + bGap;
+		cx += DrawButtonBadge(v.dl, startCapFont, v.icons, bSz, ImVec2(cx, cy), lastBtn, 0u, pal.textPrimary, v.isGc) + bGap;
 		v.dl->AddText(textFont, hSz, ImVec2(std::round(cx), std::round(py0 + (ph - tsz.y) * 0.5f)), pal.textSecondary, tail);
 	}
 
@@ -1781,7 +1843,7 @@ namespace
 			const float badgeSz = v.tinySz * 0.88f;
 			ImFont* const badgeFont = v.pickGothic(badgeSz);
 			const float badgeW = s4.cssHeaderCanCycleVis
-				? (CalcButtonBadgeWidth(badgeFont, v.icons, badgeSz, "L") + 6.0f * v.sc)
+				? (CalcButtonBadgeWidth(badgeFont, v.icons, badgeSz, "L", v.isGc) + 6.0f * v.sc)
 				: 0.0f;
 			const float contentX0 = bx0 + padL;
 			const float contentW = std::max(40.0f, (bx1 - padR - badgeW) - contentX0);
@@ -1826,7 +1888,7 @@ namespace
 				const float badgeH = std::ceil(badgeSz * 1.32f);
 				const float bxBadge = std::round(bx1 - padR - badgeW + 4.0f * v.sc);
 				const float byBadge = std::round(by0 + (bh - badgeH) * 0.5f);
-				DrawButtonBadge(v.dl, badgeFont, v.icons, badgeSz, ImVec2(bxBadge, byBadge), "L", pal.cardRowSel, pal.textPrimary);
+				DrawButtonBadge(v.dl, badgeFont, v.icons, badgeSz, ImVec2(bxBadge, byBadge), "L", pal.cardRowSel, pal.textPrimary, v.isGc);
 			}
 			return;
 		}
@@ -1858,7 +1920,7 @@ namespace
 			const float badgeH = std::ceil(badgeSz * 1.32f);
 			const float cx = tx + tPx.x + 14.0f * v.sc;
 			const float cy = std::round(ty0 + (th - badgeH) * 0.5f);
-			const float bw = DrawButtonBadge(v.dl, badgeFont, v.icons, badgeSz, ImVec2(cx, cy), "L", pal.cardRowSel, pal.textPrimary);
+			const float bw = DrawButtonBadge(v.dl, badgeFont, v.icons, badgeSz, ImVec2(cx, cy), "L", pal.cardRowSel, pal.textPrimary, v.isGc);
 			AddShadowText(v.dl, badgeFont, badgeSz, ImVec2(cx + bw + 5.0f * v.sc, std::round(ty0 + (th - badgeSz) * 0.5f)),
 				pal.textSecondary, "Visibility");
 		}
@@ -2202,8 +2264,11 @@ namespace
 			}
 			const bool remoteIsActiveTurn = cs.rankedModal && !cs.isLocalTurn &&
 				(cs.activeTurnSlot == s || (cs.activeTurnSlot < 0 && !cs.teamBattle));
-			const float remoteAlpha = cs.rankedModal ? (remoteIsActiveTurn ? 1.0f : 0.68f) : 0.92f;
-			drawCenteredCursor(v.px(s_remoteDisplay[s].curX), v.py(s_remoteDisplay[s].curY), s, /*isLocal=*/false, remoteAlpha, remoteIsActiveTurn);
+			if (Smash4Online::ShouldRenderSssCursorReticle(cs.drawerOpen, cs.rankedModal, /*isLocal=*/false, remoteIsActiveTurn))
+			{
+				const float remoteAlpha = cs.rankedModal ? 1.0f : 0.92f;
+				drawCenteredCursor(v.px(s_remoteDisplay[s].curX), v.py(s_remoteDisplay[s].curY), s, /*isLocal=*/false, remoteAlpha, remoteIsActiveTurn);
+			}
 		}
 
 		// 2. Layer LOCAL cursor reticle + centered P1-P4 marker directly ON TOP of Smash 4's cursor.
@@ -2212,11 +2277,10 @@ namespace
 			cs.localNormX >= 0.0f && cs.localNormX <= 1.0f &&
 			cs.localNormY >= 0.0f && cs.localNormY <= 1.0f &&
 			!(cs.localNormX == 0.0f && cs.localNormY == 0.0f);
-		if (localPosOk)
+		const bool localIsActiveTurn = cs.rankedModal && cs.isLocalTurn;
+		if (localPosOk && Smash4Online::ShouldRenderSssCursorReticle(cs.drawerOpen, cs.rankedModal, /*isLocal=*/true, localIsActiveTurn))
 		{
-			const bool localIsActiveTurn = cs.rankedModal && cs.isLocalTurn;
-			const float localAlpha = (cs.rankedModal && !cs.isLocalTurn) ? 0.72f : 1.0f;
-			drawCenteredCursor(v.px(cs.localNormX), v.py(cs.localNormY), cs.localSlot, /*isLocal=*/true, localAlpha, localIsActiveTurn);
+			drawCenteredCursor(v.px(cs.localNormX), v.py(cs.localNormY), cs.localSlot, /*isLocal=*/true, 1.0f, localIsActiveTurn);
 		}
 	}
 } // namespace
@@ -2243,6 +2307,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	v.gx = (v.winW - v.gw) * 0.5f;
 	v.gy = (v.winH - v.gh) * 0.5f;
 	v.sc = std::clamp(v.gh / 720.0f, 0.55f, 3.0f);
+	v.isGc = s4.localPadIsGc;
 
 	v.tinySz  = std::clamp(v.gh * 0.0175f, 11.0f, 38.0f);
 	v.smallSz = std::clamp(v.gh * 0.0210f, 12.0f, 46.0f);

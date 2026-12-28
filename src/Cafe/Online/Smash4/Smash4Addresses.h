@@ -201,6 +201,8 @@ namespace Smash4Online::Addresses
 		{ 0x0289F178u, { 0x9421FD58u, 0xBF010288u, 0x7C0802A6u, 0x7C7B1B78u }, "CursorManager::deactivateCursor", false },
 		{ 0x028A2CD0u, { 0x81840000u, 0x80040004u, 0x91830010u, 0x90030014u }, "CssCoin::setPos", false },
 		{ 0x028A33A8u, { 0xD0230034u, 0x39800001u, 0x99830024u, 0x81650004u }, "CssCoin::moveToward", false },
+		{ 0x028C0B44u, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }, "PanelMgr::getFighterIconPos", false },
+		{ 0x0299EAECu, { 0x7C0802A6u, 0x9421FF90u, 0x93E1006Cu, 0x7C7F1B78u }, "MenuCtrl::decideSelectedButton", false },
 		{ 0x03372158u, { 0x89830000u, 0x2C0C0000u, 0x41820020u, 0x2804001Au }, "PadManager::getPad", false },
 		// MeleeScene intro/battle abort deferral & MenuCommonMgr full-mode invariant restoration
 		{ 0x02FB11F4u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }, "MeleeScene::State_IntroWait", false },
@@ -453,6 +455,19 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kCssSlotStride = 0x80u;
 	constexpr uint32_t kCssStageBlockOff = 0x470u;
 	constexpr uint32_t kVaCssCursorManagerPtr = 0x102F72C4u;
+	constexpr uint32_t kVaPanelMgrPtr = 0x102F718Cu;
+	constexpr uint32_t kVaPanelMgrGetFighterIconPos = 0x028C0B44u;
+	constexpr uint32_t kVaMenuCtrlDecide = 0x0299EAECu;
+	// Verified retail snd_se_narration_menu.nus3bank announcer SE IDs (USA v304 cross_f.rpx)
+	constexpr uint32_t kSeAnnouncerTime = 0x00370014u;
+	constexpr uint32_t kSeAnnouncerCoin = 0x00370015u;
+	constexpr uint32_t kSeAnnouncerStock = 0x00370016u;
+	constexpr uint32_t kSeAnnouncerSpecial = 0x00370017u;
+	constexpr uint32_t kSeAnnouncerTeamBattle = 0x00370021u;
+	constexpr uint32_t kSeAnnouncerChooseChara = 0x0037002Fu;
+	constexpr uint32_t kSeAnnouncer1on1 = 0x0037003Fu;
+	constexpr uint32_t kSeAnnouncerForGlory = 0x0037004Bu;
+	constexpr uint32_t kSeAnnouncerForFun = 0x0037004Cu;
 	constexpr uint32_t kVaMatchRuleSetup = 0x10470D30u;
 	constexpr uint32_t kVaMatchPlayerSetupBase = 0x10472888u;
 	constexpr uint32_t kMatchPlayerSetupStride = 0x3A0u;

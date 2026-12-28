@@ -1862,11 +1862,19 @@ namespace Smash4Online::Detail
 				remRoomHcIdx = g_rememberedRoomHandicapIdx;
 			}
 			const bool wasAbortReturn = g_abortingToCss.load(std::memory_order_acquire);
-			const bool keepFighterBetweenMatches = ShouldPreserveFighterOnPostMatchCssReturn(
-				inRoomNow, stayPairedActive || pendingPostStrikeCharPick, wasAbortReturn);
+			(void)stayPairedActive;
+			(void)pendingPostStrikeCharPick;
+			(void)wasAbortReturn;
+			// 0.3.21 Native Local Smash CSS parity: preserve fighter/costume/Mii/tag across all
+			// post-match CSS returns within an active online session (letting retail 0x0204F5A8
+			// place the coin on the live tile and 0x0204F80C place the hand at the home panel).
+			const bool keepFighterBetweenMatches =
+				ShouldPreserveNativeLocalCssPickOnMatchReturn(isOnlineCss, remFid);
 			{
 				std::lock_guard lk(g_mtx);
 				g_returningFromRoomMatch = (inRoomNow && keepFighterBetweenMatches);
+				if (keepFighterBetweenMatches)
+					g_cssCoinEntrySnapPending = false;
 			}
 			const uint8_t resetFid = ComputePostMatchCssSlotFighter(remFid, keepFighterBetweenMatches);
 			const uint8_t resetCid = (resetFid != 0xFFu) ? remCid : 0u;
@@ -2115,13 +2123,18 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookPauseUpdatePaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const uint32_t meleePause = ctx.gpr[3];
+		const bool pendingAbort = g_pendingMeleeAbortFlags.load(std::memory_order_acquire);
 		if (meleePause >= 0x10000000u)
 		{
 			if (g_battleCtrlThis.load(std::memory_order_relaxed) == 0u)
 				g_battleCtrlThis.store(meleePause, std::memory_order_release);
-			if (g_pendingMeleeAbortFlags.load(std::memory_order_acquire))
+			if (pendingAbort)
 			{
 				(void)ApplyMeleeAbortFlags(meleePause);
+				// Clear *(meleePause + 0xD0) so retail UpdatePaused (0x02FC5A80) exits State_Paused
+				// into State_Unpaused where +0x189..+0x18B triggers BeginQuit (fixes #257 Direct 1v1 LRAS).
+				if (IsGuestWritable(meleePause + 0xD0u, 1u))
+					WriteU8(meleePause + 0xD0u, 0u);
 				return PoyoBridge::GuestHookAction::RunOriginal;
 			}
 		}
@@ -2135,7 +2148,7 @@ namespace Smash4Online::Detail
 				decision = EvaluateOnlinePauseUpdatePausedHook(
 					st, g_inRoomSessionMode, g_roomRules.pauseNormal,
 					g_activeSetup.pauseEnabled, g_activeSetup.rankedMode, g_activeSetup.startNetSession,
-					peerDisc);
+					peerDisc, pendingAbort);
 			}
 			if (decision.forceUnpauseFlag && meleePause >= 0x10000000u && IsGuestWritable(meleePause + 0xD0u, 1u))
 				WriteU8(meleePause + 0xD0u, 0u);
@@ -2518,6 +2531,10 @@ namespace Smash4Online
 			g_hasCursorMgrDeactivate = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaCssCoinSetPos, { 0x81840000u, 0x80040004u, 0x91830010u, 0x90030014u }))
 			g_hasCssCoinSetPos = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaPanelMgrGetFighterIconPos, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }))
+			g_hasPanelMgrGetFighterIconPos = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaMenuCtrlDecide, { 0x7C0802A6u, 0x9421FF90u, 0x93E1006Cu, 0x7C7F1B78u }))
+			PoyoBridge::RegisterGuestHook(kVaMenuCtrlDecide, &HookMenuCtrlDecide, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaCssCoinMoveToward, { 0xD0230034u, 0x39800001u, 0x99830024u, 0x81650004u }))
 			PoyoBridge::RegisterGuestHook(kVaCssCoinMoveToward, &HookCssCoinMoveToward, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(kVaPadManagerGetPad, { 0x89830000u, 0x2C0C0000u, 0x41820020u, 0x2804001Au }))
@@ -2590,7 +2607,7 @@ namespace Smash4Online
 		if (PoyoBridge::VerifyGuestSig4(0x028B83F8u, { 0x7C0802A6u, 0x9421FFE0u, 0x93C10018u, 0x93E1001Cu }))
 			PoyoBridge::RegisterGuestHook(0x028B83F8u, &HookPanelWinCtor, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x028B8508u, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x93A1000Cu }))
-			PoyoBridge::RegisterGuestHook(0x028B8508u, &HookPanelWinRefresh, nullptr, true);
+			PoyoBridge::RegisterGuestHook(0x028B8508u, &HookOnlineCssPanelWinRefresh, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x028B7430u, { 0x9421FE60u, 0xBEE1017Cu, 0x7C0802A6u, 0x7C7E1B78u }))
 			PoyoBridge::RegisterGuestHook(0x028B7430u, &HookPanelNametagRefresh, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x028B204Cu, { 0x7C0802A6u, 0x9421FFE8u, 0x93E10014u, 0x9001001Cu }))

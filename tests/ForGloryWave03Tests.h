@@ -93,19 +93,22 @@ namespace ForGloryWave03Tests
 			const auto mOff = ResolveOfflineDelayPolicy("off", "1");
 			W03_CHECK(!mOff.enabled && !mOff.matchOnlineDelay);
 
+			const auto mZeroAndMatch = ResolveOfflineDelayPolicy("0", "1");
+			W03_CHECK(mZeroAndMatch.enabled && mZeroAndMatch.matchOnlineDelay);
+
 			OfflineDelayRuntimeState offlineRt{};
 			for (int f = 0; f <= 6; ++f)
 			{
 				DelayPolicyConfig fixedPol{ DelayMode::Fixed, AutoDelayProfile::Normal, f };
 				W03_CHECK(ComputeEffectiveOfflineDelayFrames(m1, fixedPol, 5, offlineRt) == f);
 			}
-			// Auto mode without prior online match: Normal/Aggressive -> 1f, Smooth -> 2f.
+			// Auto mode without prior online match: calibrated Wii U console parity default (3f).
 			W03_CHECK(ComputeEffectiveOfflineDelayFrames(
-				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 }, std::nullopt, offlineRt) == 1);
+				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 }, std::nullopt, offlineRt) == 3);
 			W03_CHECK(ComputeEffectiveOfflineDelayFrames(
-				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Aggressive, 2 }, std::nullopt, offlineRt) == 1);
+				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Aggressive, 2 }, std::nullopt, offlineRt) == 3);
 			W03_CHECK(ComputeEffectiveOfflineDelayFrames(
-				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Smooth, 2 }, std::nullopt, offlineRt) == 2);
+				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Smooth, 2 }, std::nullopt, offlineRt) == 3);
 			// Auto mode with last online match delay -> matches last online delay (clamped 0..6).
 			W03_CHECK(ComputeEffectiveOfflineDelayFrames(
 				m1, DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 }, 4, offlineRt) == 4);
@@ -922,9 +925,11 @@ namespace ForGloryWave03Tests
 			W03_CHECK(CoreBackend::GetOfflineDelayPolicy().matchOnlineDelay);
 			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 2);
 
-			// Switch online delay to Auto Normal + report last online delay = 3f -> matches 3f!
+			// Switch online delay to Auto Normal -> defaults to 3f console parity, then matches last online delay = 4f!
 			CoreBackend::ConfigureDelayPolicy(DelayPolicyConfig{ DelayMode::Auto, AutoDelayProfile::Normal, 2 });
-			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 1);
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 3);
+			CoreBackend::NotifyLastOnlineInputDelay(4);
+			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 4);
 			CoreBackend::NotifyLastOnlineInputDelay(3);
 			W03_CHECK(CoreBackend::GetEffectiveOfflineDelayFrames() == 3);
 

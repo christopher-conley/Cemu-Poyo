@@ -606,18 +606,34 @@ namespace Smash4AudioRollback
 
 	void DrainPendingStops(PoyoBridge::GuestHookContext& ctx) noexcept
 	{
-		if (!g_core.IsActiveFast() || g_core.PendingStopCount() == 0u)
-			return;
-		std::vector<PendingStopCmd> cmds;
-		uint32_t sessionGen = 0u;
-		if (g_core.TakePendingStopCmds(cmds, sessionGen))
+		if (g_core.IsActiveFast())
 		{
-			InvokeGuestStops(ctx, cmds, sessionGen);
-			g_core.ReleaseStoppedCmdPins(memory_base, &MemValidCb, nullptr, cmds);
+			if (g_core.PendingStopCount() != 0u)
+			{
+				std::vector<PendingStopCmd> cmds;
+				uint32_t sessionGen = 0u;
+				if (g_core.TakePendingStopCmds(cmds, sessionGen))
+				{
+					InvokeGuestStops(ctx, cmds, sessionGen);
+					g_core.ReleaseStoppedCmdPins(memory_base, &MemValidCb, nullptr, cmds);
+				}
+				std::vector<uint32_t> bankImpls;
+				if (g_core.TakePendingBankUnloads(bankImpls))
+					InvokeGuestBankUnloads(ctx, bankImpls);
+			}
 		}
-		std::vector<uint32_t> bankImpls;
-		if (g_core.TakePendingBankUnloads(bankImpls))
-			InvokeGuestBankUnloads(ctx, bankImpls);
+		// Flush any deferred BGM stops & bank unloads promoted during EndMatch() so stage
+		// pinch BGM (e.g. Suzaku Castle final stock) never continues playing on the menu (#238).
+		if (g_core.HasPostMatchPendingFast())
+		{
+			std::vector<PendingStopCmd> postCmds;
+			uint32_t postSessionGen = 0u;
+			if (g_core.TakePostMatchPendingStops(memory_base, &MemValidCb, nullptr, postCmds, postSessionGen))
+				InvokeGuestStops(ctx, postCmds, postSessionGen);
+			std::vector<uint32_t> postBanks;
+			if (g_core.TakePostMatchPendingBankUnloads(postBanks))
+				InvokeGuestBankUnloads(ctx, postBanks);
+		}
 	}
 
 	void CollectExcludedRam(std::vector<std::pair<uint32_t, uint32_t>>& pageExcludedOut,

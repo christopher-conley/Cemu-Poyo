@@ -1263,6 +1263,50 @@ namespace
 
 		std::printf("[OK] TestV0318P04PreFrameZeroInputIsolationWithoutNetConnected\n");
 	}
+
+	// -------------------------------------------------------------------------
+	// Suite 11 [0.3.21]: Virtual GameCube HPAD E2E Self-Test Env Parser
+	// (FORGLORY_SELFTEST_PAD=gc_port1..gc_port8|mapped_kpad)
+	// -------------------------------------------------------------------------
+	void TestV0321VirtualHpadSelfTestPadEnv()
+	{
+		using namespace Smash4Online;
+
+		// 1. Default / unset / invalid values MUST stay strictly inert (SelfTestPadMode::Off).
+		for (const char* offVal : { static_cast<const char*>(nullptr), "", "   ", "0", "off", "none", "gc_port0", "gc_port9", "gc_port10", "vpad", "garbage" })
+		{
+			const SelfTestPadConfig cfg = ParseSelfTestPadEnv(offVal);
+			VC_CHECK(cfg.mode == SelfTestPadMode::Off);
+			VC_CHECK(!ShouldSuppressVpadKpadForVirtualGcSelfTest(cfg));
+		}
+		Reached("v0321:selftest_pad_inert_by_default");
+
+		// 2. gc_port1..gc_port8 map cleanly to 0..7, enable virtual HPAD, and suppress VPAD/KPAD dual-fire.
+		for (uint32_t port1Based = 1u; port1Based <= 8u; ++port1Based)
+		{
+			const std::string lower = "gc_port" + std::to_string(port1Based);
+			const std::string upper = "  GC_PORT" + std::to_string(port1Based) + "\n";
+			const SelfTestPadConfig c1 = ParseSelfTestPadEnv(lower.c_str());
+			const SelfTestPadConfig c2 = ParseSelfTestPadEnv(upper.c_str());
+			VC_CHECK(c1.mode == SelfTestPadMode::GcPort && c1.gcPort == port1Based - 1u);
+			VC_CHECK(c2.mode == SelfTestPadMode::GcPort && c2.gcPort == port1Based - 1u);
+			VC_CHECK(ShouldSuppressVpadKpadForVirtualGcSelfTest(c1));
+			// Verify Smash 4 GC padSlot mapping (Ports 1..8 -> padSlot 9..16)
+			VC_CHECK(ResolveLocalPracticePadSlot(LocalPadSource::GameCube, c1.gcPort) == (9u + c1.gcPort));
+		}
+		Reached("v0321:selftest_pad_gc_ports_1_to_8");
+
+		// 3. mapped_kpad selects KPAD explicitly without suppressing VPAD/KPAD.
+		for (const char* kpadVal : { "mapped_kpad", "MAPPED_KPAD", " kpad " })
+		{
+			const SelfTestPadConfig cfg = ParseSelfTestPadEnv(kpadVal);
+			VC_CHECK(cfg.mode == SelfTestPadMode::MappedKpad);
+			VC_CHECK(!ShouldSuppressVpadKpadForVirtualGcSelfTest(cfg));
+		}
+		Reached("v0321:selftest_pad_mapped_kpad");
+
+		std::printf("[OK] TestV0321VirtualHpadSelfTestPadEnv\n");
+	}
 } // namespace
 
 int main()
@@ -1277,8 +1321,9 @@ int main()
 	TestCrash101MenuCommonMgrAndIntroAbortGate();
 	TestFlow26ModalHighFpsStickRepeatAndCrossSourceDedup();
 	TestV0318P04PreFrameZeroInputIsolationWithoutNetConnected();
+	TestV0321VirtualHpadSelfTestPadEnv();
 
-	const std::array<const char*, 31> kRequiredReach = {
+	const std::array<const char*, 34> kRequiredReach = {
 		"vctrl:gc_mode_alias",
 		"vctrl:all_10_device_kinds",
 		"vctrl:8port_hpad_adapter0_and_1",
@@ -1310,6 +1355,9 @@ int main()
 		"p0_4:offline_and_css_stay_live",
 		"p0_4:explicit_launching_isolates_without_net_connected",
 		"p0_4:armed_isolation_covers_all_4_helpers_and_disarms",
+		"v0321:selftest_pad_inert_by_default",
+		"v0321:selftest_pad_gc_ports_1_to_8",
+		"v0321:selftest_pad_mapped_kpad",
 	};
 	for (const char* tag : kRequiredReach)
 	{

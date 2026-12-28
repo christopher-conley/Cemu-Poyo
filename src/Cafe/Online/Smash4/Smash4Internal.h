@@ -527,6 +527,7 @@ namespace Smash4Online::Detail
 	extern bool g_hasCursorMgrActivate;
 	extern bool g_hasCursorMgrDeactivate;
 	extern bool g_hasCssCoinSetPos;
+	extern bool g_hasPanelMgrGetFighterIconPos;
 	extern bool g_hasPadMgrGetPad;
 	extern bool g_hasCssBtn03ClickRules;
 	extern bool g_hasLumenMcCopyHandle;
@@ -564,6 +565,10 @@ namespace Smash4Online::Detail
 	extern std::array<uint32_t, 4> g_panelWinWidgets;
 	extern uint32_t g_panelWinCount;
 	extern std::array<uint16_t, 4> g_panelLastWins;
+	extern std::array<uint16_t, 4> g_roomLocalSessionWins;
+	extern std::array<std::string, 4> g_roomLocalSessionWinNames;
+	extern std::string g_roomLocalSessionWinsCode;
+	extern std::atomic<uint32_t> g_activeMenuViewThis;
 	extern uint32_t g_sssBottomBarHiddenCount;
 	extern thread_local bool g_inCommitSlotEntry;
 	extern thread_local bool g_inPanelTextWrite;
@@ -982,6 +987,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookMenuViewUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookMenuSetActive(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookMenuDecideSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookMenuCtrlDecide(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookBootSeqEnterState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookMenuButtonOpenView(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 
@@ -1008,6 +1014,9 @@ namespace Smash4Online::Detail
 	void WriteCssPadSlotsToGuest(int localSlot, bool slotAlreadyHuman = true) noexcept;
 	void ClearCssPadSlotsToGuest() noexcept;
 	void SyncNativeTeamMode(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle) noexcept;
+	PoyoBridge::GuestHookAction HookOnlineCssPanelWinRefresh(PoyoBridge::GuestHookContext&, void*) noexcept;
+	uint8_t ResolveFighterCostumeCount(uint8_t fighterId) noexcept;
+	void RefreshSyncedRoomRulesSignatureSilently() noexcept;
 	void SyncNativeRules(PoyoBridge::GuestHookContext& ctx, bool wantTeamBattle, const RoomRulesConfig& rules) noexcept;
 	void RefreshBtn02EmblemNative(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis) noexcept;
 	void SyncCssHeaderRuleControls(PoyoBridge::GuestHookContext& ctx, uint32_t cssThis, bool canEditRules, bool isRoom) noexcept;
@@ -1070,6 +1079,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookRuleItemSwitchExit(PoyoBridge::GuestHookContext&, void*) noexcept;
 
 	// ---- Smash4StageSelect.cpp ----
+	bool Is4xmSssCompactHeader() noexcept;
 	std::string FormatSssHeaderText(const BrawlOnlineCore::StageSetupView& ss);
 	bool IsStageInList(const std::vector<uint8_t>& list, uint8_t stageId) noexcept;
 	void RefreshStageIconLocks(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis) noexcept;

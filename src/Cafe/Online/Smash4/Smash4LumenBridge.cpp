@@ -259,7 +259,7 @@ namespace Smash4Online::Detail
 				{
 					if (res == 0u)
 						RespondRankedPingCheck(true);
-					else if (res == 1u || res == 3u)
+					else
 						RespondRankedPingCheck(false);
 				}
 				else if (purpose == NativePopupPurpose::ConnectOnlineConfirm)
@@ -655,16 +655,20 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookLumenSetTextUtf16BySlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// leaf=true: NEVER call CallGuest here - substitute ctx.gpr[5] in place!
-		if (g_inPanelTextWrite || !g_onlineCssSession || !g_onCssLive)
+		// Intercept during onSetupLayout (g_cssSceneThis != 0) as well as live CSS so
+		// stale match nametags never flash on Game 2+ CSS re-entry!
+		if (g_inPanelTextWrite || !g_onlineCssSession)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		bool inRoom = false;
 		uint32_t panelDoc = 0u;
+		bool cssActive = false;
 		{
 			std::lock_guard lk(g_mtx);
 			inRoom = g_inRoomSessionMode;
 			panelDoc = g_panelLumenDoc;
+			cssActive = g_onCssLive || (g_cssSceneThis != 0u);
 		}
-		if (panelDoc == 0u || ctx.gpr[3] != panelDoc || ctx.gpr[4] < 11u || ctx.gpr[4] > 14u)
+		if (!cssActive || panelDoc == 0u || ctx.gpr[3] != panelDoc || ctx.gpr[4] < 11u || ctx.gpr[4] > 14u)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const int slot = static_cast<int>(ctx.gpr[4] - 11u);
 		if (!inRoom && slot >= 2)
@@ -697,16 +701,18 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookLumenSetTextByLabelFmtBySlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		// leaf=false: safe to call 0x02895AB4 to override panel nameplate (textIdx 11..14)
-		if (g_inPanelTextWrite || !g_onlineCssSession || !g_onCssLive)
+		if (g_inPanelTextWrite || !g_onlineCssSession)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		bool inRoom = false;
 		uint32_t panelDoc = 0u;
+		bool cssActive = false;
 		{
 			std::lock_guard lk(g_mtx);
 			inRoom = g_inRoomSessionMode;
 			panelDoc = g_panelLumenDoc;
+			cssActive = g_onCssLive || (g_cssSceneThis != 0u);
 		}
-		if (panelDoc == 0u || ctx.gpr[3] != panelDoc || ctx.gpr[4] < 11u || ctx.gpr[4] > 14u)
+		if (!cssActive || panelDoc == 0u || ctx.gpr[3] != panelDoc || ctx.gpr[4] < 11u || ctx.gpr[4] > 14u)
 			return PoyoBridge::GuestHookAction::RunOriginal;
 		const int slot = static_cast<int>(ctx.gpr[4] - 11u);
 		if (!inRoom && slot >= 2)

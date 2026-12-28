@@ -673,6 +673,10 @@ namespace ForGloryOnline::Extensions
 			std::optional<int> cachedLastOnlineDelay{};
 			OfflineInputDelayControllerBank offlineDelayBank{};
 
+			std::mutex recentRbMtx;
+			RollingRollbackWindow60f recentRbWindow{};
+			std::atomic<int> recentRbDepth{ 0 };
+
 			std::mutex saveRestoreMtx;
 			std::unordered_map<const void*, PendingSaveRestore> pendingSaveRestores;
 			smash4_online::OverlayViewport lastViewport{};
@@ -707,7 +711,7 @@ namespace ForGloryOnline::Extensions
 			rt.rollbackActive = Rollback::IsSessionRunning();
 			rt.replayPlayback = Rollback::IsReplayPlaybackActive();
 			rt.inOnlineMenuOrRoom = st.offlineDelayOnlineSuppressed.load(std::memory_order_acquire);
-			const int frames = ComputeEffectiveOfflineDelayFrames(
+			const int frames = ComputeEffectiveOfflineDelayFrames3f(
 				st.offlineDelayPolicy, st.cachedOnlineDelayPolicy, st.cachedLastOnlineDelay, rt);
 			const int prev = st.effectiveOfflineDelayFrames.exchange(frames, std::memory_order_release);
 			if (frames == 0 && prev != 0)
@@ -1146,13 +1150,13 @@ namespace ForGloryOnline::Extensions
 			}
 		}
 
-		// Resolve local/offline input delay policy (0..6f, default 0f when disabled, Match Online Delay parity).
+		// Resolve local/offline input delay policy (0..6f, Match Offline 3f default + env-override fix).
 		{
 			const char* offEnv = LookupEnv4Glory("OFFLINE_INPUT_DELAY");
 			const char* matchEnv = LookupEnv4Glory("MATCH_OFFLINE_DELAY");
 			if (!matchEnv || !matchEnv[0])
 				matchEnv = LookupEnv4Glory("OFFLINE_MATCH_ONLINE_DELAY");
-			const auto offPol = ResolveOfflineDelayPolicy(
+			const auto offPol = ResolveOfflineDelayPolicyFixed(
 				offEnv ? std::string_view(offEnv) : std::string_view{},
 				matchEnv ? std::string_view(matchEnv) : std::string_view{});
 			const auto onPol = CoreBackend::GetDelayPolicy();
@@ -1220,9 +1224,11 @@ namespace ForGloryOnline::Extensions
 			st.sssReportedStruckMask = 0ull;
 			st.sssReportedBannedMask = 0ull;
 			st.sssReportedStageLocked = false;
+			st.rankedSss.set_two_page_free_pick(false, {});
 			st.rankedSss.clear_strike_set();
 			st.rankedSss.uninstall_hooks();
 		}
+		ResetRecentRollbackDepth60f();
 		// Never call g_renderer->DeleteTexture() off the Vulkan render thread:
 		// defer GPU texture release to ReleaseOverlayGpuResources() on the render thread.
 		st.host.OverlayHost().RequestDeferredReleaseAll();
@@ -1843,6 +1849,17 @@ namespace ForGloryOnline::Extensions
 		return snap.is_local_turn;
 	}
 
+	bool IsRankedSssDrawerOpenNow() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		std::lock_guard lk(st.rankedSssMtx);
+		if (!st.rankedSss.is_active())
+			return false;
+		return st.rankedSss.is_drawer_open_or_opening();
+	}
+
 	bool IsRankedSss2v2TeamsActive() noexcept
 	{
 		auto& st = State();
@@ -2132,6 +2149,46 @@ namespace ForGloryOnline::Extensions
 	}
 
 	// ---- Local / Offline Input Delay ("Match Online Delay", 0..6f, 0f fast-path default) ----
+	void ConfigureTwoPageFreePickSss(bool enabled, const std::vector<uint16_t>& legalStages) noexcept
+	{
+		auto& st = State();
+		std::lock_guard lk(st.rankedSssMtx);
+		st.rankedSss.set_two_page_free_pick(enabled, legalStages);
+	}
+
+	int ObserveAndGetRecentRollbackDepth60f(uint64_t simFrame,
+	                                        uint64_t rollbacksTriggered,
+	                                        uint64_t rollbackFramesTotal,
+	                                        uint64_t maxRollbackDepth) noexcept
+	{
+		auto& st = State();
+		std::lock_guard lk(st.recentRbMtx);
+		const int v = static_cast<int>(st.recentRbWindow.Observe(
+			simFrame, rollbacksTriggered, rollbackFramesTotal, maxRollbackDepth));
+		st.recentRbDepth.store(v, std::memory_order_release);
+		return v;
+	}
+
+	int ObserveLiveRollbackDepth60f() noexcept
+	{
+		const auto m = Rollback::GetNetHudMetrics();
+		return ObserveAndGetRecentRollbackDepth60f(
+			m.simFrame, m.rollbacksTriggered, m.rollbackFramesTotal, m.maxRollbackDepth);
+	}
+
+	int GetRecentRollbackDepth60f() noexcept
+	{
+		return State().recentRbDepth.load(std::memory_order_acquire);
+	}
+
+	void ResetRecentRollbackDepth60f() noexcept
+	{
+		auto& st = State();
+		std::lock_guard lk(st.recentRbMtx);
+		st.recentRbWindow.Reset();
+		st.recentRbDepth.store(0, std::memory_order_release);
+	}
+
 	void SetOfflineInputDelayPolicy(const OfflineDelayPolicyConfig& policy) noexcept
 	{
 		auto& st = State();
@@ -2479,7 +2536,9 @@ namespace ForGloryOnline::Extensions
 							else hovN = true;
 						}
 					}
-					hovExplicitOmega = (hovO && !hovN);
+					hovExplicitOmega = (hovO && !hovN) || st.rankedSss.hovered_is_omega();
+					if (st.rankedSss.is_drawer_open_or_opening())
+						omegaToggleNow = false;
 				}
 			}
 

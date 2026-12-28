@@ -1867,8 +1867,8 @@ namespace ForGloryOnline::Hygiene
 			outHandicap = true;
 			const uint16_t cap = (prevMaxPct > 0u)
 				? prevMaxPct
-				: ((fallbackRoomMaxPct > 0u) ? fallbackRoomMaxPct : 80u);
-			outMaxPct = std::min<uint16_t>(cap, 80u);
+				: ((fallbackRoomMaxPct > 0u) ? fallbackRoomMaxPct : 300u);
+			outMaxPct = std::min<uint16_t>(cap, 300u);
 			outRuleByte = 2u;
 		}
 		else

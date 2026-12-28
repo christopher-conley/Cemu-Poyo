@@ -1122,6 +1122,7 @@ namespace Smash4Online::Detail
 			g_pairedRematchState = PairedRematchState::Idle;
 			g_pairedRematchCount = 0u;
 			g_pairedLastStageId = 0xFFu;
+			g_setWins = {};
 			g_pairedOpponentName.clear();
 			g_pairedPeerEverHeardOnCss = false;
 			g_pairedLastPeerRxAt = {};
@@ -1182,13 +1183,17 @@ namespace Smash4Online::Detail
 
 		bool wasSearching = (g_state.load(std::memory_order_acquire) == State::Searching);
 		bool hasActiveOnline = false;
+		bool wasPingCheckActive = false;
+		uint32_t pingCheckRttMs = 0u;
 		uint8_t mySlotByte = 0u;
 		uint32_t matchHash = 0u;
 		{
 			std::lock_guard lk(g_mtx);
+			wasPingCheckActive = g_pingCheckActive;
+			pingCheckRttMs = g_pingCheckMeasuredMs;
 			hasActiveOnline = g_hasActiveHandover || g_hasPendingNetHandover ||
 				g_charPickActive || g_directPeerConnected || g_pairedCssPeerActive ||
-				(g_pairedRematchState != PairedRematchState::Idle);
+				g_pingCheckActive || (g_pairedRematchState != PairedRematchState::Idle);
 			if (!g_charPickHandover.matchId.empty())
 			{
 				mySlotByte = static_cast<uint8_t>(std::clamp(g_charPickHandover.localSlot, 0, 7));
@@ -1199,6 +1204,11 @@ namespace Smash4Online::Detail
 				mySlotByte = static_cast<uint8_t>(std::clamp(g_activeHandover.localSlot, 0, 7));
 				matchHash = static_cast<uint32_t>(Fnv1a64(g_activeHandover.matchId) & 0xFFFFFFFFu);
 			}
+		}
+		if (wasPingCheckActive)
+		{
+			for (int k = 0; k < kShutdownDisconnectBurstCount; ++k)
+				SendS4pgAnswer(2u, pingCheckRttMs);
 		}
 
 		// 1. Send 3x spaced (5ms) S4CP peer-disconnect + S4DC burst if S4CP socket is open.
@@ -1245,6 +1255,8 @@ namespace Smash4Online::Detail
 		// 4. Notify mm / CoreBackend cleanly before sockets and backend threads shut down.
 		if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
+			if (wasPingCheckActive)
+				BrawlOnlineCore::RankedOnPingDeclined();
 			if (wasSearching)
 				BrawlOnlineCore::CancelSearch();
 			if (hasActiveOnline || g_inOnlineStageStrike.load(std::memory_order_acquire))
@@ -1260,6 +1272,9 @@ namespace Smash4Online::Detail
 		CloseS4pgSocket();
 		{
 			std::lock_guard lk(g_mtx);
+			g_pingCheckActive = false;
+			g_pingCheckMyAnswer = 0u;
+			g_pingCheckPeerAnswer = 0u;
 			g_pairedRematchState = PairedRematchState::Idle;
 			g_pairedPeerEverHeardOnCss = false;
 			g_pairedLastPeerRxAt = {};
@@ -1501,6 +1516,15 @@ namespace Smash4Online::Detail
 					g_pendingLocalCommitTeam = 0u;
 				}
 			}
+			else
+			{
+				// Game 2+ CharPick: clear stale Game 1 coin-placed / ready-banner state so
+				// Frame 0 CSS never flashes a bogus READY TO FIGHT! banner before coin drop.
+				g_localCoinPlaced = false;
+				g_cssReadyBannerShown = false;
+			}
+			if (preLockLocal)
+				g_cssReadyBannerShown = false;
 			g_cssMsbtRefreshPending = true;
 		}
 		// Ranked rated-leave boundary (BrawlOnline GameBridge.cpp parity): once opponent name is shown
@@ -2987,16 +3011,37 @@ namespace Smash4Online::Detail
 						g_roomRules.strikes.assign(rrx.strikes, rrx.strikes + stc);
 						syncedGuestRules = g_roomRules;
 					}
-					// Mirror authoritative S4RM stageChoice/pool/bestOf back into local CoreBackend snapshot so
-					// subsequent guest RoomSnapshot polls never overwrite stageChoice or bestOf back to defaults.
+					// Mirror ALL authoritative S4RM rules + stageChoice/pool/bestOf back into local
+					// CoreBackend snapshot AND refresh g_lastSyncedRulesSig silently so returning to
+					// Room CSS after Game 1+ never reverts rules or fires a false "Host changed the rules" toast.
 					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
 					{
+						BrawlOnlineCore::RoomRulesSnapshot wr{};
+						wr.valid = true;
+						wr.style = syncedGuestRules.style;
+						wr.stocks = syncedGuestRules.stocks;
+						wr.timeMinutes = syncedGuestRules.timeMinutes;
+						wr.damageRatio = syncedGuestRules.damageRatio;
+						wr.teamAttack = syncedGuestRules.teamAttack;
+						wr.pauseNormal = syncedGuestRules.pauseNormal;
+						wr.itemFrequency = syncedGuestRules.itemFrequency;
+						wr.hazards = syncedGuestRules.hazards;
+						wr.scoreDisplay = syncedGuestRules.scoreDisplay;
+						wr.damageGauge = syncedGuestRules.damageGauge;
+						wr.stockControl = syncedGuestRules.stockControl;
+						wr.handicap = syncedGuestRules.handicap;
+						wr.handicapMaxPercent = syncedGuestRules.handicapMaxPercent;
+						wr.hasExplicitHandicap = syncedGuestRules.hasHandicapPolicyOverride ||
+						                         syncedGuestRules.hasRulesetHandicapPolicy;
+						wr.itemSwitchMask = syncedGuestRules.itemSwitchMask;
+						BrawlOnlineCore::RoomSetRules(wr);
 						BrawlOnlineCore::RoomSetStages(syncedGuestRules.starters, syncedGuestRules.counterpicks,
 							StageChoiceToWire(syncedGuestRules.stageChoice));
 						BrawlOnlineCore::RoomSetFormat(StageChoiceToWire(syncedGuestRules.stageChoice),
 							syncedGuestRules.strikes, syncedGuestRules.bans, syncedGuestRules.dsr,
 							syncedGuestRules.alternateStages);
 						BrawlOnlineCore::RoomSetBestOf(syncedGuestRules.bestOf == 1u ? 0u : syncedGuestRules.bestOf);
+						RefreshSyncedRoomRulesSignatureSilently();
 					}
 					const uint16_t hostRoomSeq =
 						static_cast<uint16_t>(rrx.reserved[0]) |
@@ -3054,9 +3099,20 @@ namespace Smash4Online::Detail
 							static_cast<uint32_t>(rxRaw[8u + i * 4u + 3u]);
 					}
 					receivedItemMask = true;
+					RoomRulesConfig syncedImRules{};
 					{
 						std::lock_guard lk(g_mtx);
 						g_roomRules.itemSwitchMask = mask;
+						syncedImRules = g_roomRules;
+					}
+					if (BrawlOnlineCore::IsAvailable() && g_coreInited)
+					{
+						const auto curRm = GetEffectiveRoomSnapshot();
+						BrawlOnlineCore::RoomRulesSnapshot wr = curRm.rules;
+						wr.valid = true;
+						wr.itemSwitchMask = syncedImRules.itemSwitchMask;
+						BrawlOnlineCore::RoomSetRules(wr);
+						RefreshSyncedRoomRulesSignatureSilently();
 					}
 					cemuLog_log(LogType::Force, "[Smash4S4IM] Synced Host itemSwitchMask={:08x}:{:08x}:{:08x}",
 						mask[0], mask[1], mask[2]);
@@ -3388,7 +3444,10 @@ namespace Smash4Online::Detail
 				std::sort(rtts.begin(), rtts.end());
 				myRtt = rtts[rtts.size() / 2];
 			}
+			const uint32_t localThreshMs = g_pingCheckThresholdMs.load(std::memory_order_acquire);
 			uint32_t peerRtt = 0;
+			bool peerHasThresh = false;
+			uint32_t peerThreshMs = 0u;
 			ForGloryOnline::Hygiene::MutualAckTeardownState sumDrain{};
 			uint8_t sumExpectedPeers = 0u;
 			for (const auto& [rslot, ra] : remotes)
@@ -3411,7 +3470,7 @@ namespace Smash4Online::Detail
 			{
 				const auto now = std::chrono::steady_clock::now();
 				const uint64_t nowMs = SteadyNowMs();
-				sum.seq = static_cast<uint32_t>(sumDrain.LocalAckMask());
+				sum.seq = PackS4pgSummarySeq(sumDrain.LocalAckMask(), localThreshMs);
 				if (now >= nextSum)
 				{
 					for (const auto& [rslot, ra] : remotes)
@@ -3441,11 +3500,20 @@ namespace Smash4Online::Detail
 					else if (rx.kind == 2 && rx.slot != localPkt.slot)
 					{
 						peerRtt = rx.reportedRttMs;
-						sumDrain.OnPeerTerminal(rx.slot, static_cast<uint8_t>(rx.seq & 0xFFu));
+						uint8_t rxAckMask = 0u;
+						bool rxHasThresh = false;
+						uint32_t rxThresh = 0u;
+						UnpackS4pgSummarySeq(rx.seq, rxAckMask, rxHasThresh, rxThresh);
+						if (rxHasThresh)
+						{
+							peerHasThresh = true;
+							peerThreshMs = rxThresh;
+						}
+						sumDrain.OnPeerTerminal(rx.slot, rxAckMask);
 						if (sumDrain.AllPeersReceived() && !sumDrain.armed)
 						{
 							sumDrain.Arm(nowMs, 200ull);
-							sum.seq = static_cast<uint32_t>(sumDrain.LocalAckMask());
+							sum.seq = PackS4pgSummarySeq(sumDrain.LocalAckMask(), localThreshMs);
 							for (const auto& [rslot, ra] : remotes)
 								sock.SendTo(&sum, sizeof(sum), ra);
 						}
@@ -3457,7 +3525,8 @@ namespace Smash4Online::Detail
 				}
 			}
 			const uint32_t agreedRtt = std::max(myRtt, peerRtt);
-			const uint32_t threshMs = g_pingCheckThresholdMs.load(std::memory_order_acquire);
+			const RankedPingNegotiationResult pingNeg = EvaluateRankedPingCheckNegotiation(
+				agreedRtt, localThreshMs, peerHasThresh, peerThreshMs);
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsForGloryMode() && agreedRtt > 0u)
 			{
@@ -3472,9 +3541,11 @@ namespace Smash4Online::Detail
 				}
 			}
 #endif
-			cemuLog_log(LogType::Force, "[Smash4S4PG] Ranked ping check: my={}ms peer={}ms agreed={}ms threshold={}ms (samples={})",
-				myRtt, peerRtt, agreedRtt, threshMs, rtts.size());
-			if (agreedRtt >= threshMs)
+			cemuLog_log(LogType::Force, "[Smash4S4PG] Ranked ping check: my={}ms peer={}ms agreed={}ms myThresh={}ms peerThresh={}ms effThresh={}ms prompt={} autoAccept={} (samples={})",
+				myRtt, peerRtt, agreedRtt, localThreshMs, peerHasThresh ? peerThreshMs : 0u,
+				pingNeg.effectiveThresholdMs, pingNeg.promptLocalUser ? 1 : 0,
+				pingNeg.autoAcceptForPeer ? 1 : 0, rtts.size());
+			if (pingNeg.enterPingCheck)
 			{
 				CloseS4pgSocket();
 				{
@@ -3500,7 +3571,7 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					g_pingCheckActive = true;
 					g_pingCheckMeasuredMs = agreedRtt;
-					g_pingCheckMyAnswer = 0;
+					g_pingCheckMyAnswer = pingNeg.autoAcceptForPeer ? 1u : 0u;
 					g_pingCheckPeerAnswer = 0;
 					g_pingCheckOpenedAt = std::chrono::steady_clock::now();
 					g_pingCheckHandover = ho;
@@ -3508,7 +3579,12 @@ namespace Smash4Online::Detail
 					g_pingCheckEnableCharPick = enableCharPick;
 					g_pingCheckSkipStageStrike = skipStageStrike;
 				}
-				if (g_hasNativePopup)
+				if (pingNeg.autoAcceptForPeer)
+				{
+					SendS4pgAnswer(1u, agreedRtt);
+					OpenCodePrompt(CodePromptKind::RankedPingPopup);
+				}
+				else if (g_hasNativePopup)
 					QueueNativePopup(1u, "High Ping (" + std::to_string(agreedRtt) + " ms)\nPlay anyway?", 0u, NativePopupPurpose::RankedPingCheck);
 				else
 					OpenCodePrompt(CodePromptKind::RankedPingPopup);

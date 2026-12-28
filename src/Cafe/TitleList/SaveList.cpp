@@ -46,50 +46,54 @@ void CafeSaveList::Refresh()
 void CafeSaveList::RefreshThreadWorker()
 {
 	SetThreadName("SaveListWorker");
-	// clear save list
-	for (auto& itSaveInfo : sSLList)
+	// clear save list safely under sSLMutex and snapshot callbacks before invoking
+	std::vector<SaveInfo*> removedSaves;
+	fs::path mlcPath;
 	{
-		for (auto& it : sSLCallbackList)
+		std::unique_lock _lock(sSLMutex);
+		removedSaves.swap(sSLList);
+		mlcPath = sSLMLCPath;
+		auto callbacksSnapshot = sSLCallbackList;
+		for (SaveInfo* itSaveInfo : removedSaves)
 		{
-			CafeSaveListCallbackEvent evt;
-			evt.eventType = CafeSaveListCallbackEvent::TYPE::SAVE_REMOVED;
-			evt.saveInfo = itSaveInfo;
-			it.cb(&evt, it.ctx);
+			for (auto& it : callbacksSnapshot)
+			{
+				CafeSaveListCallbackEvent evt;
+				evt.eventType = CafeSaveListCallbackEvent::TYPE::SAVE_REMOVED;
+				evt.saveInfo = itSaveInfo;
+				it.cb(&evt, it.ctx);
+			}
 		}
-		delete itSaveInfo;
 	}
-	sSLList.clear();
+	for (SaveInfo* itSaveInfo : removedSaves)
+		delete itSaveInfo;
 
-	sSLMutex.lock();
-	fs::path mlcPath = sSLMLCPath;
-	sSLMutex.unlock();
 	try
 	{
-		std::error_code ec;
-		for (auto it_titleHigh : fs::directory_iterator(mlcPath / "usr/save", ec))
+		std::error_code dirEc;
+		fs::directory_iterator highIt(mlcPath / "usr/save", fs::directory_options::skip_permission_denied, dirEc);
+		fs::directory_iterator dirEnd;
+		for (; !dirEc && highIt != dirEnd; highIt.increment(dirEc))
 		{
-			if (!it_titleHigh.is_directory(ec) || ec)
-			{
-				ec.clear();
+			std::error_code ec;
+			if (!highIt->is_directory(ec) || ec)
 				continue;
-			}
-			std::string dirName = _pathToUtf8(it_titleHigh.path().filename());
+			std::string dirName = _pathToUtf8(highIt->path().filename());
 			if (dirName.empty())
 				continue;
 			uint32 titleIdHigh;
 			std::from_chars_result r = std::from_chars(dirName.data(), dirName.data() + dirName.size(), titleIdHigh, 16);
 			if (r.ec != std::errc())
 				continue;
-			fs::path tmp = it_titleHigh.path();
-			std::error_code ecLow;
-			for (auto it_titleLow : fs::directory_iterator(tmp, ecLow))
+			fs::path tmp = highIt->path();
+			std::error_code lowDirEc;
+			fs::directory_iterator lowIt(tmp, fs::directory_options::skip_permission_denied, lowDirEc);
+			for (; !lowDirEc && lowIt != dirEnd; lowIt.increment(lowDirEc))
 			{
-				if (!it_titleLow.is_directory(ecLow) || ecLow)
-				{
-					ecLow.clear();
+				std::error_code ecLow;
+				if (!lowIt->is_directory(ecLow) || ecLow)
 					continue;
-				}
-				dirName = _pathToUtf8(it_titleLow.path().filename());
+				dirName = _pathToUtf8(lowIt->path().filename());
 				if (dirName.empty())
 					continue;
 				uint32 titleIdLow;
@@ -114,16 +118,18 @@ void CafeSaveList::RefreshThreadWorker()
 	{
 		cemuLog_log(LogType::Force, "SaveList worker unknown error");
 	}
-	sSLMutex.lock();
-	sSLWorkerThreadActive = false;
-	sSLMutex.unlock();
-	// send notification about finished scan
-	for (auto& it : sSLCallbackList)
 	{
-		CafeSaveListCallbackEvent evt;
-		evt.eventType = CafeSaveListCallbackEvent::TYPE::SCAN_FINISHED;
-		evt.saveInfo = nullptr;
-		it.cb(&evt, it.ctx);
+		std::unique_lock _lock(sSLMutex);
+		sSLWorkerThreadActive = false;
+		// send notification about finished scan
+		auto callbacksSnapshot = sSLCallbackList;
+		for (auto& it : callbacksSnapshot)
+		{
+			CafeSaveListCallbackEvent evt;
+			evt.eventType = CafeSaveListCallbackEvent::TYPE::SCAN_FINISHED;
+			evt.saveInfo = nullptr;
+			it.cb(&evt, it.ctx);
+		}
 	}
 }
 

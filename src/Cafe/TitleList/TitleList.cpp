@@ -279,65 +279,77 @@ bool CafeTitleList::RefreshWorkerThread()
 			// scan MLC
 			if (!mlcPath.empty())
 			{
-				std::error_code ec;
-				for (auto& it : fs::directory_iterator(mlcPath / "usr/title", ec))
+				std::error_code dirEc;
+				fs::directory_iterator dirIt(mlcPath / "usr/title", fs::directory_options::skip_permission_denied, dirEc);
+				fs::directory_iterator dirEnd;
+				for (; !dirEc && dirIt != dirEnd; dirIt.increment(dirEc))
 				{
-					if (!it.is_directory(ec) || ec)
-					{
-						ec.clear();
+					std::error_code ec;
+					if (!dirIt->is_directory(ec) || ec)
 						continue;
-					}
-					ScanMLCPath(it.path());
+					ScanMLCPath(dirIt->path());
 				}
 				ScanMLCPath(mlcPath / "sys/title/00050010");
 				ScanMLCPath(mlcPath / "sys/title/00050030");
 			}
 
-			// remove any titles that are still pending
-			for (auto& itPending : sTLListPending)
+			// remove any titles that are still pending under sTLMutex and snapshot callbacks before invoking
+			std::vector<TitleInfo*> removedTitles;
 			{
-				_RemoveTitleFromMultimap(itPending);
-				std::erase(sTLList, itPending);
+				std::unique_lock _lock(sTLMutex);
+				removedTitles.swap(sTLListPending);
+				for (TitleInfo* itPending : removedTitles)
+				{
+					_RemoveTitleFromMultimap(itPending);
+					std::erase(sTLList, itPending);
+				}
+				if (!removedTitles.empty())
+					sTLCacheDirty = true;
+				auto callbacksSnapshot = sTLCallbackList;
+				for (TitleInfo* itPending : removedTitles)
+				{
+					CafeTitleListCallbackEvent evt;
+					evt.eventType = CafeTitleListCallbackEvent::TYPE::TITLE_REMOVED;
+					evt.titleInfo = itPending;
+					for (auto& it : callbacksSnapshot)
+						it.cb(&evt, it.ctx);
+				}
 			}
-			// send notifications for removed titles, but only if there exists no other title with the same titleId and version
-			if (!sTLListPending.empty())
-				sTLCacheDirty = true;
-			for (auto& itPending : sTLListPending)
-			{
-				CafeTitleListCallbackEvent evt;
-				evt.eventType = CafeTitleListCallbackEvent::TYPE::TITLE_REMOVED;
-				evt.titleInfo = itPending;
-				for (auto& it : sTLCallbackList)
-					it.cb(&evt, it.ctx);
+			for (TitleInfo* itPending : removedTitles)
 				delete itPending;
-			}
-			sTLListPending.clear();
 		}
 		catch (const std::exception& ex)
 		{
 			cemuLog_log(LogType::Force, "TitleList worker error: {}", ex.what());
+			std::unique_lock _lock(sTLMutex);
 			sTLListPending.clear();
 		}
 		catch (...)
 		{
 			cemuLog_log(LogType::Force, "TitleList worker unknown error");
+			std::unique_lock _lock(sTLMutex);
 			sTLListPending.clear();
 		}
 	}
-	sTLMutex.lock();
-	sTLRefreshWorkerActive = false;
-	// send notification that scanning finished
-	CafeTitleListCallbackEvent evt;
-	evt.eventType = CafeTitleListCallbackEvent::TYPE::SCAN_FINISHED;
-	evt.titleInfo = nullptr;
-	for (auto& it : sTLCallbackList)
-		it.cb(&evt, it.ctx);
-	sTLMutex.unlock();
-	if (sTLCacheDirty)
+	bool shouldStoreCache = false;
 	{
-		StoreCacheFile();
-		sTLCacheDirty = false;
+		std::unique_lock _lock(sTLMutex);
+		sTLRefreshWorkerActive = false;
+		// send notification that scanning finished
+		CafeTitleListCallbackEvent evt;
+		evt.eventType = CafeTitleListCallbackEvent::TYPE::SCAN_FINISHED;
+		evt.titleInfo = nullptr;
+		auto callbacksSnapshot = sTLCallbackList;
+		for (auto& it : callbacksSnapshot)
+			it.cb(&evt, it.ctx);
+		if (sTLCacheDirty)
+		{
+			shouldStoreCache = true;
+			sTLCacheDirty = false;
+		}
 	}
+	if (shouldStoreCache)
+		StoreCacheFile();
 	return true;
 }
 
@@ -365,106 +377,149 @@ bool _IsKnownFileNameOrExtension(const fs::path& path)
 
 void CafeTitleList::ScanGamePath(const fs::path& path)
 {
-	// scan the whole directory first to determine if this is a title folder
-	std::vector<fs::path> filesInDirectory;
-	std::vector<fs::path> dirsInDirectory;
-	bool hasContentFolder = false, hasCodeFolder = false, hasMetaFolder = false;
-	std::error_code ec;
-	for (auto& it : fs::directory_iterator(path, ec))
-	{		
-		if (it.is_regular_file(ec))
-		{
-			filesInDirectory.emplace_back(it.path());
-		}
-		else if (it.is_directory(ec))
-		{
-			dirsInDirectory.emplace_back(it.path());
-			std::string dirName = _pathToUtf8(it.path().filename());
-			if (boost::iequals(dirName, "content"))
-				hasContentFolder = true;
-			else if (boost::iequals(dirName, "code"))
-				hasCodeFolder = true;
-			else if (boost::iequals(dirName, "meta"))
-				hasMetaFolder = true;
-		}
-	}
-	// always check individual files
-	for (auto& it : filesInDirectory)
+	static constexpr int kMaxScanDepth = 32;
+	static thread_local int sScanDepth = 0;
+	if (sScanDepth >= kMaxScanDepth)
+		return;
+	struct DepthGuard
 	{
-		// since checking individual files is slow, we limit it to known file names or extensions
-		if (!it.has_extension())
-			continue;
-		if (!_IsKnownFileNameOrExtension(it))
-			continue;
-		AddTitleFromPath(it);
-	}
-	// is the current directory a title folder?
-	if (hasContentFolder && hasCodeFolder && hasMetaFolder)
+		DepthGuard() noexcept { ++sScanDepth; }
+		~DepthGuard() noexcept { --sScanDepth; }
+	} depthGuard;
+
+	try
 	{
-		// verify if this folder is a valid title
-		TitleInfo* titleInfo = new TitleInfo(path);
-		if (titleInfo->IsValid())
-			AddDiscoveredTitle(titleInfo);
-		else
-			delete titleInfo;
-		// if there are other folders besides content/code/meta then traverse those
-		if (dirsInDirectory.size() > 3)
+		// scan the whole directory first to determine if this is a title folder
+		std::vector<fs::path> filesInDirectory;
+		std::vector<fs::path> dirsInDirectory;
+		bool hasContentFolder = false, hasCodeFolder = false, hasMetaFolder = false;
+		std::error_code dirEc;
+		fs::directory_iterator dirIt(path, fs::directory_options::skip_permission_denied, dirEc);
+		fs::directory_iterator dirEnd;
+		for (; !dirEc && dirIt != dirEnd; dirIt.increment(dirEc))
 		{
-			for (auto& it : dirsInDirectory)
+			std::error_code ec;
+			if (dirIt->is_regular_file(ec) && !ec)
 			{
-				std::string dirName = _pathToUtf8(it.filename());
-				if (!boost::iequals(dirName, "content") &&
-					!boost::iequals(dirName, "code") &&
-					!boost::iequals(dirName, "meta"))
-					ScanGamePath(it);
+				filesInDirectory.emplace_back(dirIt->path());
+			}
+			else
+			{
+				ec.clear();
+				if (dirIt->is_directory(ec) && !ec)
+				{
+					dirsInDirectory.emplace_back(dirIt->path());
+					std::string dirName = _pathToUtf8(dirIt->path().filename());
+					if (boost::iequals(dirName, "content"))
+						hasContentFolder = true;
+					else if (boost::iequals(dirName, "code"))
+						hasCodeFolder = true;
+					else if (boost::iequals(dirName, "meta"))
+						hasMetaFolder = true;
+				}
 			}
 		}
+		// always check individual files
+		for (auto& it : filesInDirectory)
+		{
+			// since checking individual files is slow, we limit it to known file names or extensions
+			if (!it.has_extension())
+				continue;
+			if (!_IsKnownFileNameOrExtension(it))
+				continue;
+			AddTitleFromPath(it);
+		}
+		// is the current directory a title folder?
+		if (hasContentFolder && hasCodeFolder && hasMetaFolder)
+		{
+			// verify if this folder is a valid title
+			TitleInfo* titleInfo = new TitleInfo(path);
+			if (titleInfo->IsValid())
+				AddDiscoveredTitle(titleInfo);
+			else
+				delete titleInfo;
+			// if there are other folders besides content/code/meta then traverse those
+			if (dirsInDirectory.size() > 3)
+			{
+				for (auto& it : dirsInDirectory)
+				{
+					std::string dirName = _pathToUtf8(it.filename());
+					if (!boost::iequals(dirName, "content") &&
+						!boost::iequals(dirName, "code") &&
+						!boost::iequals(dirName, "meta"))
+						ScanGamePath(it);
+				}
+			}
+		}
+		else
+		{
+			// scan subdirectories
+			for (auto& it : dirsInDirectory)
+				ScanGamePath(it);
+		}
 	}
-	else
+	catch (const std::exception& ex)
 	{
-		// scan subdirectories
-		for (auto& it : dirsInDirectory)
-			ScanGamePath(it);
+		cemuLog_log(LogType::Force, "TitleList ScanGamePath error: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "TitleList ScanGamePath unknown error");
 	}
 }
 
 void CafeTitleList::ScanMLCPath(const fs::path& path)
 {
-	std::error_code ec;
-	for (auto& it : fs::directory_iterator(path, ec))
+	try
 	{
-		if (!it.is_directory(ec) || ec)
+		std::error_code dirEc;
+		fs::directory_iterator dirIt(path, fs::directory_options::skip_permission_denied, dirEc);
+		fs::directory_iterator dirEnd;
+		for (; !dirEc && dirIt != dirEnd; dirIt.increment(dirEc))
 		{
-			ec.clear();
-			continue;
-		}
-		// only scan directories which match the title id naming scheme
-		std::string dirName = _pathToUtf8(it.path().filename());
-		if(dirName.size() != 8)
-			continue;
-		bool containsNoHexCharacter = false;
-		for (auto& it : dirName)
-		{
-			if(it >= 'A' && it <= 'F' ||
-				it >= 'a' && it <= 'f' ||
-				it >= '0' && it <= '9')
+			std::error_code ec;
+			if (!dirIt->is_directory(ec) || ec)
 				continue;
-			containsNoHexCharacter = true;
-			break;
-		}
-		if(containsNoHexCharacter)
-			continue;
+			// only scan directories which match the title id naming scheme
+			std::string dirName = _pathToUtf8(dirIt->path().filename());
+			if (dirName.size() != 8)
+				continue;
+			bool containsNoHexCharacter = false;
+			for (auto& ch : dirName)
+			{
+				if ((ch >= 'A' && ch <= 'F') ||
+					(ch >= 'a' && ch <= 'f') ||
+					(ch >= '0' && ch <= '9'))
+					continue;
+				containsNoHexCharacter = true;
+				break;
+			}
+			if (containsNoHexCharacter)
+				continue;
 
-		if (fs::is_directory(it.path() / "code", ec) &&
-			fs::is_directory(it.path() / "content", ec) &&
-			fs::is_directory(it.path() / "meta", ec))
-		{
-			TitleInfo* titleInfo = new TitleInfo(it);
-			if (titleInfo->IsValid() && titleInfo->ParseXmlInfo())
-				AddDiscoveredTitle(titleInfo);
-			else
-				delete titleInfo;
+			std::error_code subEc;
+			const bool hasCode = fs::is_directory(dirIt->path() / "code", subEc) && !subEc;
+			subEc.clear();
+			const bool hasContent = fs::is_directory(dirIt->path() / "content", subEc) && !subEc;
+			subEc.clear();
+			const bool hasMeta = fs::is_directory(dirIt->path() / "meta", subEc) && !subEc;
+			if (hasCode && hasContent && hasMeta)
+			{
+				TitleInfo* titleInfo = new TitleInfo(*dirIt);
+				if (titleInfo->IsValid() && titleInfo->ParseXmlInfo())
+					AddDiscoveredTitle(titleInfo);
+				else
+					delete titleInfo;
+			}
 		}
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "TitleList ScanMLCPath error: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "TitleList ScanMLCPath unknown error");
 	}
 }
 

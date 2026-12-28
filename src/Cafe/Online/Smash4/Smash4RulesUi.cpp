@@ -84,7 +84,7 @@ namespace Smash4Online::Detail
 		     std::to_string(room.rules.itemSwitchMask[0]) + "," +
 		     std::to_string(room.rules.itemSwitchMask[1]) + "," +
 		     std::to_string(room.rules.itemSwitchMask[2]) + "|";
-		s += room.ruleset.code + ":" + std::to_string(room.ruleset.bestOf) + ":" +
+		s += room.ruleset.code + ":" + std::to_string(NormalizeRoomBestOf(room.ruleset.bestOf)) + ":" +
 		     room.ruleset.stageChoice + ":" + std::to_string(room.ruleset.bans) + ":" +
 		     std::to_string(room.ruleset.dsr ? 1 : 0) + ":" +
 		     std::to_string(room.ruleset.alternateStages ? 1 : 0) + "|";
@@ -94,6 +94,17 @@ namespace Smash4Online::Detail
 		s += "|";
 		for (uint8_t k : room.ruleset.strikes) s += std::to_string(k) + ",";
 		return s;
+	}
+
+	void RefreshSyncedRoomRulesSignatureSilently() noexcept
+	{
+		const auto rm = GetEffectiveRoomSnapshot();
+		if (!rm.inRoom)
+			return;
+		const std::string syncedSig = ComputeRoomRulesSignature(rm);
+		std::lock_guard lk(g_mtx);
+		g_lastSyncedRulesSig = syncedSig;
+		g_rulesSigInitialized = true;
 	}
 
 	void SyncGuestRulesFromRoomSnapshot(const BrawlOnlineCore::RoomSnapshot& room, bool allowToast)
@@ -180,7 +191,9 @@ namespace Smash4Online::Detail
 			}
 			if (!g_rulesSigInitialized || sig != g_lastSyncedRulesSig)
 				rulesChanged = true;
-			if (!room.isHost && g_rulesSigInitialized && allowToast && sig != g_lastSyncedRulesSig)
+			if (ShouldFireGuestRulesChangedToast(
+			        room.isHost, g_onCssLive, g_cssUpdateFrame,
+			        g_rulesSigInitialized, allowToast, g_lastSyncedRulesSig, sig))
 			{
 				g_roomRulesToast = "Host changed the rules";
 				g_roomRulesToastUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);

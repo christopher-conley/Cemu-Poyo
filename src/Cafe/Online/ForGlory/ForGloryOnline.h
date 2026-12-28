@@ -1204,8 +1204,11 @@ namespace ForGloryOnline
 			if (ParseClampedDelayFrames(raw, parsedFrames))
 			{
 				cfg.explicitFrames = parsedFrames;
-				cfg.matchOnlineDelay = false;
-				cfg.enabled = (parsedFrames > 0);
+				if (parsedFrames > 0 || !matchFlag)
+				{
+					cfg.matchOnlineDelay = false;
+					cfg.enabled = (parsedFrames > 0);
+				}
 			}
 			else if (raw == "match" || raw == "match_online" || raw == "match-online" ||
 			         raw == "matchoffline" || raw == "auto" || raw == "true" || raw == "on" || raw == "yes")
@@ -1227,7 +1230,7 @@ namespace ForGloryOnline
 
 	// Returns the online delay (0..6f) that offline practice matches when Match Online Delay is active:
 	//   - Fixed mode: exact clamped online fixedFrames (0..6).
-	//   - Auto mode: lastOnlineDelayFrames if known, else profile usual frames (Smooth -> 2f, Normal/Aggressive -> 1f).
+	//   - Auto mode: lastOnlineDelayFrames if known, else calibrated Wii U console parity default (3f).
 	inline int ComputeMatchedOnlineDelayFrames(const DelayPolicyConfig& onlinePolicy,
 	                                           std::optional<int> lastOnlineDelayFrames = std::nullopt) noexcept
 	{
@@ -1237,7 +1240,7 @@ namespace ForGloryOnline
 		if (lastOnlineDelayFrames.has_value())
 			return std::clamp<int>(*lastOnlineDelayFrames, kMinInputDelayFrames, kMaxInputDelayFrames);
 
-		return (onlinePolicy.profile == AutoDelayProfile::Smooth) ? 2 : 1;
+		return 3;
 	}
 
 	// Computes live offline input delay frames (0..6).

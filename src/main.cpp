@@ -135,7 +135,16 @@ void CemuCommonInit()
 	PPCTimer_init();
 
 	WindowsInitCwd();
-    ExceptionHandler_Init();
+#if defined(ENABLE_4GLORY_PLUGIN)
+	const std::terminate_handler preInitTerminate = std::get_terminate();
+#endif
+	ExceptionHandler_Init();
+#if defined(ENABLE_4GLORY_PLUGIN)
+	// Preserve TerminateDiagnostics::Detail::OnTerminate installed at process entry so
+	// ExceptionHandler_Init()'s std::set_terminate(cemu_terminateHandler) never clobbers it.
+	if (preInitTerminate)
+		std::set_terminate(preInitTerminate);
+#endif
 #if BOOST_OS_WINDOWS
 	// init sockets
 	WSADATA wsaData;
@@ -254,7 +263,8 @@ int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int
 		return *parse_rc;
 	if (LaunchSettings::ConvertWuaEnabled())
 		return WuaCliConverter::RunFromLaunchSettings();
-	BrawlOnline::Start();
+	// BrawlOnline::Start() is invoked in CemuApp::OnInit() AFTER DeterminePaths() so
+	// WorkerThreadMain/PollUserJson never races ActiveSettings::s_user_data_path setup.
 	RollbackHarness::Start();
 	WindowSystem::Create();
 	Rollback::ShutdownAll();
@@ -277,7 +287,6 @@ int main(int argc, char* argv[])
 		return *parse_rc;
 	if (LaunchSettings::ConvertWuaEnabled())
 		return WuaCliConverter::RunFromLaunchSettings();
-	BrawlOnline::Start();
 	RollbackHarness::Start();
 	WindowSystem::Create();
 	Rollback::ShutdownAll();
@@ -305,7 +314,6 @@ int main(int argc, char *argv[])
 		return *parse_rc;
 	if (LaunchSettings::ConvertWuaEnabled())
 		return WuaCliConverter::RunFromLaunchSettings();
-	BrawlOnline::Start();
 	RollbackHarness::Start();
 	WindowSystem::Create();
 	Rollback::ShutdownAll();

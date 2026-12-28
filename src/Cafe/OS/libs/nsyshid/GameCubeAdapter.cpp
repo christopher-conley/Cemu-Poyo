@@ -7,6 +7,7 @@
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackInputPolicy.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
 #endif
@@ -441,6 +442,8 @@ namespace nsyshid
 		// even when CEMU_GC_ADAPTER=0 / SM4SHNET_GC_USB=0 isolates physical host USB!
 		if (OnlinePlugin::IsGameplayRollbackEnabled() || Rollback::IsNetEnabled())
 			return true;
+		if (Smash4Online::GetCachedSelfTestPadConfig().mode == Smash4Online::SelfTestPadMode::GcPort) [[unlikely]]
+			return true;
 		if (RollbackHarness::IsVirtualControllerActive() &&
 		    RollbackHarness::GetVirtualControllerHub().HasVirtualGcDevice())
 		{
@@ -478,6 +481,11 @@ namespace nsyshid
 	bool GameCubeAdapterDevice::IsPhysicalAdapterConnected(uint32 adapterIndex)
 	{
 		if (adapterIndex >= kMaxSupportedAdapters)
+			return false;
+		const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
+		if (stPad.mode == Smash4Online::SelfTestPadMode::GcPort) [[unlikely]]
+			return adapterIndex == (stPad.gcPort / static_cast<uint32>(GameCube::kNumPorts));
+		if (stPad.mode == Smash4Online::SelfTestPadMode::MappedKpad) [[unlikely]]
 			return false;
 		if (RollbackHarness::IsVirtualControllerActive()) [[unlikely]]
 		{
@@ -534,6 +542,14 @@ namespace nsyshid
 	bool GameCubeAdapterDevice::TryDetectFirstConnectedPhysicalPort(uint32& outPort)
 	{
 		outPort = 0u;
+		const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
+		if (stPad.mode == Smash4Online::SelfTestPadMode::GcPort) [[unlikely]]
+		{
+			outPort = stPad.gcPort;
+			return true;
+		}
+		if (stPad.mode == Smash4Online::SelfTestPadMode::MappedKpad) [[unlikely]]
+			return false;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (!IsPhysicalGcUsbDisabledByEnv())
 		{
@@ -827,6 +843,30 @@ namespace nsyshid
 				outPad = vgc;
 				return true;
 			}
+		}
+
+		// Opt-in Virtual GameCube HPAD E2E self-test mode (FORGLORY_SELFTEST_PAD=gc_port1..gc_port8|mapped_kpad).
+		// Strictly inert (SelfTestPadMode::Off) during normal gameplay.
+		const auto stPad = Smash4Online::GetCachedSelfTestPadConfig();
+		if (stPad.mode == Smash4Online::SelfTestPadMode::GcPort) [[unlikely]]
+		{
+			if (chan != stPad.gcPort)
+				return false;
+			GameCube::PadStatus virt = GameCube::PadStatus::Neutral();
+			if (!SampleFromMappedController(0u, virt))
+				virt = GameCube::PadStatus::Neutral();
+			virt.type = GameCube::ControllerType::Wired;
+			virt.rumblePower = true;
+			virt.bootZeroInvalid = false;
+			NormalizeLocalPhysicalPad(virt, GameCube::PadStatus::Neutral());
+			if (chan == 0u)
+				Rollback::SetLastLocalMappedVpadHold(0u);
+			outPad = virt;
+			return true;
+		}
+		if (stPad.mode == Smash4Online::SelfTestPadMode::MappedKpad) [[unlikely]]
+		{
+			return allowMappedFallback ? SampleFromMappedController(chan, outPad) : false;
 		}
 
 		// When an online/gameplay-rollback player is actively using VPAD or KPAD (Pro/Classic/

@@ -521,6 +521,7 @@ namespace Smash4Online::Detail
 		if (viewThis >= 0x10000000u && memory_isAddressRangeAccessible(viewThis + 0x54u, 4u))
 		{
 			vtbl = ReadBE32(viewThis + 0x54u);
+			g_activeMenuViewThis.store(viewThis, std::memory_order_release);
 			g_activeMenuViewVtbl.store(vtbl, std::memory_order_release);
 			const int32_t prevViewId = g_activeMenuViewId.load(std::memory_order_acquire);
 			const int32_t syncedViewId = SyncActiveMenuViewIdFromLiveVtbl(vtbl, prevViewId);
@@ -913,6 +914,104 @@ namespace Smash4Online::Detail
 		}
 
 		return false;
+	}
+
+	PoyoBridge::GuestHookAction HookMenuCtrlDecide(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// MenuCtrl::decideSelectedButton(r3=ctrl) at 0x0299EAEC:
+		// Retail plays 0x13 (SE_FIXED_L confirm) at 0x0299EB74 BEFORE MenuViewBase::onDecideSlot runs.
+		// Intercepting blocked / "Coming soon!" / denied tiles here plays ONLY 0x03 (SE_ERROR buzzer)
+		// and opens the clean notice popup with zero 0x13 + 0x03 double-SFX and zero fade flicker.
+		const uint32_t ctrl = ctx.gpr[3];
+		const uint32_t viewThis = g_activeMenuViewThis.load(std::memory_order_acquire);
+		if (ctrl < 0x10000000u || viewThis < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(viewThis + 0x228u, 4u) ||
+		    !memory_isAddressRangeAccessible(viewThis + 0x1E8u, 64u))
+		{
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
+		if (ReadBE32(viewThis + 0x228u) != ctrl)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t vtable = ReadBE32(viewThis + 0x54u);
+		const uint32_t buttonCount = ReadBE32(viewThis + 0x144u);
+		const uint32_t savedR3 = ctx.gpr[3];
+		const uint32_t savedR4 = ctx.gpr[4];
+		const uint32_t slotPtr = PoyoBridge::CallGuest(ctx, 0x0299F514u, ctrl);
+		ctx.gpr[3] = savedR3;
+		ctx.gpr[4] = savedR4;
+		const uint32_t slot = (slotPtr >= 0x10000000u && memory_isAddressRangeAccessible(slotPtr, 4u))
+			? (ReadBE32(slotPtr) & 0xFFu)
+			: 0xFFu;
+		if (slot >= buttonCount || slot >= 16u)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		const uint32_t globalButtonId = ReadBE32(viewThis + 0x1E8u + slot * 4u);
+		const uint32_t localActionId = ReadBE32(viewThis + 0x148u + slot * 4u);
+
+		// Determine if this tile will be denied/blocked (so retail 0x13 confirm must NOT play).
+		bool isDeniedTile = false;
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_codePrompt != CodePromptKind::None)
+				isDeniedTile = true;
+		}
+#if defined(ENABLE_4GLORY_PLUGIN)
+		if (!isDeniedTile && IsForGloryMode())
+		{
+			const bool inActiveMatch = g_inMeleeScene.load(std::memory_order_acquire);
+			const auto maintInfo = ForGloryOnline::CoreBackend::GetServiceMaintenanceInfo(inActiveMatch);
+			if (ForGloryOnline::ShouldBlockOnlineMenuActionForMaintenance(
+			        maintInfo.active, inActiveMatch, vtable, globalButtonId))
+			{
+				isDeniedTile = true;
+			}
+			else if ((vtable == 0x1010F20Cu && (globalButtonId == 13u || globalButtonId == 14u)) ||
+			         (vtable == 0x1010F05Cu && (globalButtonId == 23u || globalButtonId == 24u)))
+			{
+				if (ForGloryOnline::CoreBackend::GetUpdateRequiredInfo(inActiveMatch).required)
+					isDeniedTile = true;
+			}
+			if (!isDeniedTile)
+			{
+				std::string gateNotice;
+				const auto pol = ForGloryOnline::Extensions::GetWave1QueueGatePolicy();
+				if (ForGloryOnline::Extensions::EvaluateOnlineMenuButtonClick(vtable, globalButtonId, pol, gateNotice) ==
+				    ForGloryOnline::Extensions::OnlineMenuClickOutcome::BlockedWithPopup)
+				{
+					isDeniedTile = true;
+				}
+				else if (vtable == 0x1010F20Cu && globalButtonId == 13u)
+				{
+					std::string dummyBanner;
+					if (ShouldBlockOnlineMenuAction(dummyBanner))
+						isDeniedTile = true;
+				}
+				else if (vtable == 0x1010F05Cu && (globalButtonId == 23u || globalButtonId == 24u))
+				{
+					std::string dummyBanner;
+					if (ShouldBlockOnlineMenuAction(dummyBanner))
+						isDeniedTile = true;
+				}
+			}
+		}
+#endif
+		if (!isDeniedTile && vtable == 0x1010F20Cu && IsDisabledOnlineButtonId(globalButtonId))
+			isDeniedTile = true;
+
+		if (!isDeniedTile)
+			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		if (TryHandleInPlaceMenuDecision(ctx, viewThis, vtable, slot, buttonCount, globalButtonId, localActionId))
+		{
+			// Ensure buzzer (0x03) plays cleanly once if TryHandleInPlaceMenuDecision did not queue it
+			// (e.g. disabled non-4Glory tile), while suppressing retail 0x13 confirm chime completely.
+			if (vtable == 0x1010F20Cu && IsDisabledOnlineButtonId(globalButtonId))
+				g_pendingCssSfx.store(3u, std::memory_order_release);
+			ctx.gpr[3] = 0u;
+			return PoyoBridge::GuestHookAction::Return;
+		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
 	PoyoBridge::GuestHookAction HookMenuDecideSlot(PoyoBridge::GuestHookContext& ctx, void*) noexcept

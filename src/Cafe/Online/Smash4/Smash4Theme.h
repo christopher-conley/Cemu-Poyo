@@ -67,8 +67,9 @@ namespace Smash4Theme
 	// Live costume count parsed from mounted ui_character_db.bin (fallback 16 for Little Mac, 8 otherwise).
 	uint8_t GetFighterCostumeCount(uint8_t fighterId) noexcept;
 
-	// Maps short badge labels ("A", "B", "X", "Y", "L", "R", "D-Pad", "+", "-") to lumen_extra PUA codepoints.
-	ImWchar ButtonIconCodepoint(const char* label) noexcept;
+	// Maps short badge labels ("A", "B", "X", "Y", "L", "R", "Z", "D-Pad", "+", "-") to lumen_extra PUA codepoints.
+	// When isGc is true, maps L/R/Z to GameCube curved shoulder / purple Z glyphs (0xE3A4 / 0xE3A5 / 0xE3A3).
+	ImWchar ButtonIconCodepoint(const char* label, bool isGc = false) noexcept;
 
 	// ImGui atlas lifecycle callbacks (invoked on render thread inside ImGui_PrecacheFonts / ImGui_ClearFonts).
 	void RegisterAtlasFonts(ImFontAtlas* atlas, void* fallbackTtfData, int fallbackTtfSize);

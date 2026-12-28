@@ -95,19 +95,33 @@ void GraphicPack2::LoadGraphicPack(fs::path graphicPackPath)
 
 void GraphicPack2::LoadAll()
 {
-	std::error_code ec;
-	fs::path basePath = ActiveSettings::GetUserDataPath("graphicPacks");
-	for (fs::recursive_directory_iterator it(basePath, ec); it != end(it); ++it)
+	try
 	{
-		if (!it->is_directory(ec))
-			continue;
-		fs::path gfxPackPath = it->path();
-		if (fs::exists(gfxPackPath / "rules.txt", ec))
+		std::error_code dirEc;
+		fs::path basePath = ActiveSettings::GetUserDataPath("graphicPacks");
+		fs::recursive_directory_iterator it(basePath, fs::directory_options::skip_permission_denied, dirEc);
+		fs::recursive_directory_iterator endIt;
+		for (; !dirEc && it != endIt; it.increment(dirEc))
 		{
-			LoadGraphicPack(gfxPackPath);
-			it.disable_recursion_pending(); // dont recurse deeper in a gfx pack directory
-			continue;
+			std::error_code ec;
+			if (!it->is_directory(ec) || ec)
+				continue;
+			fs::path gfxPackPath = it->path();
+			if (fs::exists(gfxPackPath / "rules.txt", ec) && !ec)
+			{
+				LoadGraphicPack(gfxPackPath);
+				it.disable_recursion_pending(); // dont recurse deeper in a gfx pack directory
+				continue;
+			}
 		}
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "GraphicPack2::LoadAll error: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "GraphicPack2::LoadAll unknown error");
 	}
 }
 
@@ -739,15 +753,21 @@ bool GraphicPack2::SetActivePreset(std::string_view category, std::string_view n
 
 void GraphicPack2::LoadShaders()
 {
-	fs::path path = GetRulesPath();
-	for (auto& it : fs::directory_iterator(path.remove_filename()))
+	try
 	{
-		if (!is_regular_file(it))
-			continue;
-
-		try
+		fs::path path = GetRulesPath();
+		std::error_code dirEc;
+		fs::directory_iterator dirIt(path.remove_filename(), fs::directory_options::skip_permission_denied, dirEc);
+		fs::directory_iterator dirEnd;
+		for (; !dirEc && dirIt != dirEnd; dirIt.increment(dirEc))
 		{
-			const auto& p = it.path();
+			std::error_code ec;
+			if (!dirIt->is_regular_file(ec) || ec)
+				continue;
+
+			try
+			{
+				const auto& p = dirIt->path();
 			auto filename = p.filename().wstring();
 			uint64 shader_base_hash = 0;
 			uint64 shader_aux_hash = 0;
@@ -803,10 +823,19 @@ void GraphicPack2::LoadShaders()
 				ApplyShaderPresets(m_downscaling_shader_source);
 			}
 		}
-		catch (const std::exception& ex)
-		{
-			cemuLog_log(LogType::Force, "graphicPack: error while loading custom shader: {}", ex.what());
+			catch (const std::exception& ex)
+			{
+				cemuLog_log(LogType::Force, "graphicPack: error while loading custom shader: {}", ex.what());
+			}
 		}
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "GraphicPack2::LoadShaders directory error: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "GraphicPack2::LoadShaders unknown directory error");
 	}
 }
 
@@ -1200,76 +1229,88 @@ bool GraphicPack2::HasShaders() const
 	|| !m_output_shader_source.empty() || !m_upscaling_shader_source.empty() || !m_downscaling_shader_source.empty();
 }
 
+static std::string GetGraphicPackOutputVertexSource(bool render_upside_down)
+{
+	if (g_renderer)
+	{
+		switch (g_renderer->GetType())
+		{
+#ifdef ENABLE_VULKAN
+		case RendererAPI::Vulkan:
+			return RendererOutputShader::GetVulkanVertexSource(render_upside_down);
+#endif
+#ifdef ENABLE_METAL
+		case RendererAPI::Metal:
+			return RendererOutputShader::GetMetalVertexSource(render_upside_down);
+#endif
+		default:
+			break;
+		}
+	}
+	return RendererOutputShader::GetOpenGlVertexSource(render_upside_down);
+}
+
 RendererOutputShader* GraphicPack2::GetOuputShader(bool render_upside_down)
 {
-	if(render_upside_down)
+	auto& slot = render_upside_down ? m_output_shader_ud : m_output_shader;
+	if (slot)
+		return slot.get();
+	if (m_output_shader_source.empty())
+		return nullptr;
+	try
 	{
-		if (m_output_shader_ud)
-			return m_output_shader_ud.get();
-
-		if (!m_output_shader_source.empty())
-			m_output_shader_ud = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_output_shader_source);
-
-		return m_output_shader_ud.get();
+		slot = std::make_unique<RendererOutputShader>(
+			GetGraphicPackOutputVertexSource(render_upside_down), m_output_shader_source);
 	}
-	else
+	catch (...)
 	{
-		if (m_output_shader)
-			return m_output_shader.get();
-
-		if (!m_output_shader_source.empty())
-			m_output_shader = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_output_shader_source);
-
-		return m_output_shader.get();
+		cemuLog_log(LogType::Force, "GraphicPack2: failed to compile output.glsl for '{}'; falling back to default copy shader", GetName());
+		m_output_shader_source.clear();
+		return nullptr;
 	}
+	return slot.get();
 }
 
 RendererOutputShader* GraphicPack2::GetUpscalingShader(bool render_upside_down)
 {
-	if (render_upside_down)
+	auto& slot = render_upside_down ? m_upscaling_shader_ud : m_upscaling_shader;
+	if (slot)
+		return slot.get();
+	if (m_upscaling_shader_source.empty())
+		return nullptr;
+	try
 	{
-		if (m_upscaling_shader_ud)
-			return m_upscaling_shader_ud.get();
-
-		if (!m_upscaling_shader_source.empty())
-			m_upscaling_shader_ud = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_upscaling_shader_source);
-
-		return m_upscaling_shader_ud.get();
+		slot = std::make_unique<RendererOutputShader>(
+			GetGraphicPackOutputVertexSource(render_upside_down), m_upscaling_shader_source);
 	}
-	else
+	catch (...)
 	{
-		if (m_upscaling_shader)
-			return m_upscaling_shader.get();
-
-		if (!m_upscaling_shader_source.empty())
-			m_upscaling_shader = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_upscaling_shader_source);
-
-		return m_upscaling_shader.get();
+		cemuLog_log(LogType::Force, "GraphicPack2: failed to compile upscaling.glsl for '{}'; falling back to default shader", GetName());
+		m_upscaling_shader_source.clear();
+		return nullptr;
 	}
+	return slot.get();
 }
 
 RendererOutputShader* GraphicPack2::GetDownscalingShader(bool render_upside_down)
 {
-	if (render_upside_down)
+	auto& slot = render_upside_down ? m_downscaling_shader_ud : m_downscaling_shader;
+	if (slot)
+		return slot.get();
+	if (m_downscaling_shader_source.empty())
+		return nullptr;
+	try
 	{
-		if (m_downscaling_shader_ud)
-			return m_downscaling_shader_ud.get();
-
-		if (!m_downscaling_shader_source.empty())
-			m_downscaling_shader_ud = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_downscaling_shader_source);
-
-		return m_downscaling_shader_ud.get();
+		slot = std::make_unique<RendererOutputShader>(
+			GetGraphicPackOutputVertexSource(render_upside_down), m_downscaling_shader_source);
 	}
-	else
+	catch (...)
 	{
-		if (m_downscaling_shader)
-			return m_downscaling_shader.get();
-
-		if (!m_downscaling_shader_source.empty())
-			m_downscaling_shader = std::make_unique<RendererOutputShader>(RendererOutputShader::GetOpenGlVertexSource(render_upside_down), m_downscaling_shader_source);
-
-		return m_downscaling_shader.get();
+		cemuLog_log(LogType::Force, "GraphicPack2: failed to compile downscaling.glsl for '{}'; falling back to default shader", GetName());
+		m_downscaling_shader_source.clear();
+		return nullptr;
 	}
+	return slot.get();
 }
 
 

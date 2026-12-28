@@ -154,17 +154,33 @@ namespace Smash4Online::Detail
 		{
 			const bool rankedBlind = IsRankedOpponentBlind();
 			std::lock_guard lk(g_mtx);
+			const CssBo3TransitionDisplay pendingTransP2 = ResolveCssPendingTransitionDisplay(
+				g_pendingReenterStageSelectAfterCss,
+				g_pendingBo3NextGame,
+				g_postStrikeCharPick.active,
+				g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+					g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
+			if (g_pairedRematchState == PairedRematchState::ActiveOnCss && !g_pairedOpponentName.empty())
+				return g_pairedOpponentName;
+			if (g_charPickActive && (!g_charPickPeerName.empty() || (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked && rankedBlind)))
+			{
+				const bool cpRanked = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
+				return ResolveMaskedRankedPeerName(cpRanked, rankedBlind, g_charPickPeerName, "Opponent");
+			}
+			if (pendingTransP2 != CssBo3TransitionDisplay::None)
+			{
+				const bool transRanked = (g_activeSearchMode == BrawlOnlineCore::SearchMode::Ranked) ||
+					(g_postStrikeCharPick.active && g_postStrikeCharPick.handover.mode == BrawlOnlineCore::SearchMode::Ranked);
+				const std::string& rawOpp = !g_pairedOpponentName.empty() ? g_pairedOpponentName
+					: (!g_rankedOpponentName.empty() ? g_rankedOpponentName : g_charPickPeerName);
+				return ResolveMaskedRankedPeerName(transRanked, rankedBlind, rawOpp, "Opponent");
+			}
 			if (g_onlineCssLock)
 				return "Searching...";
 			if (g_inTwosPartyMode)
 				return "A: Enter Code";
 			if (g_activeSearchMode == BrawlOnlineCore::SearchMode::Twos)
 				return "2v2 Queue";
-			if (g_charPickActive && !g_charPickPeerName.empty())
-			{
-				const bool cpRanked = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
-				return ResolveMaskedRankedPeerName(cpRanked, rankedBlind, g_charPickPeerName, "Opponent");
-			}
 			if (g_directPeerConnected && !g_directOpponentName.empty())
 				return g_directOpponentName;
 			if (!g_rankedOpponentName.empty())
@@ -717,15 +733,25 @@ namespace Smash4Online::Detail
 			uint8_t cpPeerFid = 0xFF;
 			std::string cpPeerName;
 			int cpSecs = 0;
+			bool pendingReenterSss = false;
+			bool pendingBo3Next = false;
+			bool postStrikeActive = false;
+			int postStrikeWinSlot = -1;
+			int postStrikeMySlot = 0;
+			bool pendingPairedEntry = false;
+			std::string rankedOppCopy;
 			{
 				std::lock_guard lk(g_mtx);
 				inTwos = g_inTwosPartyMode;
 				directConn = g_directPeerConnected;
 				pairedRematch = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+				pendingPairedEntry = (g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+				                      g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
 				pairedActive = pairedRematch || g_pairedCssPeerActive;
 				pairedLocalReady = (pairedRematch && g_charPickMyLocked) || g_pairedCssLocalReady;
 				directOpp = g_directOpponentName;
 				pairedOpp = !g_pairedOpponentName.empty() ? g_pairedOpponentName : g_pairedCssOpponentName;
+				rankedOppCopy = g_rankedOpponentName;
 				directCode = g_activeConnectCode;
 				cpActive = g_charPickActive;
 				cpMyLock = g_charPickMyLocked;
@@ -735,6 +761,11 @@ namespace Smash4Online::Detail
 				cpWinSlot = g_charPickWinnerSlot;
 				cpPeerFid = g_charPickPeerFighter;
 				cpPeerName = g_charPickPeerName;
+				pendingReenterSss = g_pendingReenterStageSelectAfterCss;
+				pendingBo3Next = g_pendingBo3NextGame;
+				postStrikeActive = g_postStrikeCharPick.active;
+				postStrikeWinSlot = g_postStrikeCharPick.winnerSlot;
+				postStrikeMySlot = std::clamp(g_postStrikeCharPick.handover.localSlot, 0, 7);
 				if (cpActive && !pairedRematch)
 				{
 					cpSecs = ComputeCharPickSecondsLeft(std::chrono::steady_clock::now(), g_charPickDeadline);
@@ -745,6 +776,8 @@ namespace Smash4Online::Detail
 					g_cssLastCharPickSecRendered = -1;
 				}
 			}
+			const CssBo3TransitionDisplay pendingTrans = ResolveCssPendingTransitionDisplay(
+				pendingReenterSss, pendingBo3Next, postStrikeActive, pendingPairedEntry);
 			const bool rankedBlindNow = IsRankedOpponentBlind();
 			const std::string shownCpPeerName = ResolveMaskedRankedPeerName(
 				cpIsRanked, rankedBlindNow, cpPeerName, "opponent");
@@ -818,6 +851,23 @@ namespace Smash4Online::Detail
 				// Smash4OverlayUi renders the restrained BrawlOnline-style status strip cleanly at bottom-center.
 				bannerTxt.clear();
 				btn08Line2 = FormatCharPickHeaderLine2(cpMyLock, cpWinSlot, cpMySlot, cpPeerLock, cpSecs);
+			}
+			else if (pendingTrans == CssBo3TransitionDisplay::EnteringCharPick)
+			{
+				bannerTxt.clear();
+				btn08Line2 = FormatCharPickHeaderLine2(false, postStrikeWinSlot, postStrikeMySlot, false, kCharPickSeconds);
+			}
+			else if (pendingTrans == CssBo3TransitionDisplay::EnteringStageSelect)
+			{
+				bannerTxt.clear();
+				btn08Line2 = "Stage Select...";
+			}
+			else if (pendingTrans == CssBo3TransitionDisplay::EnteringPairedRematch)
+			{
+				const std::string oppLabel = !pairedOpp.empty() ? pairedOpp
+					: (!rankedOppCopy.empty() ? rankedOppCopy : std::string("Opponent"));
+				bannerTxt = "VS " + oppLabel + " - PRESS START";
+				btn08Line2 = "vs " + oppLabel;
 			}
 			else if (pairedActive && pairedLocalReady)
 			{
@@ -1139,6 +1189,130 @@ namespace Smash4Online::Detail
 			if (ShouldSyncLocalCursor0SelectedState(curState))
 				WriteBE32(stateObj + 0x14u, 9u);
 		}
+	}
+
+	// Mod-agnostic coin positioning (fixes #240 on 4xM shifted face_NNN tiles):
+	// Queries Smash 4's live PanelMgr::getFighterIconPos (0x028C0B44 -> r3=xBits, r4=yBits)
+	// populated from the mounted chara.lm and applies CssCoin::setPos (0x028A2CD0), matching
+	// retail 0x0204F618..0x0204F638 exactly.
+	static void SyncPlacedCoinPositionToFighterTile(
+		PoyoBridge::GuestHookContext& ctx,
+		int slotIdx,
+		uint8_t fighterId) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 4 || fighterId == 0xFFu)
+			return;
+		if (!g_hasPanelMgrGetFighterIconPos || !g_hasCssCoinSetPos)
+			return;
+		if (!memory_isAddressRangeAccessible(kVaPanelMgrPtr, 4u) ||
+		    !memory_isAddressRangeAccessible(kVaCssCursorManagerPtr, 4u))
+			return;
+		const uint32_t panelMgr = ReadBE32(kVaPanelMgrPtr);
+		const uint32_t cursorMgr = ReadBE32(kVaCssCursorManagerPtr);
+		if (panelMgr < 0x10000000u || cursorMgr < 0x10000000u ||
+		    !memory_isAddressRangeAccessible(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u, 4u))
+			return;
+		const uint32_t coin = ReadBE32(cursorMgr + 0x34u + static_cast<uint32_t>(slotIdx) * 4u);
+		if (coin < 0x10000000u || !memory_isAddressRangeAccessible(coin, 0x38u))
+			return;
+		const uint32_t posVa = VaCoinPosScratch();
+		if (posVa == 0u || !memory_isAddressRangeAccessible(posVa, 8u))
+			return;
+
+		const uint32_t savedR3 = ctx.gpr[3];
+		const uint32_t savedR4 = ctx.gpr[4];
+		const uint32_t iconArgs[2] = { panelMgr, static_cast<uint32_t>(fighterId) };
+		const auto posRes = PoyoBridge::CallGuestFull(ctx, kVaPanelMgrGetFighterIconPos, iconArgs, 2u, nullptr, 0u);
+		float fx = 0.0f;
+		float fy = 0.0f;
+		std::memcpy(&fx, &posRes.r3, sizeof(float));
+		std::memcpy(&fy, &posRes.r4, sizeof(float));
+		if (std::isfinite(fx) && std::isfinite(fy) && (std::fabs(fx) >= 0.5f || std::fabs(fy) >= 0.5f))
+		{
+			WriteU8(coin + 0x24u, 0u);
+			WriteBE32(posVa + 0u, posRes.r3);
+			WriteBE32(posVa + 4u, posRes.r4);
+			PoyoBridge::CallGuest(ctx, kVaCssCoinSetPos, coin, posVa);
+		}
+		ctx.gpr[3] = savedR3;
+		ctx.gpr[4] = savedR4;
+	}
+
+	static uint32_t ResolvePanelWinWidgetForSlot(
+		const std::array<uint32_t, 4>& winWidgets,
+		int slotIdx) noexcept
+	{
+		if (slotIdx < 0 || slotIdx >= 4)
+			return 0u;
+		for (uint32_t w : winWidgets)
+		{
+			if (w >= 0x10000000u && memory_isAddressRangeAccessible(w + 0x18u, 1u) &&
+			    ReadU8(w + 0x18u) == static_cast<uint8_t>(slotIdx))
+				return w;
+		}
+		return winWidgets[slotIdx];
+	}
+
+	static void SyncCssPanelWinStarsSlotNative(
+		PoyoBridge::GuestHookContext& ctx,
+		uint32_t winWidgetVa,
+		int slotIdx,
+		uint16_t wins,
+		uint16_t prevWins,
+		bool forceLabel = false) noexcept
+	{
+		if (winWidgetVa < 0x10000000u || !memory_isAddressRangeAccessible(winWidgetVa + 0x24u, 8u))
+			return;
+		const uint32_t clamped = ClampCssWinStarCount(wins);
+		PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, winWidgetVa + 0x24u, (clamped > 0u) ? 1u : 0u);
+		const uint32_t winLabelVa = VaWinLabelScratch();
+		if ((forceLabel || wins != prevWins) && g_hasLumenMcSetLabel && g_hasLumenMcGotoAndStop &&
+		    winLabelVa != 0u && memory_isAddressRangeAccessible(winLabelVa, 16u))
+		{
+			char* wdst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(winLabelVa));
+			std::memset(wdst, 0, 16u);
+			if (clamped > 0u)
+				std::snprintf(wdst, 16u, "win_%u", clamped);
+			else
+				std::snprintf(wdst, 16u, "off");
+			PoyoBridge::CallGuest(ctx, kVaLumenMcSetLabel, winWidgetVa + 0x24u, winLabelVa);
+			PoyoBridge::CallGuest(ctx, kVaLumenMcGotoAndStop, winWidgetVa + 0x24u);
+			WriteBE16(winWidgetVa + 0x28u, static_cast<uint16_t>(clamped));
+			if (slotIdx >= 0 && slotIdx < 4)
+			{
+				std::lock_guard lk(g_mtx);
+				g_panelLastWins[slotIdx] = wins;
+			}
+		}
+	}
+
+	PoyoBridge::GuestHookAction HookOnlineCssPanelWinRefresh(PoyoBridge::GuestHookContext& ctx, void*) noexcept
+	{
+		// PanelWidget6_win::ctor (0x028B83F8) allocates internally (called with r3 == 0), so
+		// HookPanelWinCtor never sees the live widget pointer. Capture the real PanelWidget6_win*
+		// on every PanelWidget6_win::refresh(r3=this) call so online Win Stars drive win_mc reliably.
+		const uint32_t w = ctx.gpr[3];
+		std::lock_guard lk(g_mtx);
+		if (w >= 0x10000000u && memory_isAddressRangeAccessible(w + 0x18u, 1u))
+		{
+			const uint8_t slotIdx = ReadU8(w + 0x18u);
+			if (slotIdx < 4u)
+			{
+				g_panelWinWidgets[slotIdx] = w;
+				if (g_panelWinCount <= slotIdx)
+					g_panelWinCount = static_cast<uint32_t>(slotIdx) + 1u;
+			}
+			else if (std::find(g_panelWinWidgets.begin(), g_panelWinWidgets.end(), w) == g_panelWinWidgets.end() &&
+			         g_panelWinCount < 4u)
+			{
+				g_panelWinWidgets[g_panelWinCount++] = w;
+			}
+		}
+		// Suppress native offline KO-star table across ALL Online CSS sessions (Rooms, Unranked,
+		// Direct, Ranked) so offline KO stars never bleed in and our win-star count stays authoritative.
+		if (g_onlineCssSession && g_onCssLive)
+			return PoyoBridge::GuestHookAction::Return;
+		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
 	static void DeactivateNonLocalRoomCursors(
@@ -1611,8 +1785,37 @@ namespace Smash4Online::Detail
 		ApplyOnlineCssRulesAndAutoJoin(true);
 		UpdateOnlineCssMsbtOverrides();
 
-		// Set native 4P Smash sound/mode tag at this + 964 (matching 0x02046A74)
-		WriteBE32(cssThis + 964u, 0x00370017u);
+		// Set exact retail Online announcer SE ID at cssThis + 0x3C4 (played by
+		// CharacterSelectSceneBase::onEnter 0x02049C2C -> SoundMgr::PlaySe 0x031272B4, 100% mod-agnostic).
+		{
+			BrawlOnlineCore::SearchMode annMode = BrawlOnlineCore::SearchMode::Unranked;
+			bool annInTwos = false;
+			bool annHasOptTeams = false;
+			BrawlOnlineCore::RoomTeamsMode annOptTeams = BrawlOnlineCore::RoomTeamsMode::Ffa;
+			uint8_t annRuleStyle = 1u;
+			{
+				std::lock_guard lk(g_mtx);
+				annMode = g_activeSearchMode;
+				annInTwos = g_inTwosPartyMode;
+				annHasOptTeams = g_roomOptHasTeams;
+				annOptTeams = g_roomOptTeamsMode;
+				if (inRoom)
+					annRuleStyle = g_roomRules.style;
+			}
+			if (!inRoom)
+				annRuleStyle = Effective1v1Rules().style;
+			bool annIsTeams = annInTwos || (annMode == BrawlOnlineCore::SearchMode::Twos) ||
+			                  (annMode == BrawlOnlineCore::SearchMode::Teams);
+			if (inRoom)
+			{
+				const auto rmAnn = GetEffectiveRoomSnapshot();
+				const auto activeTeamsAnn = (rmAnn.inRoom && !annHasOptTeams)
+					? rmAnn.teamsMode : (annHasOptTeams ? annOptTeams : rmAnn.teamsMode);
+				annIsTeams = (activeTeamsAnn != BrawlOnlineCore::RoomTeamsMode::Ffa);
+			}
+			const uint32_t annSeId = ResolveOnlineCssAnnouncerSeId(inRoom, annMode, annIsTeams, annRuleStyle);
+			WriteBE32(cssThis + 964u, annSeId);
+		}
 		// Unlock Mii Fighter portraits, roster tile, and picker on Online/Room CSS (matches 4glory-jit + css_plugin.cpp).
 		if (memory_isAddressRangeAccessible(cssThis + 0x169u, 1u))
 			WriteU8(cssThis + 0x169u, 1u);
@@ -2577,7 +2780,7 @@ namespace Smash4Online::Detail
 				if (wantTeams && localSlot < static_cast<int>(rm.slots.size()))
 					team = rm.slots[localSlot].team;
 				if (enforceTeamColors)
-					liveCid = PickTeamColorCostume(team, liveCid, CostumeCountForFighter(liveFid));
+					liveCid = PickTeamColorCostume(team, liveCid, ResolveFighterCostumeCount(liveFid));
 			}
 			WriteU8(sb + 0x18u + 0x02u, liveFid);
 			WriteU8(sb + 0x18u + 0x04u, liveCid);
@@ -2854,6 +3057,7 @@ namespace Smash4Online::Detail
 		bool coinPlaced = false;
 		bool cssLock = false;
 		bool roomReady = false;
+		bool passThroughSss = false;
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
@@ -2861,9 +3065,11 @@ namespace Smash4Online::Detail
 			coinPlaced = g_localCoinPlaced;
 			cssLock = g_onlineCssLock;
 			roomReady = g_roomLocalReady;
+			passThroughSss = g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
 		}
 		if (!isOnline)
 			return PoyoBridge::GuestHookAction::RunOriginal;
+		passThroughSss = passThroughSss || g_pendingEnterStageSelect.load(std::memory_order_acquire);
 		int roomSlot = 0;
 		bool localSittingOut = false;
 		if (inRoom)
@@ -2874,7 +3080,7 @@ namespace Smash4Online::Detail
 			                   (rm.slots[roomSlot].sittingOut || rm.slots[roomSlot].watching));
 		}
 		const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-			inRoom, roomSlot, localSittingOut, coinPlaced, cssLock, roomReady);
+			inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady);
 		{
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
@@ -2893,6 +3099,7 @@ namespace Smash4Online::Detail
 		bool coinPlaced = false;
 		bool cssLock = false;
 		bool roomReady = false;
+		bool passThroughSss = false;
 		{
 			std::lock_guard lk(g_mtx);
 			isOnline = g_onlineCssSession;
@@ -2900,9 +3107,11 @@ namespace Smash4Online::Detail
 			coinPlaced = g_localCoinPlaced;
 			cssLock = g_onlineCssLock;
 			roomReady = g_roomLocalReady;
+			passThroughSss = g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame;
 		}
 		if (isOnline)
 		{
+			passThroughSss = passThroughSss || g_pendingEnterStageSelect.load(std::memory_order_acquire);
 			int roomSlot = 0;
 			bool localSittingOut = false;
 			if (inRoom)
@@ -2913,7 +3122,7 @@ namespace Smash4Online::Detail
 				                   (rm.slots[roomSlot].sittingOut || rm.slots[roomSlot].watching));
 			}
 			const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-				inRoom, roomSlot, localSittingOut, coinPlaced, cssLock, roomReady);
+				inRoom, roomSlot, localSittingOut, coinPlaced, cssLock || passThroughSss, roomReady);
 			ctx.gpr[4] = wantBanner ? 1u : 0u;
 			std::lock_guard lk(g_mtx);
 			g_cssReadyBannerShown = wantBanner;
@@ -3117,9 +3326,17 @@ namespace Smash4Online::Detail
 					if (ShouldCommitRoomLocalSlotTransition(rmSlotProbe.inRoom, rmSlotProbe.localSlot, g_lastRoomLocalSlot, cssF))
 					{
 						oldLocalSlot = g_lastRoomLocalSlot;
+						const uint32_t sbProbeNew = kVaCssSelectionBlock + static_cast<uint32_t>(rmSlotProbe.localSlot) * kCssSlotStride;
+						const uint8_t probeKind = ReadU8(sbProbeNew + 0x18u + 0x06u);
+						const uint8_t probeFid = ReadU8(sbProbeNew + 0x18u + 0x02u);
+						const uint8_t probeHolder = ReadU8(sbProbeNew + 0x18u + 0x03u);
+						const uint8_t probeCid = ReadU8(sbProbeNew + 0x18u + 0x04u);
+						const uint8_t probeTeam = ReadU8(sbProbeNew + 0x18u + 0x05u);
+						const bool nativeAlreadyPlaced = ShouldSkipRedundantRoomLocalSlotTransition(
+							oldLocalSlot, rmSlotProbe.localSlot, probeKind == 2u, probeFid, probeHolder,
+							IsLocalCursorActiveForSlot(rmSlotProbe.localSlot));
 						g_lastRoomLocalSlot = rmSlotProbe.localSlot;
 						g_roomSlotTransitionFrame = cssF;
-						g_cssCoinEntrySnapPending = true;
 						g_restoredPickThisVisit = false;
 						g_restoredPortColorThisCssVisit.store(false, std::memory_order_release);
 						g_restoredNameTagThisCssVisit.store(false, std::memory_order_release);
@@ -3131,16 +3348,34 @@ namespace Smash4Online::Detail
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4)
 							g_lastCommittedPanel[oldLocalSlot] = {};
 						g_lastCommittedPanel[rmSlotProbe.localSlot] = {};
-						// Preserve exact fighter, costume, and Mii slot for both Host and Guest when
-						// returning from a completed Room match, while keeping cold Room join coin-in-hand.
 						const bool restoreRoomPostMatch = g_returningFromRoomMatch;
 						g_returningFromRoomMatch = false;
-						ResolveRoomSlotTransitionRememberedPick(
-							restoreRoomPostMatch, g_hasRememberedPick,
-							g_rememberedFighterId, g_rememberedCostumeId, g_rememberedMiiSlot,
-							hasRemPick, remFid, remCid, initMiiSlot);
-						transitioned = true;
+						if (nativeAlreadyPlaced)
+						{
+							g_cssCoinEntrySnapPending = false;
+							g_lastCommittedPanel[rmSlotProbe.localSlot] = { 2u, probeFid, probeCid, probeTeam, g_cssMockVersion };
+							transitioned = false;
+							hasRemPick = true;
+							remFid = probeFid;
+						}
+						else
+						{
+							g_cssCoinEntrySnapPending = true;
+							// Preserve exact fighter, costume, and Mii slot for both Host and Guest when
+							// returning from a completed Room match, while keeping cold Room join coin-in-hand.
+							ResolveRoomSlotTransitionRememberedPick(
+								restoreRoomPostMatch, g_hasRememberedPick,
+								g_rememberedFighterId, g_rememberedCostumeId, g_rememberedMiiSlot,
+								hasRemPick, remFid, remCid, initMiiSlot);
+							transitioned = true;
+						}
 					}
+				}
+				if (!transitioned && hasRemPick && remFid != 0xFFu)
+				{
+					// Native 0x0204F5A8 + 0x0204F80C already placed coin & home-panel hand; confirm
+					// exact live PanelMgr tile alignment (4xM shifted tiles) without touching cursor!
+					SyncPlacedCoinPositionToFighterTile(ctx, rmSlotProbe.localSlot, remFid);
 				}
 				if (transitioned)
 				{
@@ -3189,7 +3424,7 @@ namespace Smash4Online::Detail
 					const uint8_t initTeam = (wantTeamsTop && newSlot < static_cast<int>(rmSlotProbe.slots.size()))
 						? rmSlotProbe.slots[newSlot].team : 0u;
 					if (enforceTeamsTop && initFid != 0xFFu)
-						initCid = PickTeamColorCostume(initTeam, initCid, CostumeCountForFighter(initFid));
+						initCid = PickTeamColorCostume(initTeam, initCid, ResolveFighterCostumeCount(initFid));
 
 					cemuLog_log(LogType::Force, "[Smash4OnlineUI] Room localSlot transitioned {} -> {}",
 						oldLocalSlot, newSlot);
@@ -3278,14 +3513,21 @@ namespace Smash4Online::Detail
 									s0Kind, s0Fid, s0Cid);
 								s0Team = wantTeamsTop ? sl0.team : 0u;
 								if (enforceTeamsTop && s0Kind == 2u && s0Fid != 0xFFu)
-									s0Cid = PickTeamColorCostume(s0Team, s0Cid, CostumeCountForFighter(s0Fid));
+									s0Cid = PickTeamColorCostume(s0Team, s0Cid, ResolveFighterCostumeCount(s0Fid));
 							}
 							PrepareSlotEntry92(dst, 0, false, s0Kind, s0Fid, s0Cid, s0Team);
 							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, slotEntryVa);
+							if (s0Kind == 2u && s0Fid != 0xFFu)
+								SyncPlacedCoinPositionToFighterTile(ctx, 0, s0Fid);
 						}
 						g_inCommitSlotEntry = false;
 						if (!localHeldEmpty)
+						{
+							SyncPlacedCoinPositionToFighterTile(ctx, newSlot, initFid);
 							ApplyLocalCursorSelectedState(newSlot);
+							std::lock_guard lk(g_mtx);
+							g_cssCoinEntrySnapPending = false;
+						}
 						ctx.gpr[3] = savedR3;
 						ctx.gpr[4] = savedR4;
 					}
@@ -3490,6 +3732,8 @@ namespace Smash4Online::Detail
 				g_inCommitSlotEntry = false;
 				ctx.gpr[3] = savedR3;
 				ctx.gpr[4] = savedR4;
+				if (cFid != 0xFFu)
+					SyncPlacedCoinPositionToFighterTile(ctx, cSlot, cFid);
 				if (cSlot == localSlotIdx && cFid != 0xFFu)
 					ApplyLocalCursorSelectedState(localSlotIdx);
 				std::lock_guard lk(g_mtx);
@@ -3565,8 +3809,14 @@ namespace Smash4Online::Detail
 		}
 		const bool coinPlaced = (localSlotIdx >= 0 && !localSittingOut && kind0 == 2u && liveFid != 0xFFu && !coinHeld);
 
+		bool passThroughSssNow = g_pendingEnterStageSelect.load(std::memory_order_acquire);
+		{
+			std::lock_guard lk(g_mtx);
+			if (g_pendingReenterStageSelectAfterCss || g_pendingBo3NextGame)
+				passThroughSssNow = true;
+		}
 		const bool wantBanner = ShouldShowOnlineCssReadyBanner(
-			inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow, false);
+			inRoom, localSlotIdx, localSittingOut, coinPlaced, lockedNow || passThroughSssNow, false);
 		bool needBannerSync = false;
 		std::vector<BoundLumenText> textsToFlush;
 		bool restoreCustomMiiInGuestNow = false;
@@ -3576,6 +3826,8 @@ namespace Smash4Online::Detail
 			g_localCoinPlaced = coinPlaced;
 			g_localLiveFighterId = liveFid;
 			g_localLiveCostumeId = liveCid;
+			if (coinPlaced)
+				g_cssCoinEntrySnapPending = false;
 			if (coinPlaced && sb0 != 0u)
 			{
 				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb0 + 0x18u + 0x40u, 4u))
@@ -3595,7 +3847,7 @@ namespace Smash4Online::Detail
 				g_rememberedCostumeId = liveCid;
 				g_rememberedMiiSlot = resolvedRemMiiSlot;
 			}
-			if (wantBanner != g_cssReadyBannerShown && cssF >= 20u)
+			if (ShouldSyncCssReadyBannerNow(wantBanner, g_cssReadyBannerShown, cssF))
 			{
 				g_cssReadyBannerShown = wantBanner;
 				needBannerSync = true;
@@ -3767,7 +4019,7 @@ namespace Smash4Online::Detail
 				if (slotIdx < 0 || slotIdx >= 4)
 					return;
 				if (enforceTeamColors && kind == 2u && fid != 0xFFu)
-					cid = PickTeamColorCostume(team, cid, CostumeCountForFighter(fid));
+					cid = PickTeamColorCostume(team, cid, ResolveFighterCostumeCount(fid));
 				{
 					std::lock_guard lk(g_mtx);
 					g_panelPortraits[slotIdx] = (kind == 2u) ? fid : 0xFFu;
@@ -3794,6 +4046,8 @@ namespace Smash4Online::Detail
 					g_inCommitSlotEntry = false;
 					ctx.gpr[3] = savedR3;
 					ctx.gpr[4] = savedR4;
+					if (kind == 2u && fid != 0xFFu)
+						SyncPlacedCoinPositionToFighterTile(ctx, slotIdx, fid);
 				}
 				else
 				{
@@ -3834,7 +4088,7 @@ namespace Smash4Online::Detail
 							WriteU8(sb0 + 0x18u + 0x05u, t);
 							if (enforceTeamColors && liveFid != 0xFFu)
 							{
-								const uint8_t teamCid = PickTeamColorCostume(t, liveCid, CostumeCountForFighter(liveFid));
+								const uint8_t teamCid = PickTeamColorCostume(t, liveCid, ResolveFighterCostumeCount(liveFid));
 								if (teamCid != liveCid)
 								{
 									liveCid = teamCid;
@@ -4018,6 +4272,7 @@ namespace Smash4Online::Detail
 				uint8_t prevHideMask = 0xFFu;
 				uint8_t prevWinMask = 0xFFu;
 				uint8_t prevClosedMask = 0xFFu;
+				std::array<uint16_t, 4> roomEffWins{};
 				{
 					std::lock_guard lk(g_mtx);
 					nothingWidgets = g_panelNothingCtrWidgets;
@@ -4027,6 +4282,25 @@ namespace Smash4Online::Detail
 					prevHideMask = g_cssLastPanelHidePromptMask;
 					prevWinMask = g_cssLastPanelWinVisMask;
 					prevClosedMask = g_cssLastPanelClosedMask;
+					if (room.inRoom && room.code != g_roomLocalSessionWinsCode)
+					{
+						g_roomLocalSessionWins.fill(0u);
+						g_roomLocalSessionWinNames.fill({});
+						g_roomLocalSessionWinsCode = room.code;
+					}
+					for (int s = 0; s < 4; ++s)
+					{
+						const bool occS = (s < static_cast<int>(room.slots.size()) && room.slots[s].occupied);
+						const std::string occName = occS ? room.slots[s].name : std::string{};
+						if (!occS || occName != g_roomLocalSessionWinNames[s])
+						{
+							g_roomLocalSessionWins[s] = 0u;
+							g_roomLocalSessionWinNames[s] = occName;
+						}
+						roomEffWins[s] = occS
+							? std::max<uint16_t>(room.slots[s].wins, g_roomLocalSessionWins[s])
+							: 0u;
+					}
 				}
 				const bool settlePass = (cssF == 1u || cssF == 20u || cssF == 45u || mockVer != lastMockVer);
 				uint8_t curOccMask = 0u;
@@ -4041,7 +4315,7 @@ namespace Smash4Online::Detail
 					if (occ) curOccMask |= static_cast<uint8_t>(1u << slotIdx);
 					if (isClosed) curClosedMask |= static_cast<uint8_t>(1u << slotIdx);
 					if (ShouldHidePanelPrompt(slotIdx, true)) curHideMask |= static_cast<uint8_t>(1u << slotIdx);
-					const uint16_t wins = (occ ? room.slots[slotIdx].wins : 0u);
+					const uint16_t wins = roomEffWins[slotIdx];
 					if (wins > 0u) curWinMask |= static_cast<uint8_t>(1u << slotIdx);
 					if (wins != lastWins[slotIdx]) anyWinChanged = true;
 				}
@@ -4056,7 +4330,7 @@ namespace Smash4Online::Detail
 						const bool occ = (curOccMask & bit) != 0u;
 						const bool isClosed = (curClosedMask & bit) != 0u;
 						const bool hidePrompt = (curHideMask & bit) != 0u;
-						const uint16_t wins = (occ ? room.slots[slotIdx].wins : 0u);
+						const uint16_t wins = roomEffWins[slotIdx];
 
 						if ((ShouldRefreshRoomPanelSlot(settlePass, prevOccMask, curOccMask, slotIdx) ||
 						     ShouldRefreshRoomPanelSlot(settlePass, prevClosedMask, curClosedMask, slotIdx)) &&
@@ -4074,29 +4348,11 @@ namespace Smash4Online::Detail
 						{
 							SetPanelNothingCtrVisibleNative(ctx, nothingWidgets[slotIdx], !hidePrompt);
 						}
+						const uint32_t winWidget = ResolvePanelWinWidgetForSlot(winWidgets, slotIdx);
 						if ((ShouldRefreshRoomPanelSlot(settlePass, prevWinMask, curWinMask, slotIdx) || wins != lastWins[slotIdx]) &&
-						    winWidgets[slotIdx] >= 0x10000000u && memory_isAddressRangeAccessible(winWidgets[slotIdx] + 0x24u, 8u))
+						    winWidget >= 0x10000000u)
 						{
-							PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, winWidgets[slotIdx] + 0x24u, (wins > 0u) ? 1u : 0u);
-							const uint32_t winLabelVa = VaWinLabelScratch();
-							if (wins > 0u && wins != lastWins[slotIdx] &&
-							    g_hasLumenMcSetLabel && g_hasLumenMcGotoAndStop &&
-							    winLabelVa != 0u && memory_isAddressRangeAccessible(winLabelVa, 16u))
-							{
-								const uint32_t clamped = std::clamp<uint32_t>(wins, 1u, 9u);
-								char* wdst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(winLabelVa));
-								std::memset(wdst, 0, 16u);
-								std::snprintf(wdst, 16u, "win_%u", clamped);
-								PoyoBridge::CallGuest(ctx, kVaLumenMcSetLabel, winWidgets[slotIdx] + 0x24u, winLabelVa);
-								PoyoBridge::CallGuest(ctx, kVaLumenMcGotoAndStop, winWidgets[slotIdx] + 0x24u);
-								std::lock_guard lk(g_mtx);
-								g_panelLastWins[slotIdx] = wins;
-							}
-							else if (wins == 0u && lastWins[slotIdx] != 0u)
-							{
-								std::lock_guard lk(g_mtx);
-								g_panelLastWins[slotIdx] = 0u;
-							}
+							SyncCssPanelWinStarsSlotNative(ctx, winWidget, slotIdx, wins, lastWins[slotIdx], settlePass);
 						}
 					}
 					ctx.gpr[3] = sr3;
@@ -4247,6 +4503,8 @@ namespace Smash4Online::Detail
 						g_inCommitSlotEntry = false;
 						ctx.gpr[3] = savedR3;
 						ctx.gpr[4] = savedR4;
+						if (wantKind == 2u && pairedFid != 0xFFu)
+							SyncPlacedCoinPositionToFighterTile(ctx, 1, pairedFid);
 					}
 					else
 					{
@@ -4333,7 +4591,7 @@ namespace Smash4Online::Detail
 				g_cssLastTeamModeApplied = isTwosLive ? 1 : 0;
 				g_cssLastRulesSyncSig = curNonRoomRulesSig;
 			}
-			if (cssF >= 20u && g_hasLumenMcSetVisible)
+			if (cssF >= 1u && g_hasLumenMcSetVisible)
 			{
 				const bool hideP2 = ShouldHidePanelPrompt(1, false);
 				const int8_t hideP2Val = hideP2 ? 1 : 0;
@@ -4342,7 +4600,7 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					prevHideP2 = g_cssLast1v1HideP2;
 				}
-				if (cssF == 20u || cssF == 45u || hideP2Val != prevHideP2)
+				if (IsCssIntroSettleCheckpoint(cssF) || hideP2Val != prevHideP2)
 				{
 					const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
 					if (hideP2)
@@ -4390,19 +4648,101 @@ namespace Smash4Online::Detail
 					}
 				}
 			}
-			if (cssF >= 20u && panelDoc >= 0x10000000u && memory_isAddressRangeAccessible(panelDoc, 16))
+			// 0.3.21 CSS Win Stars for 1v1 Unranked / Direct / Ranked: drive native win_mc per panel
+			// with current pairing games won (Panel 0 = local player, Panel 1 = opponent; 0 when unpaired).
+			if (cssF >= 1u && g_hasLumenMcSetVisible)
 			{
+				std::array<uint32_t, 4> winWidgets{};
+				std::array<uint16_t, 4> lastWins{};
+				uint8_t prevWinMask = 0xFFu;
+				bool pairedOrSetActive = false;
+				int localMatchSlot = 0;
+				uint16_t sw0 = 0u;
+				uint16_t sw1 = 0u;
+				{
+					std::lock_guard lk(g_mtx);
+					winWidgets = g_panelWinWidgets;
+					lastWins = g_panelLastWins;
+					prevWinMask = g_cssLastPanelWinVisMask;
+					const bool pendingTrans1v1 =
+						(ResolveCssPendingTransitionDisplay(
+							g_pendingReenterStageSelectAfterCss,
+							g_pendingBo3NextGame,
+							g_postStrikeCharPick.active,
+							g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+								g_pairedRematchState == PairedRematchState::StayAfterGameEnd) != CssBo3TransitionDisplay::None);
+					pairedOrSetActive = pairedNow || cpActiveNow || g_pairedCssPeerActive ||
+					                    g_directPeerConnected || pendingTrans1v1;
+					if (g_charPickActive)
+						localMatchSlot = std::clamp(g_charPickHandover.localSlot, 0, 1);
+					else if (g_postStrikeCharPick.active)
+						localMatchSlot = std::clamp(g_postStrikeCharPick.handover.localSlot, 0, 1);
+					else if (g_hasActiveHandover)
+						localMatchSlot = std::clamp(g_activeHandover.localSlot, 0, 1);
+					sw0 = g_setWins[0];
+					sw1 = g_setWins[1];
+				}
+				std::array<uint16_t, 2> panelWins{};
+				Compute1v1CssWinStars(pairedOrSetActive, localMatchSlot, sw0, sw1, panelWins[0], panelWins[1]);
+				uint8_t curWinMask = 0u;
+				if (panelWins[0] > 0u) curWinMask |= 0x01u;
+				if (panelWins[1] > 0u) curWinMask |= 0x02u;
+				const bool anyWinChanged = (panelWins[0] != lastWins[0]) || (panelWins[1] != lastWins[1]);
+				const bool winSettlePass = IsCssIntroSettleCheckpoint(cssF);
+				if (winSettlePass || curWinMask != prevWinMask || anyWinChanged)
+				{
+					const uint32_t sr3 = ctx.gpr[3], sr4 = ctx.gpr[4], sr5 = ctx.gpr[5], sr6 = ctx.gpr[6];
+					bool allReady = true;
+					for (int s = 0; s < 2; ++s)
+					{
+						const uint32_t winWidget = ResolvePanelWinWidgetForSlot(winWidgets, s);
+						if (winWidget < 0x10000000u)
+						{
+							allReady = false;
+							continue;
+						}
+						if (winSettlePass || curWinMask != prevWinMask || panelWins[s] != lastWins[s])
+							SyncCssPanelWinStarsSlotNative(ctx, winWidget, s, panelWins[s], lastWins[s], winSettlePass);
+					}
+					ctx.gpr[3] = sr3;
+					ctx.gpr[4] = sr4;
+					ctx.gpr[5] = sr5;
+					ctx.gpr[6] = sr6;
+					if (allReady)
+					{
+						std::lock_guard lk(g_mtx);
+						g_cssLastPanelWinVisMask = curWinMask;
+					}
+				}
+			}
+			if (cssF >= 1u && panelDoc >= 0x10000000u && memory_isAddressRangeAccessible(panelDoc, 16))
+			{
+				const bool panelSettleFrame = IsCssIntroSettleCheckpoint(cssF);
 				std::string wantP1 = BuildNonRoomPanelDisplayName(0);
 				std::string wantP2 = "1v1 Opponent";
 				const bool rankedBlindCss = IsRankedOpponentBlind();
 				{
 					std::lock_guard lk(g_mtx);
+					const CssBo3TransitionDisplay pendingTransP2 = ResolveCssPendingTransitionDisplay(
+						g_pendingReenterStageSelectAfterCss,
+						g_pendingBo3NextGame,
+						g_postStrikeCharPick.active,
+						g_pairedRematchState == PairedRematchState::PendingCssEntry ||
+							g_pairedRematchState == PairedRematchState::StayAfterGameEnd);
 					if (g_pairedRematchState == PairedRematchState::ActiveOnCss && !g_pairedOpponentName.empty())
 						wantP2 = g_pairedOpponentName;
 					else if (g_charPickActive && (!g_charPickPeerName.empty() || (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked && rankedBlindCss)))
 					{
 						const bool cpRanked = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
 						wantP2 = ResolveMaskedRankedPeerName(cpRanked, rankedBlindCss, g_charPickPeerName, "Opponent");
+					}
+					else if (pendingTransP2 != CssBo3TransitionDisplay::None)
+					{
+						const bool transRanked = (g_activeSearchMode == BrawlOnlineCore::SearchMode::Ranked) ||
+							(g_postStrikeCharPick.active && g_postStrikeCharPick.handover.mode == BrawlOnlineCore::SearchMode::Ranked);
+						const std::string& rawOpp = !g_pairedOpponentName.empty() ? g_pairedOpponentName
+							: (!g_rankedOpponentName.empty() ? g_rankedOpponentName : g_charPickPeerName);
+						wantP2 = ResolveMaskedRankedPeerName(transRanked, rankedBlindCss, rawOpp, "Opponent");
 					}
 					else if (g_onlineCssLock)
 						wantP2 = "Searching...";
@@ -4419,12 +4759,12 @@ namespace Smash4Online::Detail
 				bool changed1 = false;
 				{
 					std::lock_guard lk(g_mtx);
-					if (g_panelTexts[0] != wantP1)
+					if (g_panelTexts[0] != wantP1 || panelSettleFrame)
 					{
 						g_panelTexts[0] = wantP1;
 						changed0 = true;
 					}
-					if (g_panelTexts[1] != wantP2)
+					if (g_panelTexts[1] != wantP2 || panelSettleFrame)
 					{
 						g_panelTexts[1] = wantP2;
 						changed1 = true;

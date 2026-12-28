@@ -7,6 +7,7 @@
 #include "Cafe/Online/ForGlory/OnlineHygiene.h"
 #include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
 #include "Cafe/Online/Smash4/Smash4Addresses.h"
+#include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #include "Cafe/Online/Smash4/Smash4CssChromePlan.h"
 #include "Cafe/Online/Smash4/Smash4Online.h"
 #include "gui/interface/EscHotkeyGuard.h"
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -376,8 +378,11 @@ namespace
 		Hygiene::ResolveHandicapFromNativeRuleRow(/*raw=*/1u, /*prev=*/30u, /*fallback=*/80u, hc, maxPct, ruleByte);
 		CHECK(hc && maxPct == 30u && ruleByte == 2u, "Preserves existing room handicapMaxPercent when turning/keeping Handicap ON");
 
+		Hygiene::ResolveHandicapFromNativeRuleRow(/*raw=*/2u, /*prev=*/350u, /*fallback=*/80u, hc, maxPct, ruleByte);
+		CHECK(hc && maxPct == 300u && ruleByte == 2u, "Clamps runaway handicap cap cleanly to 300% (#260)");
+
 		Hygiene::ResolveHandicapFromNativeRuleRow(/*raw=*/2u, /*prev=*/300u, /*fallback=*/80u, hc, maxPct, ruleByte);
-		CHECK(hc && maxPct == 80u && ruleByte == 2u, "Clamps runaway handicap cap cleanly to 80%");
+		CHECK(hc && maxPct == 300u && ruleByte == 2u, "Preserves 300% 4xM handicap cap cleanly (#260)");
 
 		Hygiene::ResolveHandicapFromNativeRuleRow(/*raw=*/0u, /*prev=*/80u, /*fallback=*/80u, hc, maxPct, ruleByte);
 		CHECK(!hc && maxPct == 0u && ruleByte == 0u, "Disabling Handicap sets handicap=false and +0x03 == 0");
@@ -395,23 +400,23 @@ namespace
 			BrawlOnlineCore::SearchMode::Twos, /*inRoom=*/false, /*modOrRulesetEnabled=*/true, 30u);
 		CHECK(qTwos.handicapMode == 0u && qTwos.maxHandicapPct == 0u, "Twos queue enforces 0% handicap cap");
 
-		const auto direct30 = Smash4Online::ResolveEffectiveHandicapPolicy(
-			BrawlOnlineCore::SearchMode::Direct, /*inRoom=*/false, /*modOrRulesetEnabled=*/true, 80u);
-		CHECK(direct30.handicapMode == 2u && direct30.maxHandicapPct == 30u,
-			"Direct caps 4xM handicap at 30% (blocks >=40% Turbo Mode)");
+		const auto direct300 = Smash4Online::ResolveEffectiveHandicapPolicy(
+			BrawlOnlineCore::SearchMode::Direct, /*inRoom=*/false, /*modOrRulesetEnabled=*/true, 300u);
+		CHECK(direct300.handicapMode == 2u && direct300.maxHandicapPct == 300u,
+			"Direct supports 4xM handicap up to 300% (#260)");
 
 		const auto direct20 = Smash4Online::ResolveEffectiveHandicapPolicy(
 			BrawlOnlineCore::SearchMode::Direct, /*inRoom=*/false, /*modOrRulesetEnabled=*/true, 20u);
 		CHECK(direct20.handicapMode == 2u && direct20.maxHandicapPct == 20u,
-			"Direct honors <=30% discrete option cleanly");
+			"Direct honors <=300% discrete option cleanly");
 
-		const auto room80 = Smash4Online::ResolveEffectiveHandicapPolicy(
-			BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, 80u);
-		CHECK(room80.handicapMode == 2u && room80.maxHandicapPct == 80u,
-			"Rooms allow up to 80% (Turbo Mode)");
+		const auto room300 = Smash4Online::ResolveEffectiveHandicapPolicy(
+			BrawlOnlineCore::SearchMode::Teams, /*inRoom=*/true, /*modOrRulesetEnabled=*/true, 300u);
+		CHECK(room300.handicapMode == 2u && room300.maxHandicapPct == 300u,
+			"Rooms allow up to 300% (#260)");
 
 		const auto directDisabled = Smash4Online::ResolveEffectiveHandicapPolicy(
-			BrawlOnlineCore::SearchMode::Direct, /*inRoom=*/false, /*modOrRulesetEnabled=*/false, 30u);
+			BrawlOnlineCore::SearchMode::Direct, /*inRoom=*/false, /*modOrRulesetEnabled=*/false, 300u);
 		CHECK(directDisabled.handicapMode == 0u && directDisabled.maxHandicapPct == 0u,
 			"Vanilla / disabled mod keeps Direct handicap OFF");
 	}
@@ -2110,10 +2115,61 @@ namespace
 			CHECK(FormatRankedCharPickStatusStrip(0, 1, false, true, 200u, "????", 45) ==
 				"Counterpick - ???? picked Random (45s)", "G2 Loser counterpick Random (200u) + blind strip");
 
-			const float cssChatOff1080 = ComputeCssChatTopOffsetPx(1080.0f);
-			CHECK(cssChatOff1080 >= 96.0f && cssChatOff1080 <= 112.0f,
-				"Collapsed > Chat (T) on 1080p CSS clears top-left circular B Go Back icon");
+			const float cssChatOff1080 = ComputeCssChatTopOffsetPx(1080.0f, /*compact4xmCss=*/false);
+			CHECK(cssChatOff1080 >= 320.0f && cssChatOff1080 <= 340.0f,
+				"Collapsed > Chat (T) on 1080p Vanilla CSS sits cleanly in open sky left of Row 3 (clear of Back/Mario/Link)");
+			const float cssChatOff720 = ComputeCssChatTopOffsetPx(720.0f, /*compact4xmCss=*/false);
+			CHECK(cssChatOff720 >= 216.0f && cssChatOff720 <= 228.0f,
+				"Collapsed > Chat (T) on 720p Vanilla CSS sits cleanly in open sky left of Row 3");
+			const float cssChatOff4xm1080 = ComputeCssChatTopOffsetPx(1080.0f, /*compact4xmCss=*/true);
+			CHECK(cssChatOff4xm1080 >= 90.0f && cssChatOff4xm1080 <= 106.0f,
+				"Collapsed > Chat (T) on 1080p 4xM CSS clears back arrow and stays strictly above Row 1");
 			CHECK(ComputeCssChatTopOffsetPx(0.0f) == 0.0f, "Zero viewport height gives zero CSS chat offset");
+
+			// Ranked SSS cursor reticle gate: drawer hides ALL cursors; Ranked hides idle non-turn cursors;
+			// Direct/Room free-pick keeps both local and remote cursors visible.
+			CHECK(!ShouldRenderSssCursorReticle(/*drawerOpen=*/true, true, true, true),
+				"Open Fold-Out Drawer suppresses local cursor reticle");
+			CHECK(!ShouldRenderSssCursorReticle(/*drawerOpen=*/true, true, false, true),
+				"Open Fold-Out Drawer suppresses remote cursor reticle");
+			CHECK(ShouldRenderSssCursorReticle(/*drawerOpen=*/false, /*rankedModal=*/true, true, /*isActiveTurn=*/true),
+				"Ranked SSS shows acting local cursor reticle");
+			CHECK(!ShouldRenderSssCursorReticle(/*drawerOpen=*/false, /*rankedModal=*/true, false, /*isActiveTurn=*/false),
+				"Ranked SSS hides idle non-turn opponent cursor so it never overlaps mDSR/BANNED tiles");
+			CHECK(ShouldRenderSssCursorReticle(/*drawerOpen=*/false, /*rankedModal=*/true, false, /*isActiveTurn=*/true),
+				"Ranked SSS shows opponent cursor during opponent turn");
+			CHECK(ShouldRenderSssCursorReticle(/*drawerOpen=*/false, /*rankedModal=*/false, false, /*isActiveTurn=*/false),
+				"Direct/Room free-pick SSS shows remote cursor freely");
+
+			// READY TO FIGHT! immediate Frame 1 suppression when unwanted (no 20-frame / 333ms flash).
+			CHECK(ShouldSyncCssReadyBannerNow(/*wantBanner=*/false, /*bannerShownNow=*/true, /*cssFrame=*/1u),
+				"Unwanted READY TO FIGHT! banner is hidden immediately on Frame 1");
+			CHECK(ShouldSyncCssReadyBannerNow(/*wantBanner=*/false, /*bannerShownNow=*/false, /*cssFrame=*/1u),
+				"Frame 1 enforces banner hidden even if local flag was already false");
+			CHECK(!ShouldSyncCssReadyBannerNow(/*wantBanner=*/true, /*bannerShownNow=*/false, /*cssFrame=*/10u),
+				"Showing READY TO FIGHT! still waits for CSS intro settle (frame 20+)");
+			CHECK(ShouldSyncCssReadyBannerNow(/*wantBanner=*/true, /*bannerShownNow=*/false, /*cssFrame=*/20u),
+				"Showing READY TO FIGHT! fires cleanly at frame 20");
+
+			// Bo3 automated CSS -> StageSelectScene pass-through curtain suppresses orphan P1 coin & CSS flash
+			// across the full transition (including after g_pendingEnterStageSelect.exchange(false) while
+			// g_inOnlineStageStrike is already true and CSS is still fading out).
+			CHECK(ShouldShowBo3SssPassThroughCurtain(State::LocalCssIdle, true, false, false, false, true, false, false),
+				"Bo3 pass-through curtain covers CSS while pendingReenterStageSelectAfterCss is active");
+			CHECK(ShouldShowBo3SssPassThroughCurtain(State::StageStriking, false, true, true, false, true, false, false),
+				"Bo3 pass-through curtain holds until StageSelectScene mounts (sssSceneMounted=false)");
+			CHECK(ShouldShowBo3SssPassThroughCurtain(State::StageStriking, false, false, true, false, true, false, false),
+				"Bo3 pass-through curtain STILL holds after pendingEnterSss.exchange(false) while inOnlineSss=true and CSS fading out");
+			CHECK(ShouldShowBo3SssPassThroughCurtain(State::StageStriking, false, false, true, true, true, false, false),
+				"Bo3 pass-through curtain holds across the final frames while onCssLive is still true");
+			CHECK(!ShouldShowBo3SssPassThroughCurtain(State::StageStriking, false, false, true, true, false, false, false),
+				"Bo3 pass-through curtain drops immediately once StageSelectScene is mounted and CSS has exited");
+			CHECK(!ShouldShowBo3SssPassThroughCurtain(State::InMatchRollback, true, false, false, false, false, false, false),
+				"Bo3 pass-through curtain NEVER obscures live in-match GAME! slow-mo");
+			CHECK(!ShouldShowBo3SssPassThroughCurtain(State::LocalCssIdle, true, false, false, false, true, true, false),
+				"Bo3 pass-through curtain NEVER obscures interactive Game 2+ CharPick CSS");
+			CHECK(!ShouldShowBo3SssPassThroughCurtain(State::LocalCssIdle, false, false, false, false, true, false, true),
+				"Bo3 pass-through curtain NEVER obscures interactive StayPaired rematch CSS");
 		}
 
 		// 6. Random Fighter '?' Preservation Before Stage Strike (both 0u and 200u)
@@ -2421,6 +2477,470 @@ namespace
 				"Non-ranked Stage Select broadcasts local cursor normally");
 		}
 	}
+
+	// =========================================================================
+	// Suite 20: 0.3.21 Native Local Smash CSS Parity, Room Rules Sync Toast,
+	// Bug #251 L/R Costume Cycle Guard, CSS Win Stars & Retail Announcer SEs
+	// =========================================================================
+	void TestSuite20_V0321NativeCssParityStarsAnnouncerAndRoomToast()
+	{
+		using namespace Smash4Online;
+		using namespace Smash4Online::Addresses;
+
+		// 1. Native Local Smash CSS post-match retention & redundant Room transition skip
+		{
+			CHECK(ShouldPreserveNativeLocalCssPickOnMatchReturn(/*isOnlineCss=*/true, /*remFid=*/4u),
+				"Online post-match CSS return preserves remembered fighter natively");
+			CHECK(!ShouldPreserveNativeLocalCssPickOnMatchReturn(/*isOnlineCss=*/true, /*remFid=*/0xFFu),
+				"No remembered fighter does not fabricate a pick");
+			CHECK(!ShouldPreserveNativeLocalCssPickOnMatchReturn(/*isOnlineCss=*/false, /*remFid=*/4u),
+				"Offline CSS never routes through online post-match retention");
+
+			CHECK(ShouldSkipRedundantRoomLocalSlotTransition(-1, 0, true, 10u, 0xFFu, true),
+				"Skips redundant cssF==22 Room slot transition when native 0x0204F5A8/0x0204F80C already placed coin");
+			CHECK(!ShouldSkipRedundantRoomLocalSlotTransition(-1, 0, true, 10u, 0u, true),
+				"Does not skip when coin is held in hand");
+			CHECK(!ShouldSkipRedundantRoomLocalSlotTransition(-1, 0, true, 0xFFu, 0xFFu, true),
+				"Does not skip when no fighter is selected");
+			CHECK(!ShouldSkipRedundantRoomLocalSlotTransition(-1, 1, true, 10u, 0xFFu, false),
+				"Does not skip when local cursor is inactive (Guest must still bind cursors[1])");
+			CHECK(!ShouldSkipRedundantRoomLocalSlotTransition(1, 0, true, 10u, 0xFFu, true),
+				"Does not skip real slot migration (e.g. Host promotion 1 -> 0)");
+
+			// Verified USA v304 PanelMgr + CssCoin + MenuCtrl VAs for #240 & double-SFX fixes
+			CHECK(kVaPanelMgrPtr == 0x102F718Cu, "PanelMgr global pointer VA pinned");
+			CHECK(kVaPanelMgrGetFighterIconPos == 0x028C0B44u, "PanelMgr::getFighterIconPos VA pinned");
+			CHECK(kVaCssCoinSetPos == 0x028A2CD0u, "CssCoin::setPos VA pinned");
+			CHECK(kVaMenuCtrlDecide == 0x0299EAECu, "MenuCtrl::decideSelectedButton VA pinned");
+		}
+
+		// 2. Retail two-branch B-deselect on locked Online CSS
+		{
+			CHECK(ShouldPassLockedCssBPressToNativeUnselect(
+			          /*inActiveTransition=*/false, /*canUnready=*/true, /*coinPlaced=*/true, /*edgePressB=*/true),
+				"Locked Room/Searching/Rematch B press passes through to native 0x02052700 -> 0x0204CD6C -> 0x0289D93C");
+			CHECK(!ShouldPassLockedCssBPressToNativeUnselect(
+			          /*inActiveTransition=*/false, /*canUnready=*/false, /*coinPlaced=*/true, /*edgePressB=*/true),
+				"Ranked Bo3 locked pick (canUnready=false) NEVER passes B to unselect");
+			CHECK(!ShouldPassLockedCssBPressToNativeUnselect(
+			          /*inActiveTransition=*/true, /*canUnready=*/true, /*coinPlaced=*/true, /*edgePressB=*/true),
+				"Active match/SSS transition NEVER passes B to unselect");
+			CHECK(!ShouldPassLockedCssBPressToNativeUnselect(
+			          /*inActiveTransition=*/false, /*canUnready=*/true, /*coinPlaced=*/false, /*edgePressB=*/true),
+				"Without a placed coin, B does not pass through as coin unselect");
+			CHECK(!ShouldPassLockedCssBPressToNativeUnselect(
+			          /*inActiveTransition=*/false, /*canUnready=*/true, /*coinPlaced=*/true, /*edgePressB=*/false),
+				"Held/non-edge B does not trigger locked B unselect");
+		}
+
+		// 3. Ranked Bo3 & Paired Rematch transient idle "Press START" flash elimination
+		{
+			CHECK(ResolveCssPendingTransitionDisplay(true, false, false, false) ==
+			          CssBo3TransitionDisplay::EnteringStageSelect,
+				"G1 -> G2 SSS pending reenter suppresses idle Press START flash");
+			CHECK(ResolveCssPendingTransitionDisplay(false, true, false, false) ==
+			          CssBo3TransitionDisplay::EnteringStageSelect,
+				"Pending Bo3 next game suppresses idle Press START flash");
+			CHECK(ResolveCssPendingTransitionDisplay(true, true, true, false) ==
+			          CssBo3TransitionDisplay::EnteringCharPick,
+				"G2 SSS -> G2 CSS post-strike CharPick takes precedence over SSS transition");
+			CHECK(ResolveCssPendingTransitionDisplay(false, false, false, true) ==
+			          CssBo3TransitionDisplay::EnteringPairedRematch,
+				"Stay-paired Unranked/Direct return suppresses idle Press START TO SEARCH flash");
+			CHECK(ResolveCssPendingTransitionDisplay(false, false, false, false) ==
+			          CssBo3TransitionDisplay::None,
+				"True idle unpaired CSS displays idle prompt");
+		}
+
+		// 4. Spurious "Host changed the rules" Room toast (Blueprint Sec 3.2 full 5-step trace)
+		{
+			const std::string sigEmptyPool = "1:1:2:6:10:1:0:0:0:0:1:0:0:0:0:0,0,0|0:loser-picks:0:0:0|||";
+			const std::string sigFromS4rm  = "1:1:2:6:10:1:0:0:0:0:1:0:0:0:0:0,0,0|0:loser-picks:1:1:0|1,2,20,29,30,|48,|1,2,1,";
+			const std::string sigHostEdit  = "1:1:3:6:10:1:0:0:0:0:1:0:0:0:0:0,0,0|0:loser-picks:1:1:0|1,2,20,29,30,|48,|1,2,1,";
+
+			// Step 1: Guest cold join -> onSetupLayout baseline (allowToast=false) -> 0 toasts
+			CHECK(!ShouldFireGuestRulesChangedToast(false, true, 0u, false, false, "", sigEmptyPool),
+				"Step 1: Cold Guest Room join baseline fires 0 toasts");
+			// Step 2 & 3: S4RM mirrors into CoreBackend + refreshes prevSig = sigFromS4rm;
+			// Game 1 ends -> PushCSS (cssF=0..1) -> Tick() -> onSetupLayout -> HookCssUpdate (cssF=2+): 0 toasts!
+			CHECK(!ShouldFireGuestRulesChangedToast(false, false, 0u, true, true, sigEmptyPool, sigFromS4rm),
+				"Step 3a: Off-CSS PushCSS tick fires 0 toasts even before baseline refresh");
+			CHECK(!ShouldFireGuestRulesChangedToast(false, true, 1u, true, true, sigEmptyPool, sigFromS4rm),
+				"Step 3b: Pre-settle cssF<2 fires 0 toasts");
+			CHECK(!ShouldFireGuestRulesChangedToast(false, true, 25u, true, true, sigFromS4rm, sigFromS4rm),
+				"Step 3c: Live Room CSS after S4RM silent signature refresh fires 0 toasts");
+			// Step 4: Live on Room CSS, Host edits stocks 2 -> 3 -> fires toast ONCE!
+			CHECK(ShouldFireGuestRulesChangedToast(false, true, 40u, true, true, sigFromS4rm, sigHostEdit),
+				"Step 4: Live Host edit on Room CSS fires guest toast once");
+			CHECK(!ShouldFireGuestRulesChangedToast(true, true, 40u, true, true, sigFromS4rm, sigHostEdit),
+				"Host never receives 'Host changed the rules' toast");
+			// Step 5: Game 2 -> Game 3 return with no Host edits -> 0 toasts
+			CHECK(!ShouldFireGuestRulesChangedToast(false, true, 25u, true, true, sigHostEdit, sigHostEdit),
+				"Step 5: Game 2 -> Game 3 return with unchanged rules fires 0 toasts");
+
+			// S4RR itemFrequency & bestOf normalization (zero signature oscillation)
+			CHECK(NormalizeRoomS4rrItemFrequency(0u, false) == 0u, "Items off stays 0");
+			CHECK(NormalizeRoomS4rrItemFrequency(2u, false) == 0u, "Items disabled transitions to 0");
+			CHECK(NormalizeRoomS4rrItemFrequency(0u, true) == 3u, "Items enabled from off defaults to Medium (3)");
+			CHECK(NormalizeRoomS4rrItemFrequency(1u, true) == 1u, "Items Very Low (1) preserved across S4RR");
+			CHECK(NormalizeRoomS4rrItemFrequency(2u, true) == 2u, "Items Low (2) preserved across S4RR");
+			CHECK(NormalizeRoomS4rrItemFrequency(4u, true) == 4u, "Items High (4) preserved across S4RR");
+			CHECK(NormalizeRoomS4rrBestOf(0u) == 0u && NormalizeRoomS4rrBestOf(1u) == 0u,
+				"S4RR bestOf 0 and 1 normalize identically to 0 (Free Play)");
+			CHECK(NormalizeRoomS4rrBestOf(3u) == 3u && NormalizeRoomS4rrBestOf(5u) == 5u && NormalizeRoomS4rrBestOf(7u) == 7u,
+				"S4RR Bo3/Bo5/Bo7 preserved");
+		}
+
+		// 5. Bug #251: Room L/R shoulder shortcuts NEVER clash with fighter costume cycling
+		{
+			CHECK(!ShouldAllowRoomShoulderShortcuts(true, true, true, false, /*coinPlaced=*/true, /*fid=*/4u),
+				"Bug #251: Host pressing L/R with placed coin cycles costume, never toggles visibility/teams");
+			CHECK(!ShouldAllowRoomShoulderShortcuts(true, true, true, false, /*coinPlaced=*/false, /*fid=*/10u),
+				"Bug #251: Host pressing L/R while hovering fighter cycles costume preview, never toggles visibility");
+			CHECK(!ShouldAllowRoomShoulderShortcuts(true, /*isHost=*/false, true, false, false, 0xFFu),
+				"Bug #251: Guest never triggers visibility shortcut or error buzzer on L");
+			CHECK(!ShouldAllowRoomShoulderShortcuts(true, true, true, /*locked=*/true, false, 0xFFu),
+				"Locked Room CSS never triggers L visibility shortcut");
+			CHECK(!ShouldAllowRoomShoulderShortcuts(true, true, /*roomLobbyIdle=*/false, false, false, 0xFFu),
+				"Non-idle Room never triggers L/R shortcuts");
+			CHECK(ShouldAllowRoomShoulderShortcuts(true, true, true, false, false, 0xFFu),
+				"Host outside fighter grid (no coin placed, no fighter hovered) may use L/R shortcut cleanly");
+		}
+
+		// 6. CSS Win Stars = Games/Set Wins (Rooms + 1v1 Unranked/Direct/Ranked)
+		{
+			CHECK(ClampCssWinStarCount(0u) == 0u, "0 wins -> 0 stars (off)");
+			CHECK(ClampCssWinStarCount(1u) == 1u && ClampCssWinStarCount(9u) == 9u, "1..9 wins -> 1..9 stars");
+			CHECK(ClampCssWinStarCount(10u) == 9u && ClampCssWinStarCount(999u) == 9u, ">9 wins clamps to win_9");
+
+			uint16_t p0 = 99u, p1 = 99u;
+			Compute1v1CssWinStars(/*paired=*/false, 0, 3u, 2u, p0, p1);
+			CHECK(p0 == 0u && p1 == 0u, "Unpaired/disconnected 1v1 CSS resets both win star panels to 0");
+
+			Compute1v1CssWinStars(/*paired=*/true, /*localSlot=*/0, 3u, 1u, p0, p1);
+			CHECK(p0 == 3u && p1 == 1u, "Host/P1 (localSlot=0) sees own 3 wins on Panel 0 and opp 1 win on Panel 1");
+
+			Compute1v1CssWinStars(/*paired=*/true, /*localSlot=*/1, 3u, 1u, p0, p1);
+			CHECK(p0 == 1u && p1 == 3u, "Guest/P2 (localSlot=1) sees own 1 win on Panel 0 and opp 3 wins on Panel 1");
+		}
+
+		// 7. Exact retail Online CSS announcer SE resolver (#284 + Zero Special Smash!)
+		{
+			using SM = BrawlOnlineCore::SearchMode;
+			CHECK(ResolveOnlineCssAnnouncerSeId(false, SM::Ranked, false, 1u) == kSeAnnouncerForGlory,
+				"Ranked 1v1 CSS plays For Glory! (0x0037004B)");
+			CHECK(ResolveOnlineCssAnnouncerSeId(false, SM::Unranked, false, 1u) == kSeAnnouncerForFun,
+				"Unranked 1v1 CSS plays For Fun! (0x0037004C)");
+			CHECK(ResolveOnlineCssAnnouncerSeId(false, SM::Direct, false, 1u) == kSeAnnouncer1on1,
+				"Direct 1v1 CSS plays 1-on-1! (0x0037003F)");
+			CHECK(ResolveOnlineCssAnnouncerSeId(false, SM::Twos, true, 1u) == kSeAnnouncerTeamBattle,
+				"Doubles / 2v2 CSS plays Team Battle! (0x00370021)");
+			CHECK(ResolveOnlineCssAnnouncerSeId(true, SM::Teams, true, 1u) == kSeAnnouncerTeamBattle,
+				"Room Teams CSS plays Team Battle! (0x00370021)");
+			CHECK(ResolveOnlineCssAnnouncerSeId(true, SM::Unranked, false, 1u) == kSeAnnouncerChooseChara,
+				"Room FFA Lobby CSS plays Choose your character! (0x0037002F)");
+
+			const SM modes[] = { SM::Unranked, SM::Ranked, SM::Direct, SM::Teams, SM::Twos };
+			for (bool inRm : { false, true })
+			{
+				for (SM m : modes)
+				{
+					for (bool team : { false, true })
+					{
+						for (uint8_t st = 0u; st <= 2u; ++st)
+						{
+							const uint32_t se = ResolveOnlineCssAnnouncerSeId(inRm, m, team, st);
+							CHECK(se != kSeAnnouncerSpecial, "Online CSS NEVER plays Special Smash! (0x00370017)");
+							CHECK((se & 0xFFFF0000u) == 0x00370000u, "Online CSS announcer SE belongs to snd_se_narration_menu");
+						}
+					}
+				}
+			}
+		}
+	}
+
+	void TestSuite21_V0321P0StartupAndOpenBugs()
+	{
+		using namespace Smash4Online;
+
+		// 1. P0-1 (0xc0000409): TerminateDiagnostics handler preservation across competing set_terminate
+		//    (mirrors main.cpp:138 preserving TerminateDiagnostics across ExceptionHandler_Init) and
+		//    non-throwing directory_iterator traversal on nonexistent/broken paths.
+		{
+			auto dummyCompetingHandler = []() { std::abort(); };
+			ForGloryOnline::TerminateDiagnostics::InstallHandlers();
+			const std::terminate_handler installed = std::get_terminate();
+			CHECK(installed != nullptr, "TerminateDiagnostics installs a non-null std::terminate_handler");
+			const std::terminate_handler saved = std::get_terminate();
+			std::set_terminate(dummyCompetingHandler);
+			if (saved)
+				std::set_terminate(saved);
+			CHECK(std::get_terminate() == installed,
+				"Restoring pre-init std::terminate_handler preserves TerminateDiagnostics after ExceptionHandler_Init");
+
+			bool threw = false;
+			try
+			{
+				std::error_code dirEc;
+				const std::filesystem::path badPath =
+					std::filesystem::temp_directory_path(dirEc) / "4glory_nonexistent_junction_probe_0409";
+				dirEc.clear();
+				std::filesystem::directory_iterator it(
+					badPath, std::filesystem::directory_options::skip_permission_denied, dirEc);
+				std::filesystem::directory_iterator end;
+				for (; !dirEc && it != end; it.increment(dirEc)) {}
+			}
+			catch (...)
+			{
+				threw = true;
+			}
+			CHECK(!threw, "Guarded directory_iterator with skip_permission_denied and increment(ec) never throws");
+		}
+
+		// 2. P0-2a (#261/#259): Pre-match connect failure aborts cleanly without 1s offline intro play.
+		{
+			CHECK(ResolvePreMatchConnectFailAbortAction(/*inIntroWait=*/true, /*hasBattleCtrl=*/true) ==
+			      PreMatchFailAbortAction::DirectSceneReplaceToCss,
+				"Pre-match failure during State_IntroWait bypasses MeleePause intro deferral via direct scene replace");
+			CHECK(ResolvePreMatchConnectFailAbortAction(/*inIntroWait=*/false, /*hasBattleCtrl=*/true) ==
+			      PreMatchFailAbortAction::ApplyPauseAbortFlags,
+				"Pre-match failure after intro with valid MeleePause applies immediate pause abort flags");
+			CHECK(ResolvePreMatchConnectFailAbortAction(/*inIntroWait=*/false, /*hasBattleCtrl=*/false) ==
+			      PreMatchFailAbortAction::DirectSceneReplaceToCss,
+				"Pre-match failure without battle controller falls back to direct scene replace");
+		}
+
+		// 3. P1-1 (#260): 4xM 0..300% handicap in Direct 1v1 & Private Rooms + S4RM wire round-trip.
+		{
+			using SM = BrawlOnlineCore::SearchMode;
+			CHECK(kFourXmHandicapOptions.size() == 31u, "kFourXmHandicapOptions covers all 31 retail 10% steps (0..300%)");
+			for (size_t i = 0u; i < kFourXmHandicapOptions.size(); ++i)
+			{
+				CHECK(kFourXmHandicapOptions[i] == static_cast<uint16_t>(i * 10u),
+					"kFourXmHandicapOptions[i] == i * 10% (fixes missing 70% and extends to 300%)");
+			}
+			CHECK(kMaxDirectHandicapPct == 300u && kMaxRoomCustomHandicapPct == 300u && kMaxQueueHandicapPct == 0u,
+				"Direct/Room caps raised to 300% while competitive Queue cap remains 0%");
+
+			const auto d300 = ResolveEffectiveHandicapPolicy(SM::Direct, false, true, 300u);
+			CHECK(d300.handicapMode == 2u && d300.maxHandicapPct == 300u, "Direct 4xM allows 300%");
+			const auto d350 = ResolveEffectiveHandicapPolicy(SM::Direct, false, true, 350u);
+			CHECK(d350.handicapMode == 2u && d350.maxHandicapPct == 300u, "Direct 4xM clamps >300% to 300%");
+			const auto r300 = ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 300u);
+			CHECK(r300.handicapMode == 2u && r300.maxHandicapPct == 300u, "Private Room allows 300%");
+			const auto r75 = ResolveEffectiveHandicapPolicy(SM::Teams, true, true, 75u);
+			CHECK(r75.handicapMode == 2u && r75.maxHandicapPct == 70u, "75% snaps cleanly to 70%");
+			for (SM qm : { SM::Ranked, SM::Unranked, SM::Twos })
+			{
+				const auto qp = ResolveEffectiveHandicapPolicy(qm, false, true, 300u);
+				CHECK(qp.handicapMode == 0u && qp.maxHandicapPct == 0u,
+					"Ranked/Unranked/Twos queues still hard-enforce 0% handicap");
+			}
+			CHECK(ClampHandicapIdxForPolicy(30u, r300) == 30u, "Index 30 (300%) passes clamp under 300% policy");
+			CHECK(ClampHandicapIdxForPolicy(35u, r300) == 30u, "Index >30 clamps cleanly to 30");
+			CHECK(ClampHandicapIdxForPolicy(7u, { 2u, 80u }) == 7u && ClampHandicapIdxForPolicy(8u, { 2u, 80u }) == 8u,
+				"Index 7 (70%) and 8 (80%) clamp accurately under 80% policy");
+
+			const uint16_t wirePcts[] = { 0u, 10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u, 100u, 120u, 150u, 180u, 200u, 250u, 300u };
+			for (uint16_t pct : wirePcts)
+			{
+				const uint8_t wire = PackS4rmBansAndHandicap(/*bans=*/3u, /*hasPolicy=*/true, pct > 0u, pct);
+				uint8_t outBans = 0u;
+				bool outHasPol = false;
+				bool outEn = false;
+				uint16_t outMax = 999u;
+				UnpackS4rmBansAndHandicap(wire, outBans, outHasPol, outEn, outMax);
+				CHECK(outBans == 3u && outHasPol && outEn == (pct > 0u) && outMax == pct,
+					"S4RM bans+handicap wire byte round-trips 0..300% cleanly");
+			}
+		}
+
+		// 4. P1-2 (#257): 4xM Direct 1v1 LRAS from State_Paused clears *(meleePause+0xD0)=0.
+		{
+			const auto pausedNormal = EvaluateOnlinePauseUpdatePausedHook(
+				State::InMatchRollback, /*inRoom=*/false, /*roomPause=*/false, /*setupPause=*/true,
+				/*ranked=*/false, /*startNet=*/true, /*peerDisc=*/false, /*pendingAbort=*/false);
+			CHECK(!pausedNormal.forceUnpauseFlag && !pausedNormal.skipOriginal,
+				"Normal Direct 1v1 Pause without pending LRAS stays paused");
+
+			const auto pausedLras = EvaluateOnlinePauseUpdatePausedHook(
+				State::InMatchRollback, /*inRoom=*/false, /*roomPause=*/false, /*setupPause=*/true,
+				/*ranked=*/false, /*startNet=*/true, /*peerDisc=*/false, /*pendingAbort=*/true);
+			CHECK(pausedLras.forceUnpauseFlag && pausedLras.clearGlobalPauseMask && !pausedLras.skipOriginal,
+				"Bug #257: Pending LRAS abort while State_Paused forces unpause (+0xD0=0) so BeginQuit executes");
+		}
+
+		// 5. P1-3 (#238): Suzaku Castle final-stock pinch BGM deferred stop & bank unload drain on EndMatch().
+		{
+			using namespace Smash4AudioRollback;
+			constexpr size_t kGuestSpan = 0x10600000u;
+			uint8_t* guestRam = static_cast<uint8_t*>(std::calloc(1u, kGuestSpan));
+			CHECK(guestRam != nullptr, "Allocated mock guest RAM for audio rollback test");
+			if (guestRam)
+			{
+				auto memValid = [](uint32_t addr, uint32_t size, void*) noexcept -> bool {
+					return static_cast<uint64_t>(addr) + static_cast<uint64_t>(size) <= kGuestSpan;
+				};
+				auto putBe32 = [&](uint32_t va, uint32_t val) {
+					guestRam[va + 0u] = static_cast<uint8_t>((val >> 24u) & 0xFFu);
+					guestRam[va + 1u] = static_cast<uint8_t>((val >> 16u) & 0xFFu);
+					guestRam[va + 2u] = static_cast<uint8_t>((val >> 8u) & 0xFFu);
+					guestRam[va + 3u] = static_cast<uint8_t>(val & 0xFFu);
+				};
+				auto getBe32 = [&](uint32_t va) -> uint32_t {
+					return (static_cast<uint32_t>(guestRam[va + 0u]) << 24u) |
+					       (static_cast<uint32_t>(guestRam[va + 1u]) << 16u) |
+					       (static_cast<uint32_t>(guestRam[va + 2u]) << 8u) |
+					       static_cast<uint32_t>(guestRam[va + 3u]);
+				};
+
+				constexpr uint32_t kSessionGen = 0x55u;
+				constexpr uint32_t kHeapBase = 0x10580000u;
+				constexpr uint32_t kHeapSize = 0x00040000u;
+				constexpr uint32_t kMainThreadVa = 0x10100000u;
+				constexpr uint32_t kBgmBankObj = 0x10581000u;
+				constexpr uint32_t kPinchBgmObj = 0x10582000u;
+				constexpr uint32_t kBgmBankImplVa = 0x10200000u;
+				constexpr uint32_t kBgmBankHandleVa = kBgmBankImplVa + V304::kAppNusBankImplHandleOff;
+				constexpr uint32_t kPinchBgmHandleVa = 0x10200200u;
+
+				guestRam[V304::kNusInitializedVa] = 1u;
+				putBe32(V304::kNusSessionGenVa, kSessionGen);
+				putBe32(V304::kNusHeapBaseVa, kHeapBase);
+				putBe32(V304::kNusHeapSizeVa, kHeapSize);
+				// Live BGM bank + pinch BGM voice object with refcount=1 and non-dtor vtable.
+				putBe32(kBgmBankObj + V304::kNusObjRefCountOff, 1u);
+				putBe32(kBgmBankObj + V304::kNusObjVtableOff, V304::kNusBankObjVtableVa);
+				putBe32(kPinchBgmObj + V304::kNusObjRefCountOff, 1u);
+				putBe32(kPinchBgmObj + V304::kNusObjVtableOff, 0x101F9500u);
+				putBe32(kBgmBankHandleVa + 0u, kBgmBankObj);
+				putBe32(kBgmBankHandleVa + 4u, kSessionGen);
+				putBe32(kBgmBankHandleVa + 8u, V304::kNusHandleMagic);
+				putBe32(kPinchBgmHandleVa + 0u, kPinchBgmObj);
+				putBe32(kPinchBgmHandleVa + 4u, kSessionGen);
+				putBe32(kPinchBgmHandleVa + 8u, V304::kNusHandleMagic);
+
+				Core core;
+				core.SetHooksVerified(true);
+				core.ObservePreMatchBgmPlay(guestRam, memValid, nullptr, kBgmBankHandleVa, kPinchBgmHandleVa);
+				CHECK(core.BeginMatch(guestRam, memValid, nullptr, true, false, true, 0u),
+					"AudioRollback Core BeginMatch succeeds on mock NUSound2 RAM");
+
+				// Simulate match ending at frame=100 while confirmedFrame=96 (unconfirmed pinch BGM stop + bank unload).
+				core.ConfirmFrame(guestRam, memValid, nullptr, 96);
+				core.BeginFrame(100, false);
+				CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kPinchBgmHandleVa, 250u, false, false, kMainThreadVa) ==
+				      StopAction::DeferUntilConfirm,
+					"Final-stock Suzaku pinch BGM stop at frame 100 is deferred while confirmedFrame=96");
+				std::vector<uint32_t> unloadStops;
+				uint32_t unloadGen = 0u;
+				bool deferUnload = false;
+				core.OnBankUnloadBegin(guestRam, memValid, nullptr, kBgmBankImplVa, unloadStops, unloadGen, &deferUnload, false);
+				CHECK(deferUnload, "Final-stock BGM bank unload is deferred while confirmedFrame=96");
+				core.EndFrame(guestRam, memValid, nullptr, 100, false);
+
+				// EndMatch() WITHOUT prior ConfirmFrame(100) must promote BOTH into post-match drain queue!
+				std::vector<uint32_t> unmatchedOut;
+				core.EndMatch(guestRam, memValid, nullptr, &unmatchedOut, nullptr);
+				const Stats st = core.GetStats();
+				CHECK(st.pinsActive == 0u && st.pinsAcquired == st.pinsReleased,
+					"EndMatch releases all active pin refs cleanly (pinsActive == 0)");
+				CHECK(getBe32(kPinchBgmObj + V304::kNusObjRefCountOff) == 1u,
+					"Pinch BGM guest refcount returns to exact baseline 1 (still playing until stopped)");
+				CHECK(st.bgmStopsExecuted == 1u && st.bgmBankUnloadsExecuted == 1u,
+					"Bug #238: EndMatch promotes unconfirmed deferred BGM stop & bank unload instead of dropping them");
+				CHECK(unmatchedOut.size() == 1u && unmatchedOut[0] == kPinchBgmObj,
+					"Bug #238: EndMatch surfaces promoted deferred BGM stop in outUnmatchedToStop");
+				CHECK(core.HasPostMatchPendingFast(),
+					"Bug #238: Post-match drain queue holds promoted BGM stop & bank unload for next guest tick");
+
+				std::vector<PendingStopCmd> postStops;
+				uint32_t postGen = 0u;
+				CHECK(core.TakePostMatchPendingStops(guestRam, memValid, nullptr, postStops, postGen),
+					"TakePostMatchPendingStops surfaces live Suzaku pinch BGM stop command");
+				CHECK(postGen == kSessionGen && postStops.size() == 1u &&
+				      postStops[0].objPtr == kPinchBgmObj && postStops[0].fadeMs == 250u && postStops[0].isDeferredBgm,
+					"Post-match pinch BGM stop preserves exact objPtr and fadeMs");
+				std::vector<uint32_t> postBanks;
+				CHECK(core.TakePostMatchPendingBankUnloads(postBanks) && postBanks.size() == 1u &&
+				      postBanks[0] == kBgmBankImplVa,
+					"TakePostMatchPendingBankUnloads surfaces deferred BGM bank unload");
+				CHECK(!core.HasPostMatchPendingFast(), "Post-match drain queue is empty after drain");
+
+				// Safety: if NUSound2 already destroyed/freed the voice (refcount==0 or dtor vtable),
+				// TakePostMatchPendingStops MUST filter it out (zero UAF risk).
+				CHECK(core.BeginMatch(guestRam, memValid, nullptr, true, false, true, 0u),
+					"Second BeginMatch succeeds cleanly");
+				core.ConfirmFrame(guestRam, memValid, nullptr, 5);
+				core.BeginFrame(10, false);
+				CHECK(core.EvaluateStopOrKeyOff(guestRam, memValid, nullptr, kPinchBgmHandleVa, 0u, false, false, kMainThreadVa) ==
+				      StopAction::DeferUntilConfirm,
+					"Second deferred BGM stop queued");
+				core.EndFrame(guestRam, memValid, nullptr, 10, false);
+				core.EndMatch(guestRam, memValid, nullptr);
+				putBe32(kPinchBgmObj + V304::kNusObjRefCountOff, 0u);
+				CHECK(!core.TakePostMatchPendingStops(guestRam, memValid, nullptr, postStops, postGen) && postStops.empty(),
+					"Freed BGM object (refcount==0) is safely skipped during post-match drain");
+
+				std::free(guestRam);
+			}
+		}
+
+		// 6. P1-4 (#235): High-ping check asymmetric threshold negotiation in S4PG.
+		{
+			const uint32_t seq = PackS4pgSummarySeq(0x03u, 180u);
+			uint8_t ack = 0u;
+			bool hasT = false;
+			uint32_t thr = 0u;
+			UnpackS4pgSummarySeq(seq, ack, hasT, thr);
+			CHECK(ack == 0x03u && hasT && thr == 180u && (seq & 0xFFu) == 0x03u,
+				"S4PG summary seq packs local threshold in upper bits while preserving legacy low-8-bit ackMask");
+
+			// Symmetric below threshold -> skip ping check
+			const auto below = EvaluateRankedPingCheckNegotiation(150u, 180u, true, 180u);
+			CHECK(!below.enterPingCheck, "150ms vs 180/180 skips ping check");
+
+			// Symmetric above threshold -> both prompt
+			const auto bothAbove = EvaluateRankedPingCheckNegotiation(192u, 180u, true, 180u);
+			CHECK(bothAbove.enterPingCheck && bothAbove.promptLocalUser && !bothAbove.autoAcceptForPeer,
+				"192ms vs 180/180 prompts both peers");
+
+			// Asymmetric: local has higher threshold (220ms), peer has lower (180ms) -> auto-accept on S4PG (no 20s deadlock!)
+			const auto asymPeerLower = EvaluateRankedPingCheckNegotiation(192u, 220u, true, 180u);
+			CHECK(asymPeerLower.enterPingCheck && !asymPeerLower.promptLocalUser &&
+			      asymPeerLower.autoAcceptForPeer && asymPeerLower.effectiveThresholdMs == 180u,
+				"Bug #235: Higher-threshold peer stays on S4PG and auto-accepts so lower-threshold peer never deadlocks");
+
+			// Asymmetric: local has disabled threshold (0), peer has 180ms -> auto-accept on S4PG
+			const auto asymDisabled = EvaluateRankedPingCheckNegotiation(192u, 0u, true, 180u);
+			CHECK(asymDisabled.enterPingCheck && asymDisabled.autoAcceptForPeer && asymDisabled.effectiveThresholdMs == 180u,
+				"Disabled local threshold still honors peer's active 180ms threshold via auto-accept");
+
+			// Legacy peer (no threshold bit) -> fall back cleanly to local threshold
+			const auto legacyPeer = EvaluateRankedPingCheckNegotiation(192u, 180u, false, 0u);
+			CHECK(legacyPeer.enterPingCheck && legacyPeer.promptLocalUser && !legacyPeer.autoAcceptForPeer,
+				"Legacy peer without threshold bit uses local threshold cleanly");
+		}
+
+		// 7. P1-5 (#214): F11 fullscreen swapchain stall tracker & SSS peer-timeout pause guard.
+		{
+			GlobalHostDisplayTransitionState().Reset();
+			const uint64_t ep0 = GlobalHostDisplayTransitionState().transitionEpoch.load(std::memory_order_acquire);
+			NoteHostDisplayTransitionStall(1250ull);
+			const uint64_t ep1 = GlobalHostDisplayTransitionState().transitionEpoch.load(std::memory_order_acquire);
+			const uint64_t recordedStall = GlobalHostDisplayTransitionState().lastStallMs.load(std::memory_order_acquire);
+			CHECK(ep1 == ep0 + 1u && recordedStall == 1250ull,
+				"NoteHostDisplayTransitionStall records F11 swapchain stall duration and increments epoch");
+
+			CHECK(ShouldPauseSssTimeoutForHostDisplayStall(10000ull, 0ull, 0ull, /*frameGapMs=*/650ull),
+				"Frame gap >=500ms pauses SSS peer timeout regardless of transition source");
+			CHECK(ShouldPauseSssTimeoutForHostDisplayStall(12000ull, 10000ull, 1250ull, 16ull),
+				"Active grace window after F11 fullscreen toggle pauses SSS peer timeout");
+			CHECK(!ShouldPauseSssTimeoutForHostDisplayStall(16000ull, 10000ull, 1250ull, 16ull),
+				"After F11 grace window expires, real SSS peer timeout resumes normally");
+			GlobalHostDisplayTransitionState().Reset();
+		}
+	}
 } // namespace
 
 int main()
@@ -2444,12 +2964,14 @@ int main()
 	TestSuite17_DirectAltF4LivenessAndRankedBlindPickCounterpick();
 	TestSuite18_SssTimeoutCrashAndRoomStageStriking();
 	TestSuite19_V0320CharPickTimerLockstepAndHoldZBarFill();
+	TestSuite20_V0321NativeCssParityStarsAnnouncerAndRoomToast();
+	TestSuite21_V0321P0StartupAndOpenBugs();
 
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "zerobleed_and_4xm_regression_test FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
-	std::printf("zerobleed_and_4xm_regression_test PASSED (19/19 suites)\n");
+	std::printf("zerobleed_and_4xm_regression_test PASSED (21/21 suites)\n");
 	return 0;
 }

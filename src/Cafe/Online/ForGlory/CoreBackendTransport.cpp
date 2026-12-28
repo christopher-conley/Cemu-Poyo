@@ -23,6 +23,57 @@ namespace ForGloryOnline::CoreBackend
 			std::shared_ptr<wiiunet::RelayClient> g_persistentPreMatchRelay;
 			uint32_t g_persistentRelayMatchId = 0u;
 			int g_persistentRelayLocalSlot = 0;
+			uint64_t g_persistentRelayOpenedAtMs = 0u;
+
+			uint32_t WallEpochNowSeconds() noexcept
+			{
+				const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+					std::chrono::system_clock::now().time_since_epoch()).count();
+				return (secs > 0) ? static_cast<uint32_t>(secs) : 0u;
+			}
+
+			bool IsRelayTokenDefinitivelyExpired(uint32_t relayExpiryS, uint32_t nowEpochS) noexcept
+			{
+				return relayExpiryS != 0u && nowEpochS > relayExpiryS + 30u;
+			}
+
+			wiiunet::RelayPolicy ResolveEffectivePreMatchRelayPolicy(
+				bool relayOnly,
+				bool anyDirect,
+				bool hasRelayEndpoint,
+				uint32_t relayExpiryS,
+				uint32_t nowEpochS) noexcept
+			{
+				if (relayOnly || !anyDirect)
+					return wiiunet::RelayPolicy::kRelayOnly;
+				if (!hasRelayEndpoint || IsRelayTokenDefinitivelyExpired(relayExpiryS, nowEpochS))
+					return wiiunet::RelayPolicy::kDirectOnly;
+				return wiiunet::RelayPolicy::kAuto;
+			}
+
+			bool IsPersistentPreMatchRelayHealthyToReuse(
+				const std::shared_ptr<wiiunet::RelayClient>& relay,
+				uint64_t openedAtMs,
+				uint64_t nowMs,
+				wiiunet::RelayPolicy expectedPolicy,
+				uint32_t nowEpochS) noexcept
+			{
+				if (!relay || !relay->is_open())
+					return false;
+				const bool routable = relay->all_peers_routable();
+				const uint64_t ageMs = (nowMs >= openedAtMs) ? (nowMs - openedAtMs) : 0u;
+				// If initial aggressive hole-punch + registration window (>4.5s) already elapsed
+				// with zero routable peers, reopen fresh instead of inheriting a quiet stale socket.
+				if (!routable && ageMs > 4500ull)
+					return false;
+				if (expectedPolicy != wiiunet::RelayPolicy::kDirectOnly &&
+				    !routable &&
+				    relay->relay_token_needs_refresh(nowEpochS, 0u))
+				{
+					return false;
+				}
+				return true;
+			}
 
 			void SendDisconnectBurstOnRelay(const std::shared_ptr<wiiunet::RelayClient>& relay,
 			                                uint32_t matchId,
@@ -639,14 +690,21 @@ namespace ForGloryOnline::CoreBackend
 					rcfg.peers, matchIdStr, selfEp, remoteEps);
 			}
 
+			const uint32_t nowEpochS = WallEpochNowSeconds();
 			const bool hasRelayEndpoint =
 				(!rcfg.relay_host.empty() && rcfg.relay_port != 0u) || !rcfg.backup_relays.empty();
-			if (ho.relayOnly || !anyDirect)
-				rcfg.policy = wiiunet::RelayPolicy::kRelayOnly;
-			else if (!hasRelayEndpoint)
-				rcfg.policy = wiiunet::RelayPolicy::kDirectOnly;
-			else
-				rcfg.policy = wiiunet::RelayPolicy::kAuto;
+			rcfg.policy = ResolveEffectivePreMatchRelayPolicy(
+				ho.relayOnly, anyDirect, hasRelayEndpoint, ho.relayExpiryS, nowEpochS);
+			if (rcfg.policy == wiiunet::RelayPolicy::kDirectOnly && hasRelayEndpoint &&
+			    IsRelayTokenDefinitivelyExpired(ho.relayExpiryS, nowEpochS))
+			{
+				EmitLog("[4GloryNet] Pre-match relay token expired (expiry=" +
+					std::to_string(ho.relayExpiryS) + ", now=" + std::to_string(nowEpochS) +
+					") on StayPaired session; prioritizing direct P2P");
+				rcfg.relay_host.clear();
+				rcfg.relay_port = 0u;
+				rcfg.backup_relays.clear();
+			}
 			return rcfg;
 		}
 
@@ -677,16 +735,17 @@ namespace ForGloryOnline::CoreBackend
 					}
 				}
 			}
+			const uint32_t nowEpochS = WallEpochNowSeconds();
+			const uint64_t nowMs = MonotonicNowMs();
 			const auto backups = BuildBackupRelaysList(SnapshotKnownRelays(), ho.relayHost, ho.relayPort, 2u);
 			const bool hasRelayEndpoint =
 				(!ho.relayHost.empty() && ho.relayPort != 0u) || !backups.empty();
-			const wiiunet::RelayPolicy expectedPolicy =
-				(ho.relayOnly || !anyDirect)
-					? wiiunet::RelayPolicy::kRelayOnly
-					: (hasRelayEndpoint ? wiiunet::RelayPolicy::kAuto : wiiunet::RelayPolicy::kDirectOnly);
+			const wiiunet::RelayPolicy expectedPolicy = ResolveEffectivePreMatchRelayPolicy(
+				ho.relayOnly, anyDirect, hasRelayEndpoint, ho.relayExpiryS, nowEpochS);
 
 			std::shared_ptr<wiiunet::RelayClient> existing;
 			std::shared_ptr<wiiunet::RelayClient> staleToClose;
+			uint64_t existingOpenedAtMs = 0u;
 			{
 				std::lock_guard lk(g_preMatchRelayMtx);
 				if (g_persistentPreMatchRelay)
@@ -694,20 +753,43 @@ namespace ForGloryOnline::CoreBackend
 					if (g_persistentPreMatchRelay->matches_session(matchId, localSlot, numPlayers, expectedPolicy))
 					{
 						existing = g_persistentPreMatchRelay;
+						existingOpenedAtMs = g_persistentRelayOpenedAtMs;
 					}
 					else
 					{
 						staleToClose = std::move(g_persistentPreMatchRelay);
 						g_persistentRelayMatchId = 0u;
 						g_persistentRelayLocalSlot = 0;
+						g_persistentRelayOpenedAtMs = 0u;
 					}
 				}
 			}
 			if (existing)
 			{
-				if (localTransportPort != 0u)
-					existing->set_local_transport_port(localTransportPort);
-				return existing;
+				std::string restartErr;
+				const bool healthy =
+					IsPersistentPreMatchRelayHealthyToReuse(existing, existingOpenedAtMs, nowMs, expectedPolicy, nowEpochS) &&
+					existing->start(restartErr);
+				if (healthy)
+				{
+					if (localTransportPort != 0u)
+						existing->set_local_transport_port(localTransportPort);
+					return existing;
+				}
+				EmitLog("[4GloryNet] Discarding stale/unroutable persistent pre-match RelayClient (match=" +
+					std::to_string(matchId) + ", routable=" + std::to_string(existing->all_peers_routable() ? 1 : 0) +
+					", open=" + std::to_string(existing->is_open() ? 1 : 0) + ") -> reopening fresh");
+				{
+					std::lock_guard lk(g_preMatchRelayMtx);
+					if (g_persistentPreMatchRelay == existing)
+					{
+						g_persistentPreMatchRelay.reset();
+						g_persistentRelayMatchId = 0u;
+						g_persistentRelayLocalSlot = 0;
+						g_persistentRelayOpenedAtMs = 0u;
+					}
+				}
+				staleToClose = std::move(existing);
 			}
 			if (staleToClose)
 				staleToClose->close();
@@ -727,7 +809,14 @@ namespace ForGloryOnline::CoreBackend
 			auto relay = std::make_shared<wiiunet::RelayClient>();
 			std::string err;
 			bool opened = relay->open(rcfg, err);
-			if (!opened && (rcfg.external_port != 0u || rcfg.external_port6 != 0u))
+			if (!opened && rcfg.external_port6 != 0u)
+			{
+				// Preserve IPv4 NAT pinhole (ho.localPort) if only IPv6 port bind failed.
+				rcfg.external_port6 = 0u;
+				err.clear();
+				opened = relay->open(rcfg, err);
+			}
+			if (!opened && rcfg.external_port != 0u)
 			{
 				rcfg.external_port = 0u;
 				rcfg.external_port6 = 0u;
@@ -751,6 +840,7 @@ namespace ForGloryOnline::CoreBackend
 				g_persistentPreMatchRelay = relay;
 				g_persistentRelayMatchId = rcfg.match_id;
 				g_persistentRelayLocalSlot = rcfg.local_slot;
+				g_persistentRelayOpenedAtMs = MonotonicNowMs();
 			}
 			if (replaced)
 				replaced->close();
@@ -769,9 +859,16 @@ namespace ForGloryOnline::CoreBackend
 		                                          int numPlayers,
 		                                          wiiunet::RelayPolicy policy) noexcept
 		{
-			std::lock_guard lk(g_preMatchRelayMtx);
-			return g_persistentPreMatchRelay &&
-			       g_persistentPreMatchRelay->matches_session(matchId, localSlot, numPlayers, policy);
+			std::shared_ptr<wiiunet::RelayClient> cur;
+			uint64_t openedAtMs = 0u;
+			{
+				std::lock_guard lk(g_preMatchRelayMtx);
+				cur = g_persistentPreMatchRelay;
+				openedAtMs = g_persistentRelayOpenedAtMs;
+			}
+			return cur &&
+			       cur->matches_session(matchId, localSlot, numPlayers, policy) &&
+			       IsPersistentPreMatchRelayHealthyToReuse(cur, openedAtMs, MonotonicNowMs(), policy, WallEpochNowSeconds());
 		}
 
 		std::shared_ptr<wiiunet::RelayClient> TakePersistentPreMatchRelay(
@@ -782,10 +879,12 @@ namespace ForGloryOnline::CoreBackend
 		{
 			std::shared_ptr<wiiunet::RelayClient> adopted;
 			std::shared_ptr<wiiunet::RelayClient> stale;
+			uint64_t openedAtMs = 0u;
 			{
 				std::lock_guard lk(g_preMatchRelayMtx);
 				if (!g_persistentPreMatchRelay)
 					return nullptr;
+				openedAtMs = g_persistentRelayOpenedAtMs;
 				if (g_persistentPreMatchRelay->matches_session(matchId, localSlot, numPlayers, policy))
 				{
 					adopted = std::move(g_persistentPreMatchRelay);
@@ -796,9 +895,20 @@ namespace ForGloryOnline::CoreBackend
 				}
 				g_persistentRelayMatchId = 0u;
 				g_persistentRelayLocalSlot = 0;
+				g_persistentRelayOpenedAtMs = 0u;
 			}
 			if (stale)
 				stale->close();
+			if (adopted)
+			{
+				std::string restartErr;
+				if (!IsPersistentPreMatchRelayHealthyToReuse(adopted, openedAtMs, MonotonicNowMs(), policy, WallEpochNowSeconds()) ||
+				    !adopted->start(restartErr))
+				{
+					adopted->close();
+					adopted.reset();
+				}
+			}
 			return adopted;
 		}
 
@@ -818,6 +928,7 @@ namespace ForGloryOnline::CoreBackend
 					savedLocalSlot = g_persistentRelayLocalSlot;
 				g_persistentRelayMatchId = 0u;
 				g_persistentRelayLocalSlot = 0;
+				g_persistentRelayOpenedAtMs = 0u;
 			}
 			if (!toClose)
 				return;
@@ -1094,10 +1205,8 @@ namespace ForGloryOnline::CoreBackend
 						}
 					}
 				}
-				const wiiunet::RelayPolicy expectedPol =
-					(cfgCopy.relayOnly || !hasAnyDirect)
-						? wiiunet::RelayPolicy::kRelayOnly
-						: (hasRelayEp ? wiiunet::RelayPolicy::kAuto : wiiunet::RelayPolicy::kDirectOnly);
+				const wiiunet::RelayPolicy expectedPol = ResolveEffectivePreMatchRelayPolicy(
+					cfgCopy.relayOnly, hasAnyDirect, hasRelayEp, cfgCopy.relayExpiryS, WallEpochNowSeconds());
 				cfgCopy.adoptedRelay = TakePersistentPreMatchRelay(
 					expectedMatchId, cfgCopy.localSlot, cfgCopy.numPlayers, expectedPol);
 			}

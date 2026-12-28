@@ -430,6 +430,7 @@ namespace Smash4Online::Detail
 	bool g_hasCursorMgrActivate = false;
 	bool g_hasCursorMgrDeactivate = false;
 	bool g_hasCssCoinSetPos = false;
+	bool g_hasPanelMgrGetFighterIconPos = false;
 	bool g_hasPadMgrGetPad = false;
 	bool g_hasCssBtn03ClickRules = false;
 	bool g_hasLumenMcCopyHandle = false;
@@ -468,6 +469,10 @@ namespace Smash4Online::Detail
 	std::array<uint32_t, 4> g_panelWinWidgets{};
 	uint32_t g_panelWinCount = 0u;
 	std::array<uint16_t, 4> g_panelLastWins{ 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
+	std::array<uint16_t, 4> g_roomLocalSessionWins{};
+	std::array<std::string, 4> g_roomLocalSessionWinNames{};
+	std::string g_roomLocalSessionWinsCode;
+	std::atomic<uint32_t> g_activeMenuViewThis{ 0u };
 	uint32_t g_sssBottomBarHiddenCount = 0u;
 	thread_local bool g_inCommitSlotEntry = false;
 	thread_local bool g_inPanelTextWrite = false;

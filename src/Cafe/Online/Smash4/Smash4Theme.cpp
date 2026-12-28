@@ -381,7 +381,9 @@ namespace
 	{
 		if (isExtraIcons)
 		{
-			return (cp >= 0xE300u && cp <= 0xE306u) || cp == 0xE345u || cp == 0xE346u;
+			return (cp >= 0xE300u && cp <= 0xE306u) ||
+			       (cp >= 0xE3A3u && cp <= 0xE3A5u) ||
+			       cp == 0xE345u || cp == 0xE346u;
 		}
 		if (cp >= 0x21u && cp <= 0x7Eu) return true;
 		if (cp >= 0xA0u && cp <= 0xFFu) return true;
@@ -1270,7 +1272,7 @@ Fonts GetFonts() noexcept
 	return out;
 }
 
-ImWchar ButtonIconCodepoint(const char* label) noexcept
+ImWchar ButtonIconCodepoint(const char* label, bool isGc) noexcept
 {
 	if (!label)
 		return 0;
@@ -1278,8 +1280,9 @@ ImWchar ButtonIconCodepoint(const char* label) noexcept
 	if (std::strcmp(label, "B") == 0) return 0xE301u;
 	if (std::strcmp(label, "X") == 0) return 0xE302u;
 	if (std::strcmp(label, "Y") == 0) return 0xE303u;
-	if (std::strcmp(label, "L") == 0) return 0xE304u;
-	if (std::strcmp(label, "R") == 0) return 0xE305u;
+	if (std::strcmp(label, "L") == 0) return isGc ? 0xE3A4u : 0xE304u;
+	if (std::strcmp(label, "R") == 0) return isGc ? 0xE3A5u : 0xE305u;
+	if (std::strcmp(label, "Z") == 0) return isGc ? 0xE3A3u : 0u;
 	if (std::strcmp(label, "D-Pad") == 0) return 0xE306u;
 	if (std::strcmp(label, "+") == 0) return 0xE345u;
 	if (std::strcmp(label, "-") == 0) return 0xE346u;

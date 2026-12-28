@@ -11,19 +11,38 @@ namespace Smash4Online::Detail
 	struct SssPeerTimeoutGraceState
 	{
 		std::chrono::steady_clock::time_point expiredSince{};
+		uint64_t lastTickMs{ 0u };
 		// INVARIANT-TIMING(5s wall-clock grace past 0s turn timer regardless of menu FPS so waiting peer never aborts before acting peer's auto-action packet arrives)
 		static constexpr int64_t kGraceMs = 5000;
 
-		void Reset() noexcept { expiredSince = {}; }
+		void Reset() noexcept
+		{
+			expiredSince = {};
+			lastTickMs = 0u;
+		}
 
 		bool TickAndShouldAbort(bool peerTimerExpiredNow) noexcept
 		{
+			const uint64_t nowMs = Smash4Online::HostDisplayMonotonicNowMs();
+			const uint64_t frameGapMs = (lastTickMs > 0u && nowMs >= lastTickMs) ? (nowMs - lastTickMs) : 0u;
+			lastTickMs = nowMs;
 			if (!peerTimerExpiredNow)
 			{
 				expiredSince = {};
 				return false;
 			}
 			const auto now = std::chrono::steady_clock::now();
+			const auto& disp = Smash4Online::GlobalHostDisplayTransitionState();
+			if (Smash4Online::ShouldPauseSssTimeoutForHostDisplayStall(
+			        nowMs,
+			        disp.lastTransitionEndMs.load(std::memory_order_acquire),
+			        disp.lastStallMs.load(std::memory_order_acquire),
+			        frameGapMs))
+			{
+				// Pause/extend grace across F11 fullscreen swapchain recreate stalls (#214).
+				expiredSince = now;
+				return false;
+			}
 			if (expiredSince.time_since_epoch().count() == 0)
 			{
 				expiredSince = now;
@@ -150,11 +169,14 @@ namespace Smash4Online::Detail
 		if (IsForGloryMode())
 		{
 			ForGloryOnline::Extensions::SetRankedSssEngaged(false);
+			ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
 			ForGloryOnline::Extensions::ClearRankedSssSet();
 		}
 #endif
 		ClearMsbtOverride("MmelRule_36");
 		ClearMsbtOverride("MmelStage_55");
+		ClearMsbtOverride("MmelStage_49");
+		ClearMsbtOverride("MmelStage_50");
 		DisconnectPairedPeerStayOnCss(/*remoteInitiated=*/true);
 		s_sssAbortReturn.Begin();
 		PopStageSelectSceneToCssGuest(ctx, seqThis);
@@ -225,6 +247,7 @@ namespace Smash4Online::Detail
 		{
 			ForGloryOnline::CoreBackend::SetLocalHandshakeAppBlob(nullptr, 0u);
 			ForGloryOnline::Extensions::SetRankedSssEngaged(false);
+			ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
 			ForGloryOnline::Extensions::ClearRankedSssSet();
 		}
 #endif
@@ -643,6 +666,7 @@ namespace Smash4Online::Detail
 			// Disengage live SSS hooks/overlay immediately while keeping strike DSR history intact
 			// across Bo3/Bo5 games (full ClearRankedSssSet runs when the set concludes or aborts).
 			ForGloryOnline::Extensions::SetRankedSssEngaged(false);
+			ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
 		}
 #endif
 		// Courtesy burst before closing UDP socket so the peer never misses the final deciding packet!
@@ -1137,7 +1161,9 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	void HideSssNativeChrome(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis, bool hideWholeBtnGroup, bool hideRuleOn4xm = false) noexcept
+	void HideSssNativeChrome(PoyoBridge::GuestHookContext& ctx, uint32_t sssThis,
+	                         bool hideWholeBtnGroup, bool hideRuleOn4xm = false,
+	                         bool hideCustomTab = false) noexcept
 	{
 		++g_sssBottomBarHiddenCount;
 		const bool hideSssNow = (g_sssBottomBarHiddenCount <= 30u || (g_sssBottomBarHiddenCount % 15u) == 0u);
@@ -1181,6 +1207,26 @@ namespace Smash4Online::Detail
 		if (g_hasLumenMcGetChildByPath && rootHandleVa != 0u && memory_isAddressRangeAccessible(rootHandleVa, 8u))
 		{
 			char* nmDst = reinterpret_cast<char*>(memory_getPointerFromVirtualOffset(childNameVa));
+			// In 2-Page Free-Pick mode (Direct / Free-Play Rooms), hide ONLY btn_group/btn_3
+			// (Custom Stages tab) while keeping btn_1 ("Legal"), btn_2 ("All Stages"), X Omega, and Random!
+			if (!hideWholeBtnGroup && hideCustomTab)
+			{
+				std::memset(nmDst, 0, 32u);
+				std::strncpy(nmDst, "btn_group", 31u);
+				std::memset(memory_getPointerFromVirtualOffset(rootHandleVa), 0, 8u);
+				PoyoBridge::CallGuest(ctx, kVaLayoutGetMovieClip, layoutUi, rootHandleVa, childNameVa);
+				if (ReadBE32(rootHandleVa) != 0u)
+				{
+					std::memset(nmDst, 0, 32u);
+					std::strncpy(nmDst, "btn_3", 31u);
+					std::memset(memory_getPointerFromVirtualOffset(handleVa), 0, 8u);
+					PoyoBridge::CallGuest(ctx, kVaLumenMcGetChildByPath, handleVa, rootHandleVa, childNameVa);
+					if (ReadBE32(handleVa) != 0u)
+						PoyoBridge::CallGuest(ctx, kVaLumenMcSetVisible, handleVa, 0u);
+					PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, handleVa, 2u);
+				}
+				PoyoBridge::CallGuest(ctx, kVaLumenMcReleaseHandle, rootHandleVa, 2u);
+			}
 			std::memset(nmDst, 0, 32u);
 			std::strncpy(nmDst, "title_group", 31u);
 			std::memset(memory_getPointerFromVirtualOffset(rootHandleVa), 0, 8u);
@@ -1215,6 +1261,7 @@ namespace Smash4Online::Detail
 		const uint32_t sssThis = ctx.gpr[3];
 		if (s_sssAbortReturn.IsSuppressingStageSelect())
 		{
+			ClearStuckFadeOutIfNeeded(ctx);
 			if (s_sssAbortReturn.TickAndShouldRetry())
 			{
 				uint32_t seqThis = 0u;
@@ -1256,7 +1303,6 @@ namespace Smash4Online::Detail
 					std::lock_guard lk(g_mtx);
 					g_currentScene = "StageSelectScene";
 				}
-				SampleLocalSssCursorFromGuest(sssThis);
 				// Belt-and-suspenders: keep Smash 4's "B Go Back (Hold)" hidden across intro
 				// timeline ticks while letting RankedSssPlugin manage btn_group & title_group.
 				HideSssNativeChrome(ctx, sssThis, /*hideWholeBtnGroup=*/false);
@@ -1267,8 +1313,6 @@ namespace Smash4Online::Detail
 					HandleSssPeerLeftToCss(ctx);
 					return PoyoBridge::GuestHookAction::Return;
 				}
-				if ((++g_s4ssFrameTick % 3u) == 0u)
-					SendS4ssPacket();
 				const auto ssNow = BrawlOnlineCore::StageSetupCurrent();
 				if (ssNow.active && ssNow.decidedStage != 0xFFFF)
 				{
@@ -1291,7 +1335,17 @@ namespace Smash4Online::Detail
 			}
 			PoyoBridge::GuestHookAction extAct{};
 			if (ForGloryOnline::Extensions::TryHandleRankedSssHook(0x02246218u, ctx, extAct))
+			{
+				// Sample local SSS cursor POST-StageCursor::Tick (which ran inside call_original
+				// of 0x02246218u) so cursor motion & peer sync stay buttery 60fps with zero lag!
+				if (g_inOnlineStageStrike.load(std::memory_order_acquire))
+				{
+					SampleLocalSssCursorFromGuest(sssThis);
+					if ((++g_s4ssFrameTick % 3u) == 0u)
+						SendS4ssPacket();
+				}
 				return extAct;
+			}
 		}
 #endif
 		if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
@@ -1305,9 +1359,13 @@ namespace Smash4Online::Detail
 		SampleLocalSssCursorFromGuest(sssThis);
 
 		auto ss = BrawlOnlineCore::StageSetupCurrent();
-		// In Direct 1v1 freePickAllStages mode, hide ONLY return_btn / return_btn_2 / btn_group_mymusic
-		// (and title_group/rule on 4xM) while preserving native btn_group (X Omega toggle, page turns, Random).
-		HideSssNativeChrome(ctx, sssThis, /*hideWholeBtnGroup=*/!ss.freePickAllStages, /*hideRuleOn4xm=*/ss.freePickAllStages);
+		// In Direct 1v1 / Free-Play Room freePickAllStages mode, hide ONLY return_btn /
+		// return_btn_2 / btn_group_mymusic (and title_group/rule on 4xM) while preserving
+		// crisp native Smash 4 btn_group (X Omega toggle, page turns, Random).
+		HideSssNativeChrome(ctx, sssThis,
+		                    /*hideWholeBtnGroup=*/!ss.freePickAllStages,
+		                    /*hideRuleOn4xm=*/ss.freePickAllStages,
+		                    /*hideCustomTab=*/false);
 
 		if (PumpS4ssSocket())
 		{
@@ -1468,11 +1526,12 @@ namespace Smash4Online
 
 		void OnRankedSssStageDecided(uint16_t stageId, uint8_t stageForm)
 		{
+			const int8_t effForm = (stageForm == smash4_online::stage_strike::kStageFormOmega) ? 1 : 0;
 			{
 				std::lock_guard lk(g_mtx);
-				g_activeSetup.stageForm = (stageForm == smash4_online::stage_strike::kStageFormOmega) ? 1u : 0u;
+				g_activeSetup.stageForm = static_cast<uint8_t>(effForm);
 			}
-			FinishOnlineStageStrike(stageId);
+			FinishOnlineStageStrike(stageId, effForm);
 		}
 
 		smash4_online::stage_strike::RankedStageRulesetConfig BuildModAgnosticSssRulesetConfig(
@@ -1938,6 +1997,12 @@ namespace Smash4Online
 			BrawlOnlineCore::RankedOnStageSelect();
 		const auto ss = BrawlOnlineCore::StageSetupCurrent();
 		const bool isAnyonePicks = effectiveDirectAnyone || ss.anyonePicks;
+		std::vector<uint16_t> randomPoolStages = inRoom
+			? BuildStageRandomPoolUnion(rr.starters, rr.counterpicks)
+			: BuildStageRandomPoolUnion(starters, counterpicks);
+		if (randomPoolStages.empty() && inRoom)
+			randomPoolStages = BuildStageRandomPoolUnion(starters, counterpicks);
+
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (!ShouldMountRankedSssForStageSelect(effectiveDirectAnyone, isAnyonePicks, ss.freePickAllStages))
 		{
@@ -1945,10 +2010,16 @@ namespace Smash4Online
 			{
 				ForGloryOnline::Extensions::SetRankedSssEngaged(false);
 				ForGloryOnline::Extensions::ClearRankedSssSet();
+				// Keep Direct 1v1 / Free-Play Room stage select on 100% native Smash 4
+				// Normal + Extra grids so stage thumbnails, [X] Omega Form, and ? Random render
+				// natively with zero unpopulated <=16 type1 white-square slots.
+				ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
 			}
 		}
 		else
 		{
+			if (IsForGloryMode())
+				ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
 			MountRankedSssPluginForStrike(setup, localPort, effectiveInRoom, rr, ss, starters, counterpicks, effectiveBeginSetup);
 		}
 		const bool rankedPluginOwnsHeader = IsForGloryMode() && ForGloryOnline::Extensions::IsRankedSssActive();
@@ -1967,11 +2038,6 @@ namespace Smash4Online
 			if (auto it = g_msbtOverrides.find("MmelStage_55"); it != g_msbtOverrides.end())
 				hdrSlot = it->second.slotIdx;
 		}
-		std::vector<uint16_t> randomPoolStages = inRoom
-			? BuildStageRandomPoolUnion(rr.starters, rr.counterpicks)
-			: BuildStageRandomPoolUnion(starters, counterpicks);
-		if (randomPoolStages.empty() && inRoom)
-			randomPoolStages = BuildStageRandomPoolUnion(starters, counterpicks);
 		const bool is4xm = Is4xmSssCompactHeader();
 		std::string poolSig = randomPoolSessionKey + (inRoom ? "|room|" : "|direct|") + (is4xm ? "4xm|" : "van|");
 		for (uint16_t sid : randomPoolStages)
@@ -2235,12 +2301,15 @@ namespace Smash4Online
 		}
 		ClearMsbtOverride("MmelRule_36");
 		ClearMsbtOverride("MmelStage_55");
+		ClearMsbtOverride("MmelStage_49");
+		ClearMsbtOverride("MmelStage_50");
 		if (BrawlOnlineCore::IsAvailable())
 			BrawlOnlineCore::StageSetupEnd();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
 			ForGloryOnline::Extensions::SetRankedSssEngaged(false);
+			ForGloryOnline::Extensions::ConfigureTwoPageFreePickSss(false, {});
 			ForGloryOnline::Extensions::ClearRankedSssSet();
 		}
 #endif

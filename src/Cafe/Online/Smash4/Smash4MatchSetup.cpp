@@ -1727,7 +1727,16 @@ namespace Smash4Online::Detail
 			if (setPlan.shouldReport)
 			{
 				if (!g_mockRoomActive && rm.set.bestOf < 3u && rm.ruleset.bestOf < 3u && setPlan.effectiveBestOf >= 3u)
+				{
 					(void)BrawlOnlineCore::RoomSetBestOf(setPlan.effectiveBestOf);
+					// Resync signature silently without re-locking g_mtx (already held by caller).
+					const auto rmSync = g_mockRoomActive ? g_mockRoomSnapshot : BrawlOnlineCore::GetRoomSnapshot();
+					if (rmSync.inRoom)
+					{
+						g_lastSyncedRulesSig = ComputeRoomRulesSignature(rmSync);
+						g_rulesSigInitialized = true;
+					}
+				}
 
 				uint8_t side0Team = 0u;
 				for (int s = 0; s < 4; ++s)
@@ -1777,6 +1786,40 @@ namespace Smash4Online::Detail
 						ForGloryOnline::Extensions::ClearRankedSssSet();
 					}
 #endif
+				}
+			}
+			else
+			{
+				// Free-Play Room (bestOf == 0): track per-room games won per occupied Room slot for CSS Win Stars.
+				auto bumpRoomSlotForMatchSlot = [&](int matchSlot) {
+					if (matchSlot < 0 || matchSlot >= 4)
+						return;
+					const std::string& pName = g_activeSetup.players[matchSlot].displayName;
+					if (!pName.empty())
+					{
+						for (int rs = 0; rs < 4 && rs < static_cast<int>(rm.slots.size()); ++rs)
+						{
+							if (rm.slots[rs].occupied && rm.slots[rs].name == pName)
+							{
+								++g_roomLocalSessionWins[rs];
+								return;
+							}
+						}
+					}
+					++g_roomLocalSessionWins[matchSlot];
+				};
+				if (g_activeSetup.teamBattle)
+				{
+					const uint8_t winTeam = (mr.winnerSlot < 4u) ? g_activeSetup.players[mr.winnerSlot].teamId : 0u;
+					for (int s = 0; s < 4; ++s)
+					{
+						if (g_activeSetup.players[s].active && g_activeSetup.players[s].teamId == winTeam)
+							bumpRoomSlotForMatchSlot(s);
+					}
+				}
+				else if (mr.winnerSlot < 4u)
+				{
+					bumpRoomSlotForMatchSlot(static_cast<int>(mr.winnerSlot));
 				}
 			}
 		}
@@ -1842,6 +1885,13 @@ namespace Smash4Online::Detail
 		    memory_isAddressRangeAccessible(kVaGlobalPauseMask, 4u))
 		{
 			WriteBE32(kVaGlobalPauseMask, 0u);
+		}
+		// If MeleePause is currently in State_Paused (0x02FC5A80) or paused flag (+0xD0) is set,
+		// clear +0xD0 so retail UpdatePaused transitions out of Pause into BeginQuit (#257).
+		if (memory_isAddressRangeAccessible(meleePausePtr + 0xD0u, 1u) &&
+		    (curStateFn == 0x02FC5A80u || ReadU8(meleePausePtr + 0xD0u) != 0u))
+		{
+			WriteU8(meleePausePtr + 0xD0u, 0u);
 		}
 		WriteU8(meleePausePtr + 0x189u, 1u); // forceQuit -> BeginQuit (0x02FC647C)
 		WriteU8(meleePausePtr + 0x18Au, 1u);

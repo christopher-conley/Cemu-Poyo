@@ -37,6 +37,7 @@
 #include "Cafe/TitleList/SaveList.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/Rollback/BrawlOnlineBridge.h"
 #if defined(ENABLE_4GLORY_PLUGIN)
 #include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
 #endif
@@ -324,9 +325,15 @@ bool CemuApp::OnInit()
 	CreateDefaultCemuFiles();
 #if defined(ENABLE_4GLORY_PLUGIN)
 	ForGloryOnline::TerminateDiagnostics::SetCrashdumpDir(ActiveSettings::GetUserDataPath("crashdump"));
-#endif
-	if (LaunchSettings::IsForGloryEnabled())
+	cemuLog_createLogFile(false);
+#else
+	const char* portableDirEnv = std::getenv("CEMU_PORTABLE_DIR");
+	if (LaunchSettings::IsForGloryEnabled() || (portableDirEnv && portableDirEnv[0] != '\0'))
 		cemuLog_createLogFile(false);
+#endif
+	// Start BrawlOnline after DeterminePaths() so ActiveSettings::s_user_data_path is fully
+	// initialized before WorkerThreadMain/PollUserJson reads it.
+	BrawlOnline::Start();
 
 	GetConfigHandle().SetFilename(ActiveSettings::GetConfigPath("settings.xml").generic_wstring());
 

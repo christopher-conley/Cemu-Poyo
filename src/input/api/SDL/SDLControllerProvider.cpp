@@ -37,7 +37,6 @@ SDLControllerProvider::~SDLControllerProvider()
 		std::scoped_lock _l(s_mutex);
 		if (s_initCount.fetch_sub(1) == 1)
 		{
-			cemu_assert_debug(s_running);
 			s_running = false;
 			shutdownSDL = true;
 		}
@@ -194,15 +193,16 @@ void SDLControllerProvider::HandleSDLEvent(SDL_Event& event)
 		}
 		case SDL_EVENT_GAMEPAD_ADDED: /**< A new Game controller has been inserted into the system */
 		{
-			std::scoped_lock _l(s_mutex);
 			InputManager::instance().on_device_changed();
 			break;
 		}
 		case SDL_EVENT_GAMEPAD_REMOVED: /**< An opened Game controller has been removed */
 		{
-			std::scoped_lock _l(s_mutex);
+			{
+				std::scoped_lock _l(s_mutex);
+				s_motion_states.erase(event.gdevice.which);
+			}
 			InputManager::instance().on_device_changed();
-			s_motion_states.erase(event.gdevice.which);
 			break;
 		}
 		case SDL_EVENT_GAMEPAD_REMAPPED: 			/**< The controller mapping was updated */
@@ -306,12 +306,41 @@ void SDLControllerProvider::event_thread()
 	cemu_assert(false);
 #endif
 	SetThreadName("SDL_events");
-	InitSDL();
-	while (s_running.load(std::memory_order_relaxed))
+	bool sdlInitialized = false;
+	try
 	{
-		SDL_Event event{};
-		SDL_WaitEvent(&event);
-		HandleSDLEvent(event);
+		InitSDL();
+		sdlInitialized = true;
+		// Drain initial hotplug enumeration events generated inside InitSDL() without re-entering
+		// InputManager::instance() while its static constructor may still be running on MainThread_UI.
+		SDL_Event initEvt{};
+		while (SDL_PollEvent(&initEvt))
+		{
+			if (initEvt.type == SDL_EVENT_QUIT)
+			{
+				std::scoped_lock _l(s_mutex);
+				s_running = false;
+			}
+		}
+		while (s_running.load(std::memory_order_relaxed))
+		{
+			SDL_Event event{};
+			if (SDL_WaitEvent(&event))
+				HandleSDLEvent(event);
+		}
 	}
-	ShutdownSDL();
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "SDLControllerProvider event_thread exception: {}", ex.what());
+		std::scoped_lock _l(s_mutex);
+		s_running = false;
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "SDLControllerProvider event_thread unknown exception");
+		std::scoped_lock _l(s_mutex);
+		s_running = false;
+	}
+	if (sdlInitialized)
+		ShutdownSDL();
 }

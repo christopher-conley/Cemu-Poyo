@@ -581,6 +581,11 @@ namespace Smash4AudioRollback
 			return m_activeAtomic.load(std::memory_order_acquire);
 		}
 
+		bool HasPostMatchPendingFast() const noexcept
+		{
+			return m_hasPostMatchPendingAtomic.load(std::memory_order_acquire);
+		}
+
 		void Reset() noexcept
 		{
 			std::lock_guard lk(m_mtx);
@@ -604,8 +609,14 @@ namespace Smash4AudioRollback
 			m_excludedThreadsCount = 0u;
 			m_pendingStops.clear();
 			m_pendingBankUnloads.clear();
+			m_postMatchPendingStops.clear();
+			m_postMatchPendingBankUnloads.clear();
+			m_postMatchSessionGen = 0u;
+			m_postMatchHeapBase = 0u;
+			m_postMatchHeapEnd = 0u;
 			m_stats = Stats{};
 			m_activeAtomic.store(false, std::memory_order_release);
+			m_hasPostMatchPendingAtomic.store(false, std::memory_order_release);
 		}
 
 		// Captures live BGM banks and active BGM handles from app::Bgm* (safe both before
@@ -708,9 +719,15 @@ namespace Smash4AudioRollback
 			m_lastConfirmedFrame = -1;
 			m_pendingStops.clear();
 			m_pendingBankUnloads.clear();
+			m_postMatchPendingStops.clear();
+			m_postMatchPendingBankUnloads.clear();
+			m_postMatchSessionGen = 0u;
+			m_postMatchHeapBase = 0u;
+			m_postMatchHeapEnd = 0u;
 			m_stats = Stats{};
 			m_excludedThreadsCount = 0u;
 			m_activeAtomic.store(false, std::memory_order_release);
+			m_hasPostMatchPendingAtomic.store(false, std::memory_order_release);
 
 			if (!gameplayMode || fullRamVerify || !envEnabled || !m_hooksVerified || !base)
 				return false;
@@ -1033,42 +1050,14 @@ namespace Smash4AudioRollback
 			for (auto it = m_bgmStreamHistory.begin(); it != m_bgmStreamHistory.end() && it->first <= confirmedFrame;)
 				it = m_bgmStreamHistory.erase(it);
 
-			// Promote confirmed BGM Stop/KeyOff/Pause commands into m_pendingStops (transferring their pin refs).
-			for (auto it = m_deferredBgmStops.begin(); it != m_deferredBgmStops.end() && it->first <= confirmedFrame;)
-			{
-				for (const PendingStopCmd& cmd : it->second)
-				{
-					const uint8_t bit = cmd.isPause ? 4u : (cmd.isKeyOff ? 2u : 1u);
-					auto smIt = m_stoppedMask.find(cmd.objPtr);
-					if (smIt != m_stoppedMask.end() && (smIt->second & bit) != 0u)
-					{
-						ReleasePinRefLocked(base, cmd.objPtr, true);
-					}
-					else
-					{
-						m_stoppedMask[cmd.objPtr] |= bit;
-						m_pendingStops.push_back(cmd);
-						++m_stats.bgmStopsExecuted;
-					}
-				}
-				it = m_deferredBgmStops.erase(it);
-			}
-
-			// Promote confirmed BGM bank unloads into m_pendingBankUnloads.
-			for (auto it = m_deferredBgmBankUnloads.begin(); it != m_deferredBgmBankUnloads.end() && it->first <= confirmedFrame;)
-			{
-				for (uint32_t bankImpl : it->second)
-				{
-					m_pendingBankUnloads.push_back(bankImpl);
-					++m_stats.bgmBankUnloadsExecuted;
-				}
-				it = m_deferredBgmBankUnloads.erase(it);
-			}
+			// Promote confirmed BGM Stop/KeyOff/Pause commands and BGM bank unloads.
+			PromoteDeferredBgmLocked(base, confirmedFrame);
 		}
 
-		// Collects any remaining unmatched speculative non-BGM objects so the caller
-		// can stop them if a live guest context is available, then clears all tracking
-		// and releases every remaining pin ref (guaranteeing pinsActive == 0).
+		// Collects any remaining unmatched speculative non-BGM objects AND promotes all remaining
+		// deferred BGM stops & bank unloads (e.g. Suzaku Castle final-stock pinch BGM on match end)
+		// into a post-match drain queue executed on the next guest tick, while releasing all match
+		// pin refs so pinsActive == 0 immediately after EndMatch().
 		void EndMatch(uint8_t* base, MemValidFn memValid, void* user,
 		              std::vector<uint32_t>* outUnmatchedToStop = nullptr,
 		              uint32_t* outSessionGen = nullptr) noexcept
@@ -1077,6 +1066,10 @@ namespace Smash4AudioRollback
 			if (!m_active)
 				return;
 			const bool genOk = NusGenValidLocked(base, memValid, user);
+			// Promote any still-deferred BGM stops and BGM bank unloads so final-frame stage
+			// music stops (e.g. pinch BGM transitioning to results/CSS) are never dropped (#238).
+			if (genOk)
+				PromoteDeferredBgmLocked(base, INT32_MAX);
 			if (outUnmatchedToStop)
 			{
 				outUnmatchedToStop->clear();
@@ -1103,12 +1096,111 @@ namespace Smash4AudioRollback
 			}
 			if (outSessionGen)
 				*outSessionGen = m_sessionGen;
+
+			// Stash promoted deferred BGM stops and bank unloads for execution on the very next
+			// guest HookMainLoopSeam -> DrainPendingStops(ctx) after host-thread OnMatchEnd().
+			m_postMatchPendingStops.clear();
+			m_postMatchPendingBankUnloads.clear();
+			m_postMatchSessionGen = 0u;
+			m_postMatchHeapBase = 0u;
+			m_postMatchHeapEnd = 0u;
+			if (genOk)
+			{
+				for (const PendingStopCmd& cmd : m_pendingStops)
+				{
+					if (cmd.isDeferredBgm && InHeapLocked(cmd.objPtr))
+						m_postMatchPendingStops.push_back(cmd);
+				}
+				m_postMatchPendingBankUnloads = m_pendingBankUnloads;
+				if (!m_postMatchPendingStops.empty() || !m_postMatchPendingBankUnloads.empty())
+				{
+					m_postMatchSessionGen = m_sessionGen;
+					m_postMatchHeapBase = m_heapBase;
+					m_postMatchHeapEnd = m_heapEnd;
+				}
+			}
+			m_hasPostMatchPendingAtomic.store(
+				!m_postMatchPendingStops.empty() || !m_postMatchPendingBankUnloads.empty(),
+				std::memory_order_release);
+
 			m_pendingStops.clear();
 			m_pendingBankUnloads.clear();
 			ClearTrackingLocked(base, memValid, user, genOk);
 			m_active = false;
 			m_inFrame = false;
 			m_activeAtomic.store(false, std::memory_order_release);
+		}
+
+		// Drains post-match deferred BGM stops after EndMatch() once guest execution resumes,
+		// filtering strictly to live NUSound2 objects (matching sessionGen, refcount > 0, valid vtable).
+		bool TakePostMatchPendingStops(const uint8_t* base, MemValidFn memValid, void* user,
+		                               std::vector<PendingStopCmd>& outCmds,
+		                               uint32_t& outSessionGen) noexcept
+		{
+			outCmds.clear();
+			outSessionGen = 0u;
+			std::lock_guard lk(m_mtx);
+			if (m_postMatchPendingStops.empty())
+			{
+				m_hasPostMatchPendingAtomic.store(!m_postMatchPendingBankUnloads.empty(), std::memory_order_release);
+				return false;
+			}
+			std::vector<PendingStopCmd> raw;
+			raw.swap(m_postMatchPendingStops);
+			const uint32_t savedGen = m_postMatchSessionGen;
+			const uint32_t savedHeapBase = m_postMatchHeapBase;
+			const uint32_t savedHeapEnd = m_postMatchHeapEnd;
+			if (m_postMatchPendingBankUnloads.empty())
+			{
+				m_postMatchSessionGen = 0u;
+				m_postMatchHeapBase = 0u;
+				m_postMatchHeapEnd = 0u;
+			}
+			m_hasPostMatchPendingAtomic.store(!m_postMatchPendingBankUnloads.empty(), std::memory_order_release);
+
+			if (!base || savedGen == 0u || savedHeapEnd <= savedHeapBase)
+				return false;
+			if (!CheckMem(memValid, user, V304::kNusSessionGenVa, 4u) ||
+			    ReadBe32(base, V304::kNusSessionGenVa) != savedGen)
+				return false;
+
+			outCmds.reserve(raw.size());
+			for (const PendingStopCmd& cmd : raw)
+			{
+				if (!AddrInHeapRange(cmd.objPtr, savedHeapBase, savedHeapEnd))
+					continue;
+				if (!CheckMem(memValid, user, cmd.objPtr, V304::kNusObjVtableOff + 4u))
+					continue;
+				const uint32_t refCnt = ReadBe32(base, cmd.objPtr + V304::kNusObjRefCountOff);
+				const uint32_t vtbl = ReadBe32(base, cmd.objPtr + V304::kNusObjVtableOff);
+				if (refCnt == 0u || vtbl == V304::kNusObjBaseDtorVtableVa)
+					continue;
+				outCmds.push_back(cmd);
+			}
+			if (outCmds.empty())
+				return false;
+			outSessionGen = savedGen;
+			return true;
+		}
+
+		bool TakePostMatchPendingBankUnloads(std::vector<uint32_t>& outBankImpls) noexcept
+		{
+			outBankImpls.clear();
+			std::lock_guard lk(m_mtx);
+			if (m_postMatchPendingBankUnloads.empty())
+			{
+				m_hasPostMatchPendingAtomic.store(!m_postMatchPendingStops.empty(), std::memory_order_release);
+				return false;
+			}
+			outBankImpls.swap(m_postMatchPendingBankUnloads);
+			if (m_postMatchPendingStops.empty())
+			{
+				m_postMatchSessionGen = 0u;
+				m_postMatchHeapBase = 0u;
+				m_postMatchHeapEnd = 0u;
+			}
+			m_hasPostMatchPendingAtomic.store(!m_postMatchPendingStops.empty(), std::memory_order_release);
+			return !outBankImpls.empty();
 		}
 
 		PlayDecision OnPlayBegin(const uint8_t* base, MemValidFn memValid, void* user,
@@ -2048,6 +2140,39 @@ namespace Smash4AudioRollback
 				m_deltas.erase(m_curFrame);
 		}
 
+		void PromoteDeferredBgmLocked(uint8_t* base, int32_t upToFrame) noexcept
+		{
+			for (auto it = m_deferredBgmStops.begin(); it != m_deferredBgmStops.end() && it->first <= upToFrame;)
+			{
+				for (const PendingStopCmd& cmd : it->second)
+				{
+					const uint8_t bit = cmd.isPause ? 4u : (cmd.isKeyOff ? 2u : 1u);
+					auto smIt = m_stoppedMask.find(cmd.objPtr);
+					if (smIt != m_stoppedMask.end() && (smIt->second & bit) != 0u)
+					{
+						ReleasePinRefLocked(base, cmd.objPtr, true);
+					}
+					else
+					{
+						m_stoppedMask[cmd.objPtr] |= bit;
+						m_pendingStops.push_back(cmd);
+						++m_stats.bgmStopsExecuted;
+					}
+				}
+				it = m_deferredBgmStops.erase(it);
+			}
+
+			for (auto it = m_deferredBgmBankUnloads.begin(); it != m_deferredBgmBankUnloads.end() && it->first <= upToFrame;)
+			{
+				for (uint32_t bankImpl : it->second)
+				{
+					m_pendingBankUnloads.push_back(bankImpl);
+					++m_stats.bgmBankUnloadsExecuted;
+				}
+				it = m_deferredBgmBankUnloads.erase(it);
+			}
+		}
+
 		void ClearTrackingLocked(uint8_t* base, MemValidFn /*memValid*/, void* /*user*/, bool releaseGuestPins) noexcept
 		{
 			if (releaseGuestPins && base)
@@ -2110,6 +2235,12 @@ namespace Smash4AudioRollback
 		std::unordered_map<uint32_t, uint32_t> m_objToBank;
 		std::vector<PendingStopCmd> m_pendingStops;
 		std::vector<uint32_t> m_pendingBankUnloads;
+		std::atomic<bool> m_hasPostMatchPendingAtomic{ false };
+		uint32_t m_postMatchSessionGen = 0u;
+		uint32_t m_postMatchHeapBase = 0u;
+		uint32_t m_postMatchHeapEnd = 0u;
+		std::vector<PendingStopCmd> m_postMatchPendingStops;
+		std::vector<uint32_t> m_postMatchPendingBankUnloads;
 
 		Stats m_stats{};
 	};
