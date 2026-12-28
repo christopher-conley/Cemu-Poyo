@@ -98,7 +98,8 @@ bool InputManager::load(size_t player_index, std::string_view filename)
 
 	file_path.replace_extension(".xml"); // force .xml extension
 
-	if (!fs::exists(file_path))
+	std::error_code ec;
+	if (!fs::exists(file_path, ec) || ec)
 		return false;
 
 	try
@@ -581,11 +582,12 @@ void InputManager::apply_game_profile()
 std::vector<std::string> InputManager::get_profiles()
 {
 	const auto path = ActiveSettings::GetConfigPath("controllerProfiles");
-	if (!exists(path))
+	std::error_code ec;
+	if (!fs::exists(path, ec) || ec)
 		return {};
 
 	std::set<std::string> tmp;
-	for (const auto& entry : fs::directory_iterator(path))
+	for (const auto& entry : fs::directory_iterator(path, ec))
 	{
 		const auto& p = entry.path();
 		if (p.extension() == ".xml")

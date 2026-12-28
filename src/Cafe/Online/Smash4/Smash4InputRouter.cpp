@@ -10,6 +10,11 @@
 #include "Cafe/Online/ForGlory/ForGlorySmash4Extensions.h"
 #endif
 
+namespace Rollback
+{
+	void SetActiveLocalKpadChannel(uint32_t channel) noexcept;
+}
+
 namespace Smash4Online::Detail
 {
 	namespace
@@ -19,7 +24,6 @@ namespace Smash4Online::Detail
 		std::atomic<uint32_t> g_filterSnapEpoch{ 0u };
 		// Per-source unlocked-CSS short-Z tap vs Hold-Z filter state (Vpad=0, Kpad=1, GameCube=2).
 		std::array<CssUnlockedZFilterState, 3> g_unlockedZState{};
-		std::array<CssHoldZTracker, 3> g_pairedUnlockedHoldZ{};
 
 		struct MenuFilterSnapshot
 		{
@@ -92,7 +96,7 @@ namespace Smash4Online::Detail
 			false, curSrc, curGcPort, hasPhysGc, physGcPort, hasVpad0, hasKpad0);
 		g_activeLocalSource.store(static_cast<uint8_t>(resolved.source), std::memory_order_release);
 		if (resolved.source == LocalPadSource::GameCube)
-			g_activeLocalGcPort.store(resolved.gcPort, std::memory_order_release);
+			g_activeLocalGcPort.store(hasPhysGc ? (physGcPort & 7u) : resolved.gcPort, std::memory_order_release);
 	}
 
 	void BumpFilterSnapEpoch() noexcept
@@ -550,6 +554,7 @@ namespace Smash4Online
 				g_onlineCssLock = false;
 				g_roomBarFocused = false;
 				g_inRoomSessionMode = true;
+				g_returningFromRoomMatch = false;
 				g_inTwosPartyMode = false;
 				g_lastRoomLocalSlot = -1;
 				g_roomSlotTransitionFrame = 0;
@@ -688,6 +693,7 @@ namespace Smash4Online
 				g_onlineCssLock = false;
 				g_roomBarFocused = false;
 				g_inRoomSessionMode = true;
+				g_returningFromRoomMatch = false;
 				g_onlineCssSession = true;
 				g_rulesSigInitialized = false;
 				g_lastSyncedRulesSig.clear();
@@ -1007,7 +1013,7 @@ namespace Smash4Online
 			if (!inStageStrike && HasActiveCanonicalInput(hold, lx, ly, rx, ry))
 			{
 				g_activeLocalSource.store(static_cast<uint8_t>(src), std::memory_order_release);
-				if (src == LocalPadSource::GameCube && gcPort >= 0 && gcPort < 4)
+				if (src == LocalPadSource::GameCube && gcPort >= 0 && gcPort < 8)
 					g_activeLocalGcPort.store(static_cast<uint32_t>(gcPort), std::memory_order_release);
 				g_localSourceExplicitlyChosen.store(true, std::memory_order_release);
 			}
@@ -1125,13 +1131,16 @@ namespace Smash4Online
 					allowYOmegaToggle = ForGloryOnline::Extensions::IsRankedSssOmegaTogglePermittedNow();
 #endif
 				const int chOrPort = (src == LocalPadSource::GameCube) ? gcPort : 0;
+				const bool sssLive = (g_sssLifecycle.load(std::memory_order_acquire) == SssSceneLifecycle::Live);
+				const uint32_t sssFrames = g_sssUpdateFrames.load(std::memory_order_acquire);
 				StageSelectInputFilterResult res{};
 				{
 					std::lock_guard lk(g_mtx);
+					const bool sssInteractiveReady = IsSssInteractiveReady(sssLive, g_sssIconGridPtr, sssFrames);
 					res = EvaluateStageSelectControllerFilter(
 						src, chOrPort, lockedSrc, lockedGc, anyonePicks,
 						(hold & kBtnPlus) != 0u, g_sssStartNeedRelease, g_sssPrevPlusHeld,
-						allowYOmegaToggle);
+						allowYOmegaToggle, sssInteractiveReady);
 				}
 				if (res.blockAll)
 				{
@@ -1713,11 +1722,22 @@ namespace Smash4Online
 					if (pairedRematchLocked)
 					{
 						st.holdZ.Reset(false);
+						const uint32_t zSrcIdxLocked = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
+						bool prevPairedWaitRelease = false;
 						bool doDisc = false;
 						if (holdZStepLocked)
 						{
 							std::lock_guard lk(g_mtx);
-							doDisc = g_holdZTracker.Tick(rawZHeldLocked, g_pairedRematchState == PairedRematchState::ActiveOnCss);
+							prevPairedWaitRelease = g_pairedUnlockedHoldZ[zSrcIdxLocked].waitRelease;
+							const bool pairedActiveNow = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+							doDisc = g_pairedUnlockedHoldZ[zSrcIdxLocked].Step(
+								pairedActiveNow, rawZHeldLocked, rawOtherHeldLocked);
+							g_holdZTracker.holdFrames = AggregateMaxHoldZFrames(g_pairedUnlockedHoldZ);
+						}
+						else
+						{
+							std::lock_guard lk(g_mtx);
+							prevPairedWaitRelease = g_pairedUnlockedHoldZ[zSrcIdxLocked].waitRelease;
 						}
 						if (doDisc)
 						{
@@ -1725,7 +1745,7 @@ namespace Smash4Online
 							DisconnectPairedRematch(true, "Disconnected from " + opp);
 							g_pendingCssSfx.store(2u, std::memory_order_release);
 						}
-						else if (edgeRelease & kBtnZR)
+						else if ((edgeRelease & kBtnZR) && !prevPairedWaitRelease)
 						{
 							// Short Z tap while locked un-readies without disconnecting.
 							if (!canUnready)
@@ -2073,17 +2093,20 @@ namespace Smash4Online
 					const bool holdZStep = (pairedNow || holdZEligible)
 						? st.holdZClock.ShouldStep(newFrame, rawZHeld, rawOtherHeld, zPulseActive, nowUs)
 						: (st.holdZClock.Reset(), newFrame);
+					const bool hasPortColorPatch = (ResolvePatchPortColorTableVa() != 0u);
+					const uint32_t shortZBtn = ResolveUnlockedCssShortZInjectButton(hasPortColorPatch);
+					const bool allowShortZPulse = (shortZBtn != 0u);
 					CssUnlockedZStepResult zRes{};
 					if (pairedNow)
 					{
 						st.holdZ.Reset(false);
-						zRes = StepUnlockedCssHoldZ(
-							g_pairedUnlockedHoldZ[zSrcIdx], g_unlockedZState[zSrcIdx],
-							true, holdZStep, rawZHeld, rawOtherHeld, rawZRelEdge);
-						if (holdZStep)
 						{
 							std::lock_guard lk(g_mtx);
-							g_holdZTracker.holdFrames = g_pairedUnlockedHoldZ[zSrcIdx].holdFrames;
+							zRes = StepUnlockedCssHoldZ(
+								g_pairedUnlockedHoldZ[zSrcIdx], g_unlockedZState[zSrcIdx],
+								true, holdZStep, rawZHeld, rawOtherHeld, rawZRelEdge, allowShortZPulse);
+							if (holdZStep)
+								g_holdZTracker.holdFrames = AggregateMaxHoldZFrames(g_pairedUnlockedHoldZ);
 						}
 						if (zRes.fireDisconnect)
 						{
@@ -2098,15 +2121,15 @@ namespace Smash4Online
 					}
 					else
 					{
-						g_pairedUnlockedHoldZ[zSrcIdx].Reset(false);
-						if (holdZStep)
 						{
 							std::lock_guard lk(g_mtx);
-							g_holdZTracker.Reset();
+							g_pairedUnlockedHoldZ[zSrcIdx].Reset(false);
+							if (holdZStep)
+								g_holdZTracker.Reset();
 						}
 						zRes = StepUnlockedCssHoldZ(
 							st.holdZ, g_unlockedZState[zSrcIdx],
-							holdZEligible, holdZStep, rawZHeld, rawOtherHeld, rawZRelEdge);
+							holdZEligible, holdZStep, rawZHeld, rawOtherHeld, rawZRelEdge, allowShortZPulse);
 						if (holdZStep)
 						{
 							int maxFrames = 0;
@@ -2123,30 +2146,42 @@ namespace Smash4Online
 							return true;
 						}
 					}
-					const uint32_t shortZBtn = ResolveUnlockedCssShortZInjectButton(
-						ResolvePatchPortColorTableVa() != 0u);
 					if (zRes.stripZr)
 					{
 						consumedHoldZ = true;
 					}
 					else if (zRes.injectPressZr)
 					{
-						if (shortZBtn != kBtnZR)
+						if (shortZBtn == 0u)
+						{
 							consumedHoldZ = true;
-						hold |= shortZBtn;
-						if (zRes.injectTrigZr)
-							trig |= shortZBtn;
-						release &= ~shortZBtn;
-						consumedQuickChat = true; // mark modified so synthetic short-Z tap writes back
+						}
+						else
+						{
+							if (shortZBtn != kBtnZR)
+								consumedHoldZ = true;
+							hold |= shortZBtn;
+							if (zRes.injectTrigZr)
+								trig |= shortZBtn;
+							release &= ~shortZBtn;
+							consumedQuickChat = true; // mark modified so synthetic short-Z tap writes back
+						}
 					}
 					else if (zRes.injectReleaseZr)
 					{
-						if (shortZBtn != kBtnZR)
+						if (shortZBtn == 0u)
+						{
 							consumedHoldZ = true;
-						hold &= ~shortZBtn;
-						trig &= ~shortZBtn;
-						release |= shortZBtn;
-						consumedQuickChat = true;
+						}
+						else
+						{
+							if (shortZBtn != kBtnZR)
+								consumedHoldZ = true;
+							hold &= ~shortZBtn;
+							trig &= ~shortZBtn;
+							release |= shortZBtn;
+							consumedQuickChat = true;
+						}
 					}
 					if (newFrame)
 					{
@@ -2249,6 +2284,22 @@ namespace Smash4Online
 		auto fromCanonical = [&](uint32_t v) noexcept -> uint32_t {
 			return isWiimote ? CanonicalToWiimoteButtons(v, devType) : CanonicalToProButtons(v);
 		};
+		auto noteActiveKpadChannelIfMenuActive = [&](uint32_t canonHold) noexcept {
+			if (channel < 0 || channel >= static_cast<int>(InputManager::kMaxWPADControllers))
+				return;
+			const MatchLifecyclePhase phaseNow = GetMatchLifecyclePhase();
+			if (phaseNow == MatchLifecyclePhase::LaunchingMatch ||
+			    phaseNow == MatchLifecyclePhase::ReturningToCss ||
+			    phaseNow == MatchLifecyclePhase::MatchEndedPendingExit ||
+			    phaseNow == MatchLifecyclePhase::InMatchActive ||
+			    phaseNow == MatchLifecyclePhase::StageStriking ||
+			    g_inOnlineStageStrike.load(std::memory_order_acquire))
+			{
+				return;
+			}
+			if (HasActiveCanonicalInput(canonHold, lx, ly, rx, ry))
+				Rollback::SetActiveLocalKpadChannel(static_cast<uint32_t>(channel));
+		};
 		if (channel != 0)
 		{
 			const MenuFilterSnapshot snap = SnapshotMenuFilterState(curState);
@@ -2258,6 +2309,7 @@ namespace Smash4Online
 				uint32_t ch = toCanonical(hold);
 				uint32_t ct = toCanonical(trig);
 				uint32_t cr = toCanonical(release);
+				noteActiveKpadChannelIfMenuActive(ch);
 				if (FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry, &snap))
 				{
 					hold = fromCanonical(ch);
@@ -2275,6 +2327,7 @@ namespace Smash4Online
 				lx = ly = rx = ry = 0.0f;
 				return true;
 			}
+			noteActiveKpadChannelIfMenuActive(toCanonical(hold));
 #if defined(ENABLE_4GLORY_PLUGIN)
 			if (IsForGloryMode() && ForGloryOnline::Extensions::GetEffectiveOfflineInputDelayFrames() > 0)
 				return ForGloryOnline::Extensions::ApplyOfflineKpadDelay(channel, hold, trig, release, lx, ly, rx, ry);
@@ -2284,6 +2337,7 @@ namespace Smash4Online
 		uint32_t ch = toCanonical(hold);
 		uint32_t ct = toCanonical(trig);
 		uint32_t cr = toCanonical(release);
+		noteActiveKpadChannelIfMenuActive(ch);
 		bool modified = FilterCanonicalMenuInput(LocalPadSource::Kpad, -1, ch, ct, cr, lx, ly, rx, ry);
 		if (modified)
 		{

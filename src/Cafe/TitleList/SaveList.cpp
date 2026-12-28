@@ -63,38 +63,56 @@ void CafeSaveList::RefreshThreadWorker()
 	sSLMutex.lock();
 	fs::path mlcPath = sSLMLCPath;
 	sSLMutex.unlock();
-	std::error_code ec;
-	for (auto it_titleHigh : fs::directory_iterator(mlcPath / "usr/save", ec))
+	try
 	{
-		if(!it_titleHigh.is_directory(ec))
-			continue;
-		std::string dirName = _pathToUtf8(it_titleHigh.path().filename());
-		if(dirName.empty())
-			continue;		
-		uint32 titleIdHigh;
-		std::from_chars_result r = std::from_chars(dirName.data(), dirName.data() + dirName.size(), titleIdHigh, 16);
-		if (r.ec != std::errc())
-			continue;
-		fs::path tmp = it_titleHigh.path();
-		for (auto it_titleLow : fs::directory_iterator(tmp, ec))
+		std::error_code ec;
+		for (auto it_titleHigh : fs::directory_iterator(mlcPath / "usr/save", ec))
 		{
-			if (!it_titleLow.is_directory(ec))
+			if (!it_titleHigh.is_directory(ec) || ec)
+			{
+				ec.clear();
 				continue;
-			dirName = _pathToUtf8(it_titleLow.path().filename());
+			}
+			std::string dirName = _pathToUtf8(it_titleHigh.path().filename());
 			if (dirName.empty())
 				continue;
-			uint32 titleIdLow;
-			std::from_chars_result r = std::from_chars(dirName.data(), dirName.data() + dirName.size(), titleIdLow, 16);
+			uint32 titleIdHigh;
+			std::from_chars_result r = std::from_chars(dirName.data(), dirName.data() + dirName.size(), titleIdHigh, 16);
 			if (r.ec != std::errc())
 				continue;
-			// found save
-			TitleId titleId = (uint64)titleIdHigh << 32 | (uint64)titleIdLow;
-			SaveInfo* saveInfo = new SaveInfo(titleId);
-			if (saveInfo->IsValid())
-				DiscoveredSave(saveInfo);
-			else
-				delete saveInfo;
+			fs::path tmp = it_titleHigh.path();
+			std::error_code ecLow;
+			for (auto it_titleLow : fs::directory_iterator(tmp, ecLow))
+			{
+				if (!it_titleLow.is_directory(ecLow) || ecLow)
+				{
+					ecLow.clear();
+					continue;
+				}
+				dirName = _pathToUtf8(it_titleLow.path().filename());
+				if (dirName.empty())
+					continue;
+				uint32 titleIdLow;
+				std::from_chars_result r2 = std::from_chars(dirName.data(), dirName.data() + dirName.size(), titleIdLow, 16);
+				if (r2.ec != std::errc())
+					continue;
+				// found save
+				TitleId titleId = (uint64)titleIdHigh << 32 | (uint64)titleIdLow;
+				SaveInfo* saveInfo = new SaveInfo(titleId);
+				if (saveInfo->IsValid())
+					DiscoveredSave(saveInfo);
+				else
+					delete saveInfo;
+			}
 		}
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "SaveList worker error: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "SaveList worker unknown error");
 	}
 	sSLMutex.lock();
 	sSLWorkerThreadActive = false;

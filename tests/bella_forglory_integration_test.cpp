@@ -6327,18 +6327,23 @@ namespace
 		// 5. CanonicalSmash4FighterName 0..58 table parity with USA v304 ui_character_db / vfs_assets.cpp
 		{
 			using namespace Smash4Online;
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(0u)) == "Random");
+			const std::array<const char*, 59> kExpectedV304 = {
+				"Random", "Mii Brawler", "Mii Swordfighter", "Mii Gunner",
+				"Mario", "Donkey Kong", "Link", "Samus", "Yoshi", "Kirby",
+				"Fox", "Pikachu", "Luigi", "Captain Falcon", "Ness", "Peach",
+				"Bowser", "Zelda", "Sheik", "Marth", "Mr. Game & Watch",
+				"Ganondorf", "Falco", "Wario", "Meta Knight", "Pit",
+				"Zero Suit Samus", "Olimar", "Diddy Kong", "King Dedede",
+				"Ike", "Lucario", "R.O.B.", "Toon Link", "Charizard", "Sonic",
+				"Dr. Mario", "Rosalina & Luma", "Wii Fit Trainer", "Little Mac",
+				"Villager", "Palutena", "Robin", "Duck Hunt", "Bowser Jr.",
+				"Shulk", "Jigglypuff", "Lucina", "Dark Pit", "Greninja",
+				"Pac-Man", "Mega Man", "Mewtwo", "Ryu", "Lucas", "Roy",
+				"Cloud", "Bayonetta", "Corrin"
+			};
+			for (size_t id = 0u; id < kExpectedV304.size(); ++id)
+				BFG_CHECK(std::string(CanonicalSmash4FighterName(static_cast<uint8_t>(id))) == kExpectedV304[id]);
 			BFG_CHECK(std::string(CanonicalSmash4FighterName(200u)) == "Random");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(19u)) == "Marth");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(20u)) == "Mr. Game & Watch");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(21u)) == "Ganondorf");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(22u)) == "Falco");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(23u)) == "Wario");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(36u)) == "Jigglypuff");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(37u)) == "Dr. Mario");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(56u)) == "Cloud");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(57u)) == "Bayonetta");
-			BFG_CHECK(std::string(CanonicalSmash4FighterName(58u)) == "Corrin");
 			BFG_CHECK(std::string(CanonicalSmash4FighterName(59u)) == "Fighter");
 		}
 	}
@@ -7766,7 +7771,8 @@ namespace
 			Smash4Online::SeededRandomStagePool vanPool{}, mod4xmPool{};
 			vanPool.Init(42ULL, {}, false);
 			mod4xmPool.Init(42ULL, {}, true);
-			BFG_CHECK(vanPool.basePool.size() == 7u);
+			BFG_CHECK(vanPool.basePool.size() == 6u);
+			BFG_CHECK(std::find(vanPool.basePool.begin(), vanPool.basePool.end(), uint8_t(39u)) == vanPool.basePool.end());
 			BFG_CHECK(mod4xmPool.basePool.size() == 10u);
 		}
 
@@ -14231,6 +14237,184 @@ namespace
 
 		std::printf("  [PASS] Suite 60: v0.3.19 #201 ZL/L Routing, Ranked Bo3 Controls, Custom Mii Rematch & Offline/Online 8P Adapter #2\n");
 	}
+
+	// Suite 61: v0.3.20 Controller Port Routing (Nova Port 2, dath Port 3 #244/#245, Port 7 Adapter #2),
+	// Non-4Glory Mixed GC+KPAD gcMask=0x1, 4Glory Crossplay HPAD Preservation, and Connected-Slot Resolution.
+	void TestV0320ControllerPortRoutingMixedGcMaskAndKpadFixes()
+	{
+		using namespace ForGloryOnline::CoreBackend::Detail;
+
+		// 61a. ResolveEffectiveLocalGcPort policy across ports 0..7, unplug fallback, env override, non-GC source.
+		{
+			// Port 2 (index 1), Port 3 (index 2), Port 4 (index 3), Port 7 (index 6) connected.
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, true, 1u, static_cast<uint8_t>(1u << 1u)) == 1u);
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, true, 2u, static_cast<uint8_t>(1u << 2u)) == 2u);
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, true, 3u, static_cast<uint8_t>(1u << 3u)) == 3u);
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, true, 6u, static_cast<uint8_t>(1u << 6u)) == 6u);
+
+			// Cached GC port unplugged while another physical WUP-028 port is connected -> falls back cleanly.
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, true, 2u, static_cast<uint8_t>(1u << 1u)) == 1u);
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, true, 6u, static_cast<uint8_t>(1u << 3u)) == 3u);
+
+			// Headless / virtual controller (no physical mask reported) -> preserves activeLocalGcPort.
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, true, 2u, 0u) == 2u);
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, true, 6u, 0u) == 6u);
+
+			// Explicit CEMU_NET_GC_PORT env override wins and clamps safely to [0..7].
+			BFG_CHECK(ResolveEffectiveLocalGcPort(2, true, 0u, static_cast<uint8_t>(1u << 0u)) == 2u);
+			BFG_CHECK(ResolveEffectiveLocalGcPort(6, false, 0u, 0u) == 6u);
+			BFG_CHECK(ResolveEffectiveLocalGcPort(9, true, 0u, 0u) == 7u);
+
+			// Non-GC local source prefers first connected physical port if present, else fallbackCachedPort.
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, false, 0u, static_cast<uint8_t>(1u << 2u), 0u) == 2u);
+			BFG_CHECK(ResolveEffectiveLocalGcPort(-1, false, 0u, 0u, 3u) == 3u);
+		}
+
+		// 61b. Live WiiuNetCoreTransport::GcLocalPort() routing across Port 2, Port 3, Port 4, Port 7 (NOT stuck at 0u!).
+		{
+			static std::atomic<uint32_t> s_mockActiveGcPort{ 0u };
+			auto mockResolver = []() noexcept -> uint32_t {
+				return s_mockActiveGcPort.load(std::memory_order_acquire);
+			};
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			SetLocalGcPortResolver(mockResolver);
+
+			Rollback::ITransportAdapter* tr = ForGloryOnline::CoreBackend::GetTransportAdapter();
+			BFG_CHECK(tr != nullptr);
+
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "v0320-gc-local-port-routing";
+			ho.mode = BrawlOnlineCore::SearchMode::Direct;
+			ho.localSlot = 0;
+			ho.localPort = 47290u;
+			for (int s = 0; s < 2; ++s)
+			{
+				BrawlOnlineCore::MatchedPlayer mp{};
+				mp.slot = s;
+				mp.isLocal = (s == 0);
+				mp.displayName = (s == 0) ? "dath" : "Fizzy";
+				mp.connectCode = (s == 0) ? "DATH#636" : "FIZZ#1";
+				if (!mp.isLocal)
+				{
+					mp.endpointIp = "127.0.0.1";
+					mp.endpointPort = 47291u;
+				}
+				ho.players.push_back(std::move(mp));
+			}
+
+			std::string err;
+			// Port 2 (index 1 - Nova)
+			s_mockActiveGcPort.store(1u, std::memory_order_release);
+			BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, /*gcSlotMask=*/0x03u, &err));
+			BFG_CHECK(tr->GcLocalPort() == 1u);
+
+			// Live port switch to Port 3 (index 2 - dath #244/#245) without re-handover
+			s_mockActiveGcPort.store(2u, std::memory_order_release);
+			BFG_CHECK(tr->GcLocalPort() == 2u);
+
+			// Port 4 (index 3) and Adapter #2 Port 7 (index 6)
+			s_mockActiveGcPort.store(3u, std::memory_order_release);
+			BFG_CHECK(tr->GcLocalPort() == 3u);
+			s_mockActiveGcPort.store(6u, std::memory_order_release);
+			BFG_CHECK(tr->GcLocalPort() == 6u);
+
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+			SetLocalGcPortResolver(nullptr);
+			SetLocalGcPort(0u);
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+
+		// 61c. Non-4Glory KPAD/Pro (padSlot=2, src=1, WUP-028 unavailable) & Mixed Match (P1=GC Port 3, P2=KPAD/Pro) -> gcMask=0x1.
+		{
+			using namespace Smash4Online;
+
+			// Non-4Glory: KPAD/VPAD or unavailable WUP-028 MUST NEVER set local GC bit.
+			BFG_CHECK(ResolveNonForGloryLocalIsGc(false, static_cast<uint8_t>(LocalPadSource::Kpad), false, false) == false);
+			BFG_CHECK(ResolveNonForGloryLocalIsGc(false, static_cast<uint8_t>(LocalPadSource::Vpad), false, false) == false);
+			BFG_CHECK(ResolveNonForGloryLocalIsGc(false, static_cast<uint8_t>(LocalPadSource::GameCube), false, false) == false);
+			BFG_CHECK(ResolveNonForGloryLocalIsGc(false, static_cast<uint8_t>(LocalPadSource::GameCube), true, false) == true);
+			BFG_CHECK(ResolveNonForGloryLocalIsGc(false, static_cast<uint8_t>(LocalPadSource::GameCube), false, true) == true);
+
+			// 4Glory crossplay mode preserves canonical HPAD crossplay regardless of local pad source.
+			BFG_CHECK(ResolveNonForGloryLocalIsGc(true, static_cast<uint8_t>(LocalPadSource::Vpad), false, false) == true);
+			BFG_CHECK(ResolveNonForGloryLocalIsGc(true, static_cast<uint8_t>(LocalPadSource::Kpad), false, false) == true);
+			BFG_CHECK(ResolveNonForGloryLocalIsGc(true, static_cast<uint8_t>(LocalPadSource::GameCube), false, false) == true);
+
+			// Mixed non-4Glory match: P1 on native GC Port 3 (ctrl=1), P2 on KPAD/Pro padSlot=2 (ctrl=0) -> gcMask = 0x1.
+			MatchSetup mixed{};
+			mixed.players[0].active = true;
+			mixed.players[0].isCpu = false;
+			mixed.players[1].active = true;
+			mixed.players[1].isCpu = false;
+			const bool p1IsGc = ResolveNonForGloryLocalIsGc(false, static_cast<uint8_t>(LocalPadSource::GameCube), true, false);
+			const bool p2IsGc = ResolveNonForGloryLocalIsGc(false, static_cast<uint8_t>(LocalPadSource::Kpad), false, false);
+			uint8_t gcMask = static_cast<uint8_t>((p1IsGc ? 1u : 0u) | (p2IsGc ? 2u : 0u));
+			CanonicalizeHumanPadSlotsForMatch(mixed, /*isForGloryMode=*/false, gcMask);
+			BFG_CHECK(gcMask == 0x01u);
+			BFG_CHECK(mixed.players[0].padSlot == 9); // P1 = HPAD GC
+			BFG_CHECK(mixed.players[1].padSlot == 2); // P2 = KPAD ch 0
+
+			static std::atomic<uint32_t> s_p1Port3{ 2u };
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::SetActiveManifestSha256(
+				smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256);
+			SetLocalGcPortResolver([]() noexcept -> uint32_t { return s_p1Port3.load(std::memory_order_acquire); });
+
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "v0320-mixed-gc-port3-vs-kpad";
+			ho.mode = BrawlOnlineCore::SearchMode::Direct;
+			ho.localSlot = 0;
+			ho.localPort = 47292u;
+			for (int s = 0; s < 2; ++s)
+			{
+				BrawlOnlineCore::MatchedPlayer mp{};
+				mp.slot = s;
+				mp.isLocal = (s == 0);
+				mp.displayName = (s == 0) ? "P1GC" : "P2Kpad";
+				mp.connectCode = (s == 0) ? "GC#1" : "KP#2";
+				if (!mp.isLocal)
+				{
+					mp.endpointIp = "127.0.0.1";
+					mp.endpointPort = 47293u;
+				}
+				ho.players.push_back(std::move(mp));
+			}
+
+			std::string err;
+			BFG_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, gcMask, &err));
+			Rollback::ITransportAdapter* tr = ForGloryOnline::CoreBackend::GetTransportAdapter();
+			BFG_CHECK(tr != nullptr);
+			BFG_CHECK(tr->GcSlotMask() == 0x01u);
+			BFG_CHECK((tr->GcSlotMask() & (1u << 0)) != 0u);
+			BFG_CHECK((tr->GcSlotMask() & (1u << 1)) == 0u);
+			BFG_CHECK(tr->GcLocalPort() == 2u);
+
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+			SetLocalGcPortResolver(nullptr);
+			SetLocalGcPort(0u);
+			ForGloryOnline::CoreBackend::SetActive(false);
+		}
+
+		// 61d. Connected-slot selection: disconnected Pro placeholder in controller1.xml MUST NOT
+		//      shadow a live connected Pro/Delfinovin controller in controller2.xml.
+		{
+			std::array<bool, 8> present{};
+			std::array<bool, 8> connected{};
+			std::array<uint8_t, 8> kind{};
+			present[0] = true; connected[0] = true;  kind[0] = Rollback::kMappedCtrlKindVpad; // Keyboard VPAD
+			present[1] = true; connected[1] = false; kind[1] = Rollback::kMappedCtrlKindPro;  // Disconnected placeholder
+			present[2] = true; connected[2] = true;  kind[2] = Rollback::kMappedCtrlKindPro;  // Live Delfinovin/XInput Pro
+			const int chosen = Rollback::ResolveMappedHostControllerSlot(
+				present, connected, kind, /*requestedPort=*/0u, /*preferGlobalLocalResolution=*/true,
+				Rollback::kLocalPadSourceKpad);
+			BFG_CHECK(chosen == 2);
+		}
+
+		std::printf("  [PASS] Suite 61: v0.3.20 Live GC Port 0..7 Routing, Mixed gcMask=0x1 & Connected Mapped KPAD Selection\n");
+	}
 } // namespace
 
 int main()
@@ -14414,10 +14598,13 @@ int main()
 		std::printf("[59/60] TestV0319NativeGameEndSequenceAndPostKoDesyncFence...\n");
 		std::fflush(stdout);
 		TestV0319NativeGameEndSequenceAndPostKoDesyncFence();
-		std::printf("[60/60] TestV0319ControlsMiiAndOffline8pAdapterFixes...\n");
+		std::printf("[60/61] TestV0319ControlsMiiAndOffline8pAdapterFixes...\n");
 		std::fflush(stdout);
 		TestV0319ControlsMiiAndOffline8pAdapterFixes();
-		std::printf("CemuBellaForGloryIntegrationTest: ALL 60 SUITES PASSED\n");
+		std::printf("[61/61] TestV0320ControllerPortRoutingMixedGcMaskAndKpadFixes...\n");
+		std::fflush(stdout);
+		TestV0320ControllerPortRoutingMixedGcMaskAndKpadFixes();
+		std::printf("CemuBellaForGloryIntegrationTest: ALL 61 SUITES PASSED\n");
 		return 0;
 	}
 	catch (const std::exception& ex)

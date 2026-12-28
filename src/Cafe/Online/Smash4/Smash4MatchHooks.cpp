@@ -293,6 +293,7 @@ namespace Smash4Online::Detail
 					g_cssReadyBannerShown = false;
 					g_cssMsbtRefreshPending = true;
 					g_cssLastSearchSecRendered = UINT32_MAX;
+					g_cssLastCharPickSecRendered = -1;
 				}
 				EnsureBrawlOnlineCoreInit();
 				UpdateOnlineCssMsbtOverrides();
@@ -368,6 +369,18 @@ namespace Smash4Online::Detail
 		DrainAndPollNativePopup(ctx);
 		if (TryConsumePendingSceneReplace(ctx))
 			return PoyoBridge::GuestHookAction::RunOriginal;
+
+		if (g_postStrikeCharPick.popSssToCss.exchange(false, std::memory_order_acq_rel))
+		{
+			uint32_t seqThis = 0u;
+			{
+				std::lock_guard lk(g_mtx);
+				seqThis = g_seqSceneThis;
+			}
+			BeginSssReturnToCssRetry();
+			PopStageSelectSceneToCssGuest(ctx, seqThis);
+			return PoyoBridge::GuestHookAction::RunOriginal;
+		}
 
 		if (g_pendingEnterStageSelect.exchange(false, std::memory_order_acq_rel))
 		{
@@ -710,7 +723,11 @@ namespace Smash4Online::Detail
 		    sssLc == SssSceneLifecycle::AwaitingState2ReengageRanked)
 		{
 			if (!g_inOnlineStageStrike.load(std::memory_order_acquire))
+			{
 				g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
+				g_sssUpdateFrames.store(0u, std::memory_order_release);
+				ResetSssAbortReturnTracker();
+			}
 			else
 				return PoyoBridge::GuestHookAction::Return;
 		}
@@ -732,6 +749,8 @@ namespace Smash4Online::Detail
 	{
 		g_awaitingEnterState3.store(false, std::memory_order_release);
 		g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
+		g_sssUpdateFrames.store(0u, std::memory_order_release);
+		ResetSssAbortReturnTracker();
 		if (g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel))
 		{
 			if (g_state.load(std::memory_order_acquire) == State::Searching)
@@ -953,6 +972,25 @@ namespace Smash4Online::Detail
 			// preserve non-0x14 vanilla modes (e.g. 8-Player Smash, Special Smash).
 			RestoreMeleeBattleModeInGuest(/*onlyIfWaitingRoomMode=*/true);
 		}
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookStageManagerOnLoadComplete(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		// Deterministic MasterPrng reseed right before StageManager::onLoadComplete dispatches
+		// Stage::loadComplete (e.g. Village2/XVillage villager spectator selection & initial
+		// animation phases on Town & City and Smashville) so async load timing can never drift PRNG.
+		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch)
+			Smash4Online::ReseedMatchPrngNow();
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
+	PoyoBridge::GuestHookAction HookStageManagerInitPostLoad(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		// Deterministic MasterPrng reseed right before StageManager::initPostLoad runs initial
+		// Stage::update(0.0f) before BattleScene::OnSimStart.
+		if (g_state.load(std::memory_order_acquire) == State::LaunchingMatch)
+			Smash4Online::ReseedMatchPrngNow();
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
@@ -1677,6 +1715,8 @@ namespace Smash4Online::Detail
 		ClearNativeRuleMsbtOverrides();
 		g_btn08Widget.store(0u, std::memory_order_release);
 		g_sssLifecycle.store(SssSceneLifecycle::Inactive, std::memory_order_release);
+		g_sssUpdateFrames.store(0u, std::memory_order_release);
+		ResetSssAbortReturnTracker();
 #if defined(ENABLE_4GLORY_PLUGIN)
 		if (IsForGloryMode())
 		{
@@ -1792,11 +1832,12 @@ namespace Smash4Online::Detail
 				std::lock_guard lk(g_mtx);
 				inRoomNow = g_inRoomSessionMode;
 			}
+			BrawlOnlineCore::RoomSnapshot rmRet{};
 			if (inRoomNow)
 			{
-				const auto rm = GetEffectiveRoomSnapshot();
-				if (rm.localSlot >= 0 && rm.localSlot < 4)
-					retSlot = rm.localSlot;
+				rmRet = GetEffectiveRoomSnapshot();
+				if (rmRet.localSlot >= 0 && rmRet.localSlot < 4)
+					retSlot = rmRet.localSlot;
 			}
 			// Restore appState + 0xB58 + retSlot*12 + 0 AND GameState + 0x4AC + retSlot to the real
 			// local controller padSlot ONLY when retSlot is already Human (kind == 2), clearing all
@@ -1806,6 +1847,7 @@ namespace Smash4Online::Detail
 			const bool retSlotIsHuman = (ReadU8(sb0 + 0x18u + 0x06u) == 2u);
 			WriteCssPadSlotsToGuest(retSlot, retSlotIsHuman);
 			bool stayPairedActive = false;
+			bool pendingPostStrikeCharPick = false;
 			uint8_t remFid = 0xFFu;
 			uint8_t remCid = 0u;
 			uint32_t remMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
@@ -1813,6 +1855,7 @@ namespace Smash4Online::Detail
 			{
 				std::lock_guard lk(g_mtx);
 				stayPairedActive = (g_pairedRematchState != PairedRematchState::Idle);
+				pendingPostStrikeCharPick = g_postStrikeCharPick.active;
 				remFid = g_rememberedFighterId;
 				remCid = g_rememberedCostumeId;
 				remMiiSlot = g_rememberedMiiSlot;
@@ -1820,7 +1863,11 @@ namespace Smash4Online::Detail
 			}
 			const bool wasAbortReturn = g_abortingToCss.load(std::memory_order_acquire);
 			const bool keepFighterBetweenMatches = ShouldPreserveFighterOnPostMatchCssReturn(
-				inRoomNow, stayPairedActive, wasAbortReturn);
+				inRoomNow, stayPairedActive || pendingPostStrikeCharPick, wasAbortReturn);
+			{
+				std::lock_guard lk(g_mtx);
+				g_returningFromRoomMatch = (inRoomNow && keepFighterBetweenMatches);
+			}
 			const uint8_t resetFid = ComputePostMatchCssSlotFighter(remFid, keepFighterBetweenMatches);
 			const uint8_t resetCid = (resetFid != 0xFFu) ? remCid : 0u;
 			WriteU8(sb0 + 0x18u + 0x02u, resetFid);
@@ -1828,6 +1875,68 @@ namespace Smash4Online::Detail
 			WriteU8(sb0 + 0x18u + 0x04u, resetCid);
 			WriteU8(sb0 + 0x18u + 0x07u, resetFid);
 			WriteU8(sb0 + 0x18u + 0x08u, resetCid);
+			if (inRoomNow)
+			{
+				// Prevent stale Slot 0 Mario / remote portrait flash on Match -> CSS frames 0..21
+				// before Room localSlot transition commits: seed each non-local Room slot from
+				// rmRet or clear it cleanly to Empty (kind=1, fid=0xFF, non-Mii +0x38/+0x3C/+0x40 cleared).
+				const bool wantTeamsRet = (rmRet.teamsMode != BrawlOnlineCore::RoomTeamsMode::Ffa);
+				for (int s = 0; s < 4; ++s)
+				{
+					if (s == retSlot)
+						continue;
+					uint8_t oKind = 1u;
+					uint8_t oFid = 0xFFu;
+					uint8_t oCid = 0u;
+					uint8_t oTeam = 0u;
+					if (rmRet.inRoom && s < static_cast<int>(rmRet.slots.size()))
+					{
+						const auto& sl = rmRet.slots[s];
+						ResolveRoomPostMatchOtherSlotSeed(
+							true, sl.occupied, sl.sittingOut, sl.watching,
+							sl.fighterId, sl.costumeId, rmRet.set.game, rmRet.roomStatus,
+							oKind, oFid, oCid);
+						oTeam = wantTeamsRet ? sl.team : 0u;
+					}
+					const uint32_t sbOther = kVaCssSelectionBlock + static_cast<uint32_t>(s) * kCssSlotStride;
+					if (IsGuestWritable(sbOther + 0x18u, 0x44u))
+					{
+						WriteU8(sbOther + 0x18u + 0x02u, oFid);
+						WriteU8(sbOther + 0x18u + 0x03u, 0xFFu);
+						WriteU8(sbOther + 0x18u + 0x04u, oCid);
+						WriteU8(sbOther + 0x18u + 0x05u, oTeam);
+						WriteU8(sbOther + 0x18u + 0x06u, oKind);
+						WriteU8(sbOther + 0x18u + 0x07u, oFid);
+						WriteU8(sbOther + 0x18u + 0x08u, oCid);
+						WriteU8(sbOther + 0x18u + 0x09u, static_cast<uint8_t>(s));
+						ClearNonMiiCssSlotCustomMoveFields(sbOther, oKind, oFid);
+					}
+				}
+			}
+			else
+			{
+				// In 1v1 modes (Unranked/Ranked/Direct), always clear non-local slots 1..3 cleanly
+				// including custom-move fields (+0x38/+0x3C/+0x40) so neither stale P2 fighter cards
+				// nor the grey O equip_mc ring can survive Match -> CSS or SSS -> CSS transitions.
+				for (int s = 1; s < 4; ++s)
+				{
+					const uint32_t sbOther = kVaCssSelectionBlock + static_cast<uint32_t>(s) * kCssSlotStride;
+					if (IsGuestWritable(sbOther + 0x18u, 0x44u))
+					{
+						WriteU8(sbOther + 0x18u + 0x02u, 0xFFu);
+						WriteU8(sbOther + 0x18u + 0x03u, 0xFFu);
+						WriteU8(sbOther + 0x18u + 0x04u, 0u);
+						WriteU8(sbOther + 0x18u + 0x05u, 0u);
+						WriteU8(sbOther + 0x18u + 0x06u, 1u);
+						WriteU8(sbOther + 0x18u + 0x07u, 0xFFu);
+						WriteU8(sbOther + 0x18u + 0x08u, 0u);
+						WriteU8(sbOther + 0x18u + 0x09u, static_cast<uint8_t>(s));
+						ClearNonMiiCssSlotCustomMoveFields(sbOther, 1u, 0xFFu);
+					}
+				}
+				if (!stayPairedActive)
+					g_forceClear1v1P2Panel.store(true, std::memory_order_release);
+			}
 			// Restore complete custom Mii selection fields (+0x0C..+0x40 + GuestMiiManager CSP)
 			// alongside resetFid/resetCid so CSS rematch displays and launches the player's actual
 			// custom Mii (e.g. BRAWLER1232) instead of reverting to default 1111 on Vanilla or 4xM.
@@ -1853,7 +1962,7 @@ namespace Smash4Online::Detail
 				}
 				else
 				{
-					WriteBE32(sb0 + 0x18u + kCssSelMiiSlotOffset, ForGloryOnline::Hygiene::kInvalidMiiSaveSlot);
+					ClearNonMiiCssSlotCustomMoveFields(sb0, (resetFid == 0xFFu) ? 1u : 2u, resetFid);
 				}
 			}
 			// Preserve clamped Room/Direct handicap across post-match return; zero strictly outside handicap-enabled modes.
@@ -1950,7 +2059,20 @@ namespace Smash4Online::Detail
 				}
 			}
 		}
-		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
+		const State stUnpaused = g_state.load(std::memory_order_relaxed);
+		if (stUnpaused == State::InMatchRollback && meleePause >= 0x10000000u)
+		{
+			PauseHookDecision decision{};
+			{
+				std::lock_guard lk(g_mtx);
+				decision = EvaluateOnlinePauseUnpausedHook(
+					stUnpaused, g_inRoomSessionMode, g_roomRules.pauseNormal,
+					g_activeSetup.pauseEnabled, g_activeSetup.rankedMode, g_activeSetup.startNetSession);
+			}
+			if (decision.blockPauseEntryFlag && IsGuestWritable(meleePause + 0x18Eu, 1u))
+				WriteU8(meleePause + 0x18Eu, 0u);
+		}
+		if (stUnpaused == State::LaunchingMatch)
 		{
 			static const uint32_t kTestWarmupTicks = []() -> uint32_t {
 				if (const char* v = std::getenv("CEMU_ROLLBACK_TEST_WARMUP_TICKS"); v && v[0])
@@ -2006,26 +2128,26 @@ namespace Smash4Online::Detail
 		const State st = g_state.load(std::memory_order_relaxed);
 		if (st == State::InMatchRollback)
 		{
-			bool blockPause = false;
-			bool peerDisc = false;
+			PauseHookDecision decision{};
 			{
 				std::lock_guard lk(g_mtx);
-				const bool pauseAllowed = ResolveEffectiveMatchPauseEnabled(
-					g_inRoomSessionMode, g_roomRules.pauseNormal, g_activeSetup.pauseEnabled);
-				blockPause = (g_activeSetup.rankedMode || g_activeSetup.startNetSession) && !pauseAllowed;
-				peerDisc = g_peerDisconnectedLatched;
+				const bool peerDisc = g_peerDisconnectedLatched || Rollback::HasPeerDisconnected();
+				decision = EvaluateOnlinePauseUpdatePausedHook(
+					st, g_inRoomSessionMode, g_roomRules.pauseNormal,
+					g_activeSetup.pauseEnabled, g_activeSetup.rankedMode, g_activeSetup.startNetSession,
+					peerDisc);
 			}
-			if (peerDisc || Rollback::HasPeerDisconnected())
+			if (decision.forceUnpauseFlag && meleePause >= 0x10000000u && IsGuestWritable(meleePause + 0xD0u, 1u))
+				WriteU8(meleePause + 0xD0u, 0u);
+			if (decision.clearGlobalPauseMask)
 			{
-				// PreventPauseStranding: clear PauseMgr mask (0x10496A48 = 0) if the remote peer
-				// hard-killed while owning Room/Direct pause so Peer A resumes/aborts cleanly.
 				constexpr uint32_t kVaGlobalPauseMask = 0x10496A48u;
 				if (memory_isAddressRangeAccessible(kVaGlobalPauseMask, 4u))
 					WriteBE32(kVaGlobalPauseMask, 0u);
-				return PoyoBridge::GuestHookAction::RunOriginal;
 			}
-			if (blockPause)
-				return PoyoBridge::GuestHookAction::Return;
+			// NEVER return GuestHookAction::Return from UpdatePaused: retail 0x02FC5A80..0x02FC5B10
+			// must run with *(meleePause + 0xD0) == 0 to execute the native unpause pipeline.
+			return PoyoBridge::GuestHookAction::RunOriginal;
 		}
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
@@ -2167,6 +2289,10 @@ namespace Smash4Online
 		PoyoBridge::RegisterGuestHook(0x02176C80u, &HookSeqUpdate, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x0217721Cu, &HookLaunchMelee, nullptr, false);
 		PoyoBridge::RegisterGuestHook(0x02FF69A8u, &HookOnSimStart, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerOnLoadComplete, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))
+			PoyoBridge::RegisterGuestHook(kVaStageManagerOnLoadComplete, &HookStageManagerOnLoadComplete, nullptr, true);
+		if (PoyoBridge::VerifyGuestSig4(kVaStageManagerInitPostLoad, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }))
+			PoyoBridge::RegisterGuestHook(kVaStageManagerInitPostLoad, &HookStageManagerInitPostLoad, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x030B6B74u, &HookSetSlotKeyConfig, nullptr, true);
 		if (PoyoBridge::VerifyGuestSig4(0x02A476FCu, { 0x7C0802A6u, 0x9421FFC8u, 0x93E10034u, 0x7C7F1B78u }))
 			PoyoBridge::RegisterGuestHook(0x02A476FCu, &HookPadDeviceMapperCheckAndRebindSlot, nullptr, true);

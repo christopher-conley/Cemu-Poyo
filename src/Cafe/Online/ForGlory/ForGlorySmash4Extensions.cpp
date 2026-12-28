@@ -932,9 +932,11 @@ namespace ForGloryOnline::Extensions
 		{
 			const bool online = ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode();
 			const bool roomSusp = st.roomSuspendedModRuleset.load(std::memory_order_acquire);
-			// Only allow ModRulesetPlugin to mutate guest appState/sys_buf when actively in Online Mode
-			// and not suspended for a custom Online Room; pure Offline Smash / 4xM always persists untouched.
+			// Only allow ModRulesetPlugin online overlay to mutate guest appState/sys_buf when actively
+			// in Online Mode and not suspended for a custom Online Room; offline 4xM/mods always persist untouched,
+			// while Vanilla local competitive seeding runs strictly offline on verified Vanilla hashes only.
 			const bool allowOverlayNow = online && !roomSusp;
+			st.modRuleset.set_online_mode(online);
 			st.modRuleset.set_suspended_for_online_room(!allowOverlayNow);
 			const bool protectDiskRuleset = online && st.modRuleset.is_overlay_active();
 			std::lock_guard lk(st.saveRestoreMtx);
@@ -947,6 +949,14 @@ namespace ForGloryOnline::Extensions
 			if (!st.armed.load(std::memory_order_acquire))
 				return;
 			SyncModRulesetOnlineGate(st);
+		}
+		void RecordLocalSaveWriteSwitches(ExtensionsState& st, uint64_t filePos, const uint8_t* data, size_t len) noexcept
+		{
+			{
+				std::lock_guard lk(st.saveRestoreMtx);
+				st.saveUnlock.sync_disk_baseline_switches(filePos, data, len);
+			}
+			st.modRuleset.on_local_system_data_flushed(filePos, data, len);
 		}
 	} // namespace
 
@@ -1046,6 +1056,12 @@ namespace ForGloryOnline::Extensions
 			std::lock_guard lk(st.saveRestoreMtx);
 			st.saveUnlock.set_mod_ruleset_overlay_active(online && active);
 		});
+		st.modRuleset.set_after_vanilla_local_sys_buf_seed_callback(
+			[&st](uint64_t filePos, const uint8_t* data, size_t len) {
+				std::lock_guard lk(st.saveRestoreMtx);
+				st.saveUnlock.sync_disk_baseline_switches(filePos, data, len);
+			});
+		st.modRuleset.set_vanilla_local_seeding_enabled(true);
 		(void)st.modRuleset.install_hooks();
 		const bool modRulesActive = st.modRuleset.resolve_from_host_context();
 		SyncModRulesetOnlineGate(st);
@@ -1214,6 +1230,7 @@ namespace ForGloryOnline::Extensions
 		st.miiOffscreenBakeUntilMs.store(0u, std::memory_order_release);
 		st.miiTrophyFallback.shutdown();
 		st.modRuleset.uninstall_hooks();
+		st.modRuleset.reset_state();
 		st.host.UnregisterAllHooks();
 		{
 			std::lock_guard lk(st.saveRestoreMtx);
@@ -1253,8 +1270,7 @@ namespace ForGloryOnline::Extensions
 		}
 		ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().SetBootSdSuppressActive(bootSdSuppress);
 		SyncModRulesetOnlineGate(st);
-		if (ForGloryOnline::Hygiene::GlobalOnlineSessionBoundary().IsOnlineMode())
-			st.modRuleset.on_scene_change(sceneName);
+		st.modRuleset.on_scene_change(sceneName);
 	}
 
 	smash4_online::Wave1QueueGatePolicy GetWave1QueueGatePolicy() noexcept
@@ -1399,6 +1415,8 @@ namespace ForGloryOnline::Extensions
 		snapshotSpan(kMiiFightersProtectedSpan.start, kMiiFightersProtectedSpan.end);
 		if (protectModRuleset)
 			snapshotSpan(kModRulesetProtectedSpan.start, kOptionsNoticeFlagsOff + 4u);
+		else if (!boundary.IsOnlineMode())
+			RecordLocalSaveWriteSwitches(st, filePos, data, len);
 		if (restore.spans.empty())
 			return;
 
@@ -1476,6 +1494,15 @@ namespace ForGloryOnline::Extensions
 			return false;
 		std::lock_guard lk(st.rankedSssMtx);
 		return st.rankedSss.is_active();
+	}
+
+	bool IsRankedSssSceneReadyForOverlay() noexcept
+	{
+		auto& st = State();
+		if (!st.armed.load(std::memory_order_acquire))
+			return false;
+		std::lock_guard lk(st.rankedSssMtx);
+		return st.rankedSss.is_scene_ready_for_overlay();
 	}
 
 	bool IsRankedSssWaitingPeerTimedOut() noexcept
@@ -2085,7 +2112,7 @@ namespace ForGloryOnline::Extensions
 			vp.window_h = windowH;
 		}
 		std::lock_guard lk(st.rankedSssOverlayMtx);
-		if (!st.armed.load(std::memory_order_acquire) || !st.rankedSss.is_active())
+		if (!st.armed.load(std::memory_order_acquire) || !st.rankedSss.is_scene_ready_for_overlay())
 			return;
 		ImDrawList* bgList = ImGui::GetBackgroundDrawList();
 		ImDrawList* fgList = ImGui::GetForegroundDrawList();

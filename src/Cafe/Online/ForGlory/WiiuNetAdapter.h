@@ -109,6 +109,33 @@ namespace Rollback
 		std::array<wiiunet::InputBlob, wiiunet::kMaxPlayers> rawBlobs{};
 	};
 
+	struct WiiuNetPeerSlowState
+	{
+		bool connected = false;
+		bool behindKnown = false;
+		bool behind = false;
+		bool inferredBehind = false;
+		uint8_t fpsHint = 0u;
+		double observedFps = 0.0;
+	};
+
+	struct WiiuNetSlowPeerTelemetry
+	{
+		bool connected = false;
+		bool localBehind = false;
+		bool followingPeer = false;
+		uint8_t remoteBehindMask = 0u;
+		int localSlot = 0;
+		int numPlayers = 2;
+		int slowestPeerSlot = -1;
+		double slowestPeerFps = 0.0;
+		double followSpeed = 1.0;
+		uint64_t ownLateFrames = 0u;
+		uint64_t followedFrames = 0u;
+		wiiunet::QualityCause qualityCause = wiiunet::QualityCause::kLink;
+		std::array<WiiuNetPeerSlowState, wiiunet::kMaxPlayers> peers{};
+	};
+
 	struct WiiuNetAdapterStats
 	{
 		uint64_t framesSimulated = 0;
@@ -537,6 +564,25 @@ namespace Rollback
 	bool IsLocalGcTriggerFixEffective() noexcept;
 	uint8_t GetLocalGcTriggerFixThreshold() noexcept;
 
+	// Computes the exact target future frame for InputSuggest / kEarlyInput packets,
+	// matching RollbackSession::submit_local_input() (`current_frame_ + local_delay`).
+	inline constexpr int32_t ComputeEarlyInputTargetFrame(int32_t currentFrame, int32_t localDelay) noexcept
+	{
+		const int64_t f = (currentFrame > 0) ? static_cast<int64_t>(currentFrame) : 0ll;
+		const int64_t d = static_cast<int64_t>(std::clamp<int32_t>(localDelay, 0, wiiunet::kMaxLocalDelay));
+		const int64_t sum = f + d;
+		return (sum > static_cast<int64_t>(std::numeric_limits<int32_t>::max()))
+			? std::numeric_limits<int32_t>::max()
+			: static_cast<int32_t>(sum);
+	}
+
+	// Encodes kEarlyInput packet flags cleanly from GenericFollowUpThrottle's `isFollowUp`
+	// bit (never leaking InputBlob's `kInputFlagConnected` bit into kEarlyFlagFollowUp).
+	inline constexpr uint8_t ComputeEarlyInputFlags(bool isFollowUp) noexcept
+	{
+		return isFollowUp ? wiiunet::kEarlyFlagFollowUp : 0u;
+	}
+
 	// Hostile-float-safe pacing adjustment helper (shared with RollbackNet::PaceAndSampleSubframe).
 	inline int64_t ComputeRollbackPacingAdjustmentNs(float rawAhead) noexcept
 	{
@@ -548,6 +594,24 @@ namespace Rollback
 		if (ahead < -0.5f)
 			return std::max<int64_t>(-1'500'000LL, static_cast<int64_t>(ahead * 750'000.0f));
 		return 0;
+	}
+
+	// Pure BrawlOnline-parity own-late detector (LATE_MS = 2.0 ms) excluding frames preceded
+	// by rollbacks, network stalls, or discrete catchup. Compares frame completion against
+	// max(prevPeriodUs, baseUs) so catchup speedup never falsely penalizes a healthy 60 FPS PC.
+	inline bool IsLocalFrameOwnLateUs(uint64_t nowEntryUs,
+	                                  uint64_t prevDueUs,
+	                                  uint64_t prevPeriodUs,
+	                                  uint64_t baseUs,
+	                                  bool prevHadRollbackOrStall,
+	                                  uint64_t lateMarginUs = 2000ull) noexcept
+	{
+		if (prevHadRollbackOrStall || prevDueUs == 0u)
+			return false;
+		const uint64_t clampedBase = (baseUs > 0u) ? baseUs : 16683ull;
+		const uint64_t refPeriod = std::max(prevPeriodUs, clampedBase);
+		const uint64_t targetDue = prevDueUs + refPeriod;
+		return (nowEntryUs > targetDue) && ((nowEntryUs - targetDue) > lateMarginUs);
 	}
 
 	// Unified frame pacing period calculator for WiiuNetAdapter::PaceAndSampleSubframe:
@@ -782,6 +846,10 @@ namespace Rollback
 		wiiunet::SessionStats SessionStats() const noexcept { return m_session.stats(); }
 		wiiunet::TransportStats TransportStats() const noexcept { return m_transport.stats(); }
 		WiiuNetAdapterStats AdapterStats() const noexcept;
+		WiiuNetSlowPeerTelemetry SlowPeerTelemetry() const noexcept;
+		// Lock-free active follow speed scale in [0.50, 1.0] (1.0 when idle/disconnected/not following)
+		// for zero-stutter host audio rate-matching in Rollback.cpp without header coupling.
+		static double ActiveSlowPaceRate() noexcept;
 		std::string LastError() const { return m_lastError; }
 
 		// Zero-allocation non-blocking UDP receive drain + tick_network + outbox flush.
@@ -811,6 +879,8 @@ namespace Rollback
 		uint64_t Frame0BarrierWaitUs() const noexcept { return m_lastFrame0BarrierWaitUs; }
 		uint64_t StalePingPongDroppedCount() const noexcept { return m_stalePingPongDropped; }
 		uint64_t PreFrame0InputSuppressedCount() const noexcept { return m_preFrame0InputSuppressed; }
+		const wiiunet::GenericEarlySendDamper& EarlySendDamper() const noexcept { return m_earlyDamper; }
+		int32_t LastEarlyTargetFrame() const noexcept { return m_lastEarlyTargetFrame; }
 
 		// Explicit authenticated kGameSetupAction kind confirming a peer actually reached
 		// StepSession(frame 0) (not merely pre-seeded neutral delay frames [0..localDelay-1]).
@@ -852,6 +922,10 @@ namespace Rollback
 		// Updates local input delay safely before Frame 0 steps (or queues it for the next match in a set).
 		// Returns true if the active session config was updated immediately (or not yet started).
 		bool UpdateLocalDelayBeforeStart(int delay) noexcept;
+
+		// Samples verified 2-leg peer RTT and jitter in ms for a specific remote peer slot
+		// (from RollbackSession kPing/kPong, falling back to verified 2-leg RelayClient RTT).
+		bool SampleVerifiedPeerRttAndJitterForSlot(int remoteSlot, float& outRttMs, float& outJitterMs) const noexcept;
 
 		// Samples verified 2-leg peer RTT in ms (from RollbackSession kPing/kPong or verified
 		// RelayClient direct/relayed e2e RTT; never 1-leg relay RTT and never 0ms).
@@ -965,6 +1039,10 @@ namespace Rollback
 		double m_deferLateRxMsOverride = -1.0;
 
 		uint64_t m_nextFrameWallUs = 0u;
+		uint64_t m_prevFrameNominalPeriodUs = 16683ull;
+		bool m_prevFrameHadSchedule = false;
+		bool m_prevFrameRollbackOrStall = false;
+		bool m_prevFrameRolledBack = false;
 		uint64_t m_framesSimulated = 0u;
 		bool m_frame0BarrierPending = false;
 		bool m_inFrame0Barrier = false;
@@ -985,6 +1063,8 @@ namespace Rollback
 		uint32_t m_setupActionSeq = 0u;
 		uint32_t m_matchIndex = 0u;
 		bool m_hasLastEarly = false;
+		int32_t m_lastEarlyTargetFrame = -1;
+		int32_t m_lastConfirmedDamperFrame = -1;
 		wiiunet::InputBlob m_lastSentLocal{};
 		wiiunet::InputBlob m_lastEarlyPayload{};
 		std::vector<ReceivedSetupAction> m_rxSetupActions;

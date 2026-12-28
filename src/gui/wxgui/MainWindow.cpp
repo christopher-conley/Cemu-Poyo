@@ -519,6 +519,7 @@ bool MainWindow::InstallUpdate(const fs::path& metaFilePath)
 
 bool MainWindow::FileLoad(const fs::path launchPath, wxLaunchGameEvent::INITIATED_BY initiatedBy)
 {
+	cemuLog_log(LogType::Force, "[Startup] FileLoad");
 	TitleInfo launchTitle{ launchPath };
 	if (launchTitle.IsValid())
 	{
@@ -639,7 +640,9 @@ bool MainWindow::FileLoad(const fs::path launchPath, wxLaunchGameEvent::INITIATE
     }
 #endif
 
+	cemuLog_log(LogType::Force, "[Startup] CreateCanvas");
 	CreateCanvas();
+	cemuLog_log(LogType::Force, "[Startup] LaunchTitle");
 	CafeSystem::LaunchForegroundTitle();
 	RecreateMenu();
 	UpdateChildWindowTitleRunningState();
@@ -1514,14 +1517,36 @@ void MainWindow::OnKeyUp(wxKeyEvent& event)
 {
 	event.Skip();
 
-	if (swkbd_hasKeyboardInputHook() || WindowSystem::GetWindowInfo().chat_typing)
+	const bool isEsc = (event.GetKeyCode() == WXK_ESCAPE);
+	const uint64_t nowMs = WindowSystem::MonotonicNowMs();
+	const uint64_t untilMs = WindowSystem::GetWindowInfo().suppress_esc_hotkey_until_ms.load(std::memory_order_acquire);
+	if (WindowSystem::ShouldSuppressEscapeHotkeyOnKeyUp(
+			isEsc,
+			swkbd_hasKeyboardInputHook(),
+			WindowSystem::GetWindowInfo().chat_typing.load(std::memory_order_acquire),
+			m_suppressNextEscKeyUp,
+			nowMs,
+			untilMs))
+	{
 		return;
+	}
 
 	HotkeySettings::CaptureInput(event);
 }
 
 void MainWindow::OnKeyDown(wxKeyEvent& event)
 {
+	if (event.GetKeyCode() == WXK_ESCAPE)
+	{
+		const uint64_t nowMs = WindowSystem::MonotonicNowMs();
+		const uint64_t untilMs = WindowSystem::GetWindowInfo().suppress_esc_hotkey_until_ms.load(std::memory_order_acquire);
+		if (swkbd_hasKeyboardInputHook() ||
+		    WindowSystem::GetWindowInfo().chat_typing.load(std::memory_order_acquire) ||
+		    (untilMs != 0u && nowMs < untilMs))
+		{
+			m_suppressNextEscKeyUp = true;
+		}
+	}
 #if defined(__APPLE__)
        // On macOS, allow Cmd+Q to quit the application
     if (event.CmdDown() && event.GetKeyCode() == 'Q')

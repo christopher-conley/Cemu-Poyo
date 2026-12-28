@@ -279,6 +279,12 @@ namespace
 	}
 
 	// ---- Extracted bitmap font storage ----
+	// ImFontAtlasBuildPackCustomRects packs AddCustomRectFontGlyph rects with 0px padding
+	// (TexGlyphPadding does not apply to CustomRects). Reserve a 2px transparent moat on
+	// all 4 sides of every custom glyph so Vulkan bilinear filtering never bleeds opaque
+	// texels from adjacent glyphs across U0/V0/U1/V1.
+	constexpr int kGlyphAtlasPad = 2;
+
 	struct PackedGlyph
 	{
 		ImWchar cp = 0;
@@ -298,15 +304,28 @@ namespace
 		float ascent = 28.0f;
 		float descent = -4.0f;
 		float spaceAdvance = 10.0f;
+		bool isTintableWhiteMask = true;
 		std::vector<PackedGlyph> glyphs;
 		ImFont* imFont = nullptr;
 	};
 
 	void DownsampleGlyphRgba(const DecodedImage& src, int sx, int sy, int sw, int sh,
-	                         int dw, int dh, std::vector<uint8_t>& outRgba)
+	                         int dw, int dh, bool whiteTransparentBg, std::vector<uint8_t>& outRgba)
 	{
 		outRgba.assign(static_cast<size_t>(dw) * dh * 4, 0);
-		if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+		if (whiteTransparentBg)
+		{
+			for (size_t i = 0; i < outRgba.size(); i += 4)
+			{
+				outRgba[i + 0] = 255;
+				outRgba[i + 1] = 255;
+				outRgba[i + 2] = 255;
+				outRgba[i + 3] = 0;
+			}
+		}
+		if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+		    src.w == 0 || src.h == 0 ||
+		    src.rgba.size() < static_cast<size_t>(src.w) * src.h * 4)
 			return;
 		const float xRatio = static_cast<float>(sw) / static_cast<float>(dw);
 		const float yRatio = static_cast<float>(sh) / static_cast<float>(dh);
@@ -314,14 +333,14 @@ namespace
 		{
 			const float fy0 = static_cast<float>(dy) * yRatio;
 			const float fy1 = fy0 + yRatio;
-			const int iy0 = std::max(0, static_cast<int>(std::floor(fy0)));
-			const int iy1 = std::min(sh, static_cast<int>(std::ceil(fy1)));
+			const int iy0 = std::clamp(static_cast<int>(std::floor(fy0)), 0, sh);
+			const int iy1 = std::clamp(static_cast<int>(std::ceil(fy1)), 0, sh);
 			for (int dx = 0; dx < dw; ++dx)
 			{
 				const float fx0 = static_cast<float>(dx) * xRatio;
 				const float fx1 = fx0 + xRatio;
-				const int ix0 = std::max(0, static_cast<int>(std::floor(fx0)));
-				const int ix1 = std::min(sw, static_cast<int>(std::ceil(fx1)));
+				const int ix0 = std::clamp(static_cast<int>(std::floor(fx0)), 0, sw);
+				const int ix1 = std::clamp(static_cast<int>(std::ceil(fx1)), 0, sw);
 
 				double sumA = 0.0, sumR = 0.0, sumG = 0.0, sumB = 0.0, sumW = 0.0;
 				for (int iy = iy0; iy < iy1; ++iy)
@@ -378,7 +397,8 @@ namespace
 	}
 
 	bool BuildExtractedFont(const std::vector<uint8_t>& fgb, const DecodedImage& atlas,
-	                        float targetSize, bool isExtraIcons, ExtractedBitmapFont& out)
+	                        float targetSize, bool isExtraIcons, bool condenseWideHyphen,
+	                        ExtractedBitmapFont& out)
 	{
 		if (fgb.size() < 16 || std::memcmp(fgb.data(), "FGB", 3) != 0)
 			return false;
@@ -393,6 +413,7 @@ namespace
 		out.ascent = asc * scale;
 		out.descent = -(em - asc) * scale;
 		out.spaceAdvance = em * 0.28f * scale;
+		out.isTintableWhiteMask = !isExtraIcons;
 
 		for (uint32_t i = 0; i < count; ++i)
 		{
@@ -416,7 +437,7 @@ namespace
 			float finalAdv = adv * scale;
 			// Nintendo's Japanese Folk display font draws ASCII '-' (0x2D) at en-dash width.
 			// Condense only Folk's wide '-' horizontally to crisp standard ASCII hyphen proportions.
-			if (!isExtraIcons && cp == 0x2Du && targetSize >= 32.0f && static_cast<float>(dw) > targetSize * 0.36f)
+			if (!isExtraIcons && condenseWideHyphen && cp == 0x2Du && static_cast<float>(dw) > targetSize * 0.36f)
 			{
 				dw = std::max(2, static_cast<int>(std::lround(static_cast<float>(dw) * 0.52f)));
 				finalAdv = std::max(static_cast<float>(dw) + std::max(2.0f, static_cast<float>(bearX) * scale * 2.0f),
@@ -429,7 +450,7 @@ namespace
 			pg.bearX = static_cast<float>(bearX) * scale;
 			pg.bearY = static_cast<float>(bearY) * scale;
 			pg.advance = finalAdv;
-			DownsampleGlyphRgba(atlas, gx, gy, gw, gh, dw, dh, pg.rgba);
+			DownsampleGlyphRgba(atlas, gx, gy, gw, gh, dw, dh, out.isTintableWhiteMask, pg.rgba);
 			out.glyphs.push_back(std::move(pg));
 		}
 		return !out.glyphs.empty();
@@ -680,6 +701,7 @@ namespace
 	std::atomic<bool> g_cssMetricsFromPatch{ false };
 	std::atomic<uint64_t> g_cssMetricsPackSig{ UINT64_MAX };
 	ExtractedBitmapFont g_folkDisplay;
+	ExtractedBitmapFont g_folkSmall;
 	ExtractedBitmapFont g_gothicBody;
 	ExtractedBitmapFont g_gothicSmall;
 	ExtractedBitmapFont g_extraIcons;
@@ -1013,29 +1035,30 @@ namespace
 
 		std::vector<uint8_t> fgbBuf, nutBuf;
 		DecodedImage img;
-		ExtractedBitmapFont folkDisp, gothicBody, gothicSmall, extraIcons;
+		ExtractedBitmapFont folkDisp, folkSmall, gothicBody, gothicSmall, extraIcons;
 		bool okFolk = false, okGothic = false, okExtra = false;
 
 		if (ReadResourceBlob(resMap, lsMap, "/ui/font/lumen/static/Folk/Folk.fgb", kFontPack, fontPack, fontPackKey, fgbBuf) &&
 		    ReadResourceBlob(resMap, lsMap, "/ui/font/lumen/static/Folk/Folk_00000000.nut", kFontPack, fontPack, fontPackKey, nutBuf) &&
 		    DecodeFontNut(nutBuf, true, img))
 		{
-			okFolk = BuildExtractedFont(fgbBuf, img, 40.0f, false, folkDisp);
+			okFolk = BuildExtractedFont(fgbBuf, img, 40.0f, false, true, folkDisp) &&
+			         BuildExtractedFont(fgbBuf, img, 20.0f, false, true, folkSmall);
 		}
 
 		if (ReadResourceBlob(resMap, lsMap, "/ui/font/lumen/static/Gothic/Gothic.fgb", kFontPack, fontPack, fontPackKey, fgbBuf) &&
 		    ReadResourceBlob(resMap, lsMap, "/ui/font/lumen/static/Gothic/Gothic_00000000.nut", kFontPack, fontPack, fontPackKey, nutBuf) &&
 		    DecodeFontNut(nutBuf, true, img))
 		{
-			okGothic = BuildExtractedFont(fgbBuf, img, 28.0f, false, gothicBody) &&
-			           BuildExtractedFont(fgbBuf, img, 18.0f, false, gothicSmall);
+			okGothic = BuildExtractedFont(fgbBuf, img, 28.0f, false, false, gothicBody) &&
+			           BuildExtractedFont(fgbBuf, img, 18.0f, false, false, gothicSmall);
 		}
 
 		if (ReadResourceBlob(resMap, lsMap, "/ui/font/lumen_extra/lumen_extra.fgb", kFontPack, fontPack, fontPackKey, fgbBuf) &&
 		    ReadResourceBlob(resMap, lsMap, "/ui/font/lumen_extra/lumen_extra_00000000.nut", kFontPack, fontPack, fontPackKey, nutBuf) &&
 		    DecodeFontNut(nutBuf, false, img))
 		{
-			okExtra = BuildExtractedFont(fgbBuf, img, 24.0f, true, extraIcons);
+			okExtra = BuildExtractedFont(fgbBuf, img, 24.0f, true, false, extraIcons);
 		}
 
 		Palette pal{};
@@ -1043,11 +1066,15 @@ namespace
 		ProbeCharaLmHeaderMetrics(&resMap, &lsMap);
 		ProbeUiCharacterDbCostumeCounts(&resMap, &lsMap);
 
-		size_t nFolk = 0, nGothicBody = 0, nGothicSmall = 0, nIcons = 0;
+		size_t nFolk = 0, nFolkSmall = 0, nGothicBody = 0, nGothicSmall = 0, nIcons = 0;
 		{
 			std::lock_guard lk(g_mtx);
 			g_palette = pal;
-			if (okFolk) g_folkDisplay = std::move(folkDisp);
+			if (okFolk)
+			{
+				g_folkDisplay = std::move(folkDisp);
+				g_folkSmall = std::move(folkSmall);
+			}
 			if (okGothic)
 			{
 				g_gothicBody = std::move(gothicBody);
@@ -1055,6 +1082,7 @@ namespace
 			}
 			if (okExtra) g_extraIcons = std::move(extraIcons);
 			nFolk = okFolk ? g_folkDisplay.glyphs.size() : 0;
+			nFolkSmall = okFolk ? g_folkSmall.glyphs.size() : 0;
 			nGothicBody = okGothic ? g_gothicBody.glyphs.size() : 0;
 			nGothicSmall = okGothic ? g_gothicSmall.glyphs.size() : 0;
 			nIcons = okExtra ? g_extraIcons.glyphs.size() : 0;
@@ -1066,8 +1094,8 @@ namespace
 			ImGui_MarkCustomAtlasDirty();
 
 		cemuLog_log(LogType::Force,
-			"[Smash4Theme] Extracted Smash 4 UI assets (Folk={} [{}g], Gothic={} [{}g/{}g], Icons={} [{}g], paletteLm={})",
-			okFolk ? 1 : 0, nFolk,
+			"[Smash4Theme] Extracted Smash 4 UI assets (Folk={} [{}g/{}g], Gothic={} [{}g/{}g], Icons={} [{}g], paletteLm={})",
+			okFolk ? 1 : 0, nFolk, nFolkSmall,
 			okGothic ? 1 : 0, nGothicBody, nGothicSmall,
 			okExtra ? 1 : 0, nIcons,
 			pal.extractedFromGame ? 1 : 0);
@@ -1088,7 +1116,8 @@ namespace
 		for (auto& g : f.glyphs)
 		{
 			const ImVec2 off(g.bearX, f.ascent - g.bearY);
-			g.customRectIdx = atlas->AddCustomRectFontGlyph(f.imFont, g.cp, g.w, g.h, g.advance, off);
+			g.customRectIdx = atlas->AddCustomRectFontGlyph(
+				f.imFont, g.cp, g.w + 2 * kGlyphAtlasPad, g.h + 2 * kGlyphAtlasPad, g.advance, off);
 		}
 	}
 
@@ -1101,6 +1130,7 @@ namespace
 		f.imFont->Descent = f.descent;
 		if (ImFontGlyph* sp = const_cast<ImFontGlyph*>(f.imFont->FindGlyphNoFallback(0x0020u)))
 			sp->AdvanceX = f.spaceAdvance;
+		const uint8_t padRgb = f.isTintableWhiteMask ? 255u : 0u;
 		for (const auto& g : f.glyphs)
 		{
 			if (g.customRectIdx < 0 || g.customRectIdx >= atlas->CustomRects.Size)
@@ -1108,24 +1138,57 @@ namespace
 			const ImFontAtlasCustomRect* rect = atlas->GetCustomRectByIndex(g.customRectIdx);
 			if (!rect || !rect->IsPacked())
 				continue;
+
+			// 1. Clear the entire packed rect (including the 2px moat on all 4 sides) to alpha=0.
+			//    Use RGB=255 for tintable white-mask text fonts (matching ImFontAtlas::GetTexDataAsRGBA32)
+			//    to avoid dark bilinear fringes, and RGB=0 for black-outlined lumen_extra icons.
+			const int rx0 = std::max(0, static_cast<int>(rect->X));
+			const int ry0 = std::max(0, static_cast<int>(rect->Y));
+			const int rx1 = std::min(atlasW, static_cast<int>(rect->X) + static_cast<int>(rect->Width));
+			const int ry1 = std::min(atlasH, static_cast<int>(rect->Y) + static_cast<int>(rect->Height));
+			for (int py = ry0; py < ry1; ++py)
+			{
+				uint8_t* dstRow = rgbaPixels + (static_cast<size_t>(py) * atlasW + rx0) * 4;
+				for (int px = rx0; px < rx1; ++px, dstRow += 4)
+				{
+					dstRow[0] = padRgb;
+					dstRow[1] = padRgb;
+					dstRow[2] = padRgb;
+					dstRow[3] = 0u;
+				}
+			}
+
+			// 2. Stamp the glyph pixels strictly inside the padded inner sub-rect.
+			const int innerX = static_cast<int>(rect->X) + kGlyphAtlasPad;
+			const int innerY = static_cast<int>(rect->Y) + kGlyphAtlasPad;
+			if (innerX >= 0 && innerX < atlasW && g.w > 0 && g.h > 0 &&
+			    g.rgba.size() >= static_cast<size_t>(g.w) * g.h * 4)
+			{
+				const int copyW = std::min(g.w, atlasW - innerX);
+				for (int row = 0; row < g.h; ++row)
+				{
+					const int dstY = innerY + row;
+					if (dstY < 0 || dstY >= atlasH)
+						continue;
+					std::memcpy(
+						rgbaPixels + (static_cast<size_t>(dstY) * atlasW + innerX) * 4,
+						g.rgba.data() + static_cast<size_t>(row) * g.w * 4,
+						static_cast<size_t>(copyW) * 4);
+				}
+			}
+
+			// 3. Tighten ImFontGlyph geometry AND UVs strictly to the inner [g.w x g.h] glyph rect.
 			if (ImFontGlyph* ig = const_cast<ImFontGlyph*>(f.imFont->FindGlyphNoFallback(g.cp)))
 			{
 				ig->X0 = g.bearX;
 				ig->X1 = g.bearX + static_cast<float>(g.w);
 				ig->Y0 = f.ascent - g.bearY;
 				ig->Y1 = ig->Y0 + static_cast<float>(g.h);
+				ig->U0 = static_cast<float>(innerX) * atlas->TexUvScale.x;
+				ig->V0 = static_cast<float>(innerY) * atlas->TexUvScale.y;
+				ig->U1 = static_cast<float>(innerX + g.w) * atlas->TexUvScale.x;
+				ig->V1 = static_cast<float>(innerY + g.h) * atlas->TexUvScale.y;
 				ig->AdvanceX = g.advance;
-			}
-			for (int row = 0; row < g.h; ++row)
-			{
-				const int dstY = static_cast<int>(rect->Y) + row;
-				if (dstY < 0 || dstY >= atlasH) continue;
-				const int copyW = std::min(g.w, atlasW - static_cast<int>(rect->X));
-				if (copyW <= 0) continue;
-				std::memcpy(
-					rgbaPixels + (static_cast<size_t>(dstY) * atlasW + rect->X) * 4,
-					g.rgba.data() + static_cast<size_t>(row) * g.w * 4,
-					static_cast<size_t>(copyW) * 4);
 			}
 		}
 		f.imFont->BuildLookupTable();
@@ -1199,6 +1262,7 @@ Fonts GetFonts() noexcept
 		return out;
 	std::lock_guard lk(g_mtx);
 	out.display = g_folkDisplay.imFont;
+	out.displaySmall = g_folkSmall.imFont;
 	out.body = g_gothicBody.imFont;
 	out.small = g_gothicSmall.imFont;
 	out.icons = g_extraIcons.imFont;
@@ -1228,6 +1292,7 @@ void RegisterAtlasFonts(ImFontAtlas* atlas, void* fallbackTtfData, int fallbackT
 		return;
 	std::lock_guard lk(g_mtx);
 	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_folkDisplay);
+	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_folkSmall);
 	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_gothicBody);
 	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_gothicSmall);
 	RegisterOneFont(atlas, fallbackTtfData, fallbackTtfSize, g_extraIcons);
@@ -1240,6 +1305,7 @@ void StampAtlasPixels(ImFontAtlas* atlas, unsigned char* rgbaPixels, int atlasW,
 		return;
 	std::lock_guard lk(g_mtx);
 	FixMetricsAndStampOneFont(atlas, rgbaPixels, atlasW, atlasH, g_folkDisplay);
+	FixMetricsAndStampOneFont(atlas, rgbaPixels, atlasW, atlasH, g_folkSmall);
 	FixMetricsAndStampOneFont(atlas, rgbaPixels, atlasW, atlasH, g_gothicBody);
 	FixMetricsAndStampOneFont(atlas, rgbaPixels, atlasW, atlasH, g_gothicSmall);
 	FixMetricsAndStampOneFont(atlas, rgbaPixels, atlasW, atlasH, g_extraIcons);
@@ -1251,6 +1317,7 @@ void ClearAtlasRefs()
 		g_loaderThread.join();
 	std::lock_guard lk(g_mtx);
 	g_folkDisplay.imFont = nullptr;
+	g_folkSmall.imFont = nullptr;
 	g_gothicBody.imFont = nullptr;
 	g_gothicSmall.imFont = nullptr;
 	g_extraIcons.imFont = nullptr;

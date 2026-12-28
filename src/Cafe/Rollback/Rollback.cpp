@@ -7,6 +7,9 @@
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/WiiuNetAdapter.h"
+#endif
 #include "Cafe/GraphicPack/GraphicPack2.h"
 #include "Cafe/GraphicPack/GraphicPack2Patches.h"
 #include "Cafe/HW/Espresso/PPCState.h"
@@ -31,6 +34,7 @@
 #include "config/CemuConfig.h"
 #include "config/LaunchSettings.h"
 #include "input/InputManager.h"
+#include "input/api/Controller.h"
 #include "input/emulated/VPADController.h"
 #include "input/emulated/WPADController.h"
 
@@ -38,6 +42,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -188,6 +193,26 @@ namespace Rollback
 				g_tvAudio->NotifyDiscontinuity(rollbackFrames);
 			if (g_padAudio)
 				g_padAudio->NotifyDiscontinuity(rollbackFrames);
+		}
+
+		std::atomic<double> g_lastAudioSlowPaceRate{1.0};
+
+		void SyncHostAudioSlowPaceRate(double rate)
+		{
+			const double clamped = (std::isfinite(rate) && rate > 0.0 && rate < AudioLatencyRing::kSlowPaceEngageThreshold)
+				? std::clamp(rate, AudioLatencyRing::kMinSlowPaceRate, 1.0)
+				: 1.0;
+			const double prev = g_lastAudioSlowPaceRate.load(std::memory_order_acquire);
+			const bool wasSlow = prev < AudioLatencyRing::kSlowPaceEngageThreshold;
+			const bool nowSlow = clamped < AudioLatencyRing::kSlowPaceEngageThreshold;
+			if (wasSlow == nowSlow && std::abs(clamped - prev) < 0.002)
+				return;
+			g_lastAudioSlowPaceRate.store(clamped, std::memory_order_release);
+			std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+			if (g_tvAudio)
+				g_tvAudio->SetSlowPaceRate(clamped);
+			if (g_padAudio)
+				g_padAudio->SetSlowPaceRate(clamped);
 		}
 
 		bool HostAudioNeedsAdditionalBlocks()
@@ -648,7 +673,87 @@ namespace Rollback
 			return v;
 		}
 
+		uint32_t ConvertWiimoteButtonsToVpad(uint32_t w, uint8_t devType) noexcept
+		{
+			const bool isFreestyle = (devType == kWAPDevFreestyle || devType == kWAPDevMPLSFreeStyle);
+			uint32_t v = 0u;
+			if (isFreestyle)
+			{
+				if (w & kWPADButton_A)     v |= 0x8000u; // A
+				if (w & kWPADButton_B)     v |= 0x4000u; // B
+				if (w & kWPADButton_C)     v |= 0x2000u; // X
+				if (w & kWPADButton_2)     v |= 0x1000u; // Y
+				if (w & kWPADButton_Z)     v |= 0x0020u; // L
+				if (w & kWPADButton_1)     v |= 0x0040u; // ZR
+				if (w & kWPADButton_Plus)  v |= 0x0008u; // PLUS
+				if (w & kWPADButton_Minus) v |= 0x0004u; // MINUS
+				if (w & kWPADButton_Up)    v |= 0x0200u; // UP
+				if (w & kWPADButton_Down)  v |= 0x0100u; // DOWN
+				if (w & kWPADButton_Left)  v |= 0x0800u; // LEFT
+				if (w & kWPADButton_Right) v |= 0x0400u; // RIGHT
+			}
+			else
+			{
+				if (w & kWPADButton_2)     v |= 0x8000u; // A
+				if (w & kWPADButton_1)     v |= 0x4000u; // B
+				if (w & kWPADButton_B)     v |= 0x0020u; // L
+				if (w & kWPADButton_A)     v |= 0x0040u; // ZR
+				if (w & kWPADButton_Plus)  v |= 0x0008u; // PLUS
+				if (w & kWPADButton_Minus) v |= 0x0004u; // MINUS
+				if (w & kWPADButton_Right) v |= 0x0200u; // UP
+				if (w & kWPADButton_Left)  v |= 0x0100u; // DOWN
+				if (w & kWPADButton_Up)    v |= 0x0800u; // LEFT
+				if (w & kWPADButton_Down)  v |= 0x0400u; // RIGHT
+			}
+			return v;
+		}
+
 		std::atomic<int> g_liveDelayOverride{ -1 };
+		std::atomic<uint32_t> g_activeLocalKpadChannel{ 0u };
+		std::atomic<int64_t> g_lastNonGcReconnectMs{ 0 };
+
+		bool HasConnectedLocalController(EmulatedController& ctrl, bool allowThrottledReconnect)
+		{
+			bool anyReconnectable = false;
+			for (const auto& dev : ctrl.get_controllers())
+			{
+				if (!dev)
+					continue;
+				if (dev->is_connected())
+					return true;
+				const InputAPI::Type api = dev->api();
+				if (api == InputAPI::SDLController ||
+				    api == InputAPI::XInput ||
+				    api == InputAPI::DirectInput)
+				{
+					anyReconnectable = true;
+				}
+			}
+			if (allowThrottledReconnect && anyReconnectable)
+			{
+				const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count();
+				int64_t prevMs = g_lastNonGcReconnectMs.load(std::memory_order_relaxed);
+				if ((nowMs - prevMs) >= 500 &&
+				    g_lastNonGcReconnectMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel))
+				{
+					for (const auto& dev : ctrl.get_controllers())
+					{
+						if (!dev || dev->is_connected())
+							continue;
+						const InputAPI::Type api = dev->api();
+						if (api == InputAPI::SDLController ||
+						    api == InputAPI::XInput ||
+						    api == InputAPI::DirectInput)
+						{
+							if (dev->connect() && dev->is_connected())
+								return true;
+						}
+					}
+				}
+			}
+			return false;
+		}
 
 		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase)
 		{
@@ -659,6 +764,7 @@ namespace Rollback
 				return out;
 			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
 				return out;
+			const auto activeSrc = OnlinePlugin::GetActiveLocalPadSource();
 			if (g_net.IsSlotGC(g_net.LocalPlayer()))
 			{
 				GameCube::PadStatus gc{};
@@ -669,20 +775,56 @@ namespace Rollback
 					out.rawGC = gc;
 					return out;
 				}
-				if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(g_net.GcLocalPort(), gc, true))
+				if (activeSrc == OnlinePlugin::LocalPadSource::GameCube)
 				{
-					out.hasRawGC = true;
-					out.rawGC = gc;
-					return out;
+					const uint32_t localGcPort = g_net.GcLocalPort();
+					if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(localGcPort, gc, /*allowMappedFallback=*/false))
+					{
+						out.hasRawGC = true;
+						out.rawGC = gc;
+						return out;
+					}
+					for (uint32_t p = 0u; p < static_cast<uint32_t>(nsyshid::GameCubeAdapterDevice::kTotalGcPorts); ++p)
+					{
+						if (p == localGcPort)
+							continue;
+						if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(p, gc, /*allowMappedFallback=*/false))
+						{
+							out.hasRawGC = true;
+							out.rawGC = gc;
+							return out;
+						}
+					}
+					const uint32_t fallbackPort = (localGcPort < GameCube::kNumPorts) ? localGcPort : 0u;
+					if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(fallbackPort, gc, /*allowMappedFallback=*/true))
+					{
+						out.hasRawGC = true;
+						out.rawGC = gc;
+						return out;
+					}
+				}
+				else
+				{
+					if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(0u, gc, /*allowMappedFallback=*/true))
+					{
+						out.hasRawGC = true;
+						out.rawGC = gc;
+						return out;
+					}
 				}
 				out.hasRawGC = true;
 				out.rawGC = GameCube::PadStatus::Neutral();
 				return out;
 			}
-			const auto activeSrc = OnlinePlugin::GetActiveLocalPadSource();
-			auto sampleVpad0 = [&]() -> bool {
-				if (const auto controller = InputManager::instance().get_vpad_controller(0))
+			auto sampleVpad = [&](bool requireConnected) -> bool {
+				auto& im = InputManager::instance();
+				for (size_t ch = 0u; ch < InputManager::kMaxVPADControllers; ++ch)
 				{
+					const auto controller = im.get_vpad_controller(ch);
+					if (!controller)
+						continue;
+					if (requireConnected && !HasConnectedLocalController(*controller, /*allowThrottledReconnect=*/true))
+						continue;
 					VPADStatus_t st{};
 					BtnRepeat dummyRepeat{};
 					controller->VPADRead(st, dummyRepeat);
@@ -695,41 +837,77 @@ namespace Rollback
 				}
 				return false;
 			};
-			auto sampleWpad0 = [&]() -> bool {
-				if (const auto controller = InputManager::instance().get_wpad_controller(0))
+			auto sampleWpadChannel = [&](size_t ch, bool requireConnected) -> bool {
+				const auto controller = InputManager::instance().get_wpad_controller(ch);
+				if (!controller)
+					return false;
+				if (requireConnected && !HasConnectedLocalController(*controller, /*allowThrottledReconnect=*/true))
+					return false;
+				KPADStatus_t ks{};
+				BtnRepeat dummyRepeat{};
+				controller->KPADRead(ks, dummyRepeat);
+				if (ks.devType == kWAPDevClassic || ks.devType == kWAPDevMPLSClassic)
 				{
-					KPADStatus_t ks{};
-					BtnRepeat dummyRepeat{};
-					controller->KPADRead(ks, dummyRepeat);
-					if (ks.devType == kWAPDevClassic)
-					{
-						out.buttons = ConvertProButtonsToVpad(ks.ex_status.cl.hold);
-						out.lx = static_cast<float>(ks.ex_status.cl.lstick.x);
-						out.ly = static_cast<float>(ks.ex_status.cl.lstick.y);
-						out.rx = static_cast<float>(ks.ex_status.cl.rstick.x);
-						out.ry = static_cast<float>(ks.ex_status.cl.rstick.y);
-					}
-					else
-					{
-						out.buttons = ConvertProButtonsToVpad(ks.ex_status.uc.hold);
-						out.lx = static_cast<float>(ks.ex_status.uc.lstick.x);
-						out.ly = static_cast<float>(ks.ex_status.uc.lstick.y);
-						out.rx = static_cast<float>(ks.ex_status.uc.rstick.x);
-						out.ry = static_cast<float>(ks.ex_status.uc.rstick.y);
-					}
+					out.buttons = ConvertProButtonsToVpad(ks.ex_status.cl.hold);
+					out.lx = static_cast<float>(ks.ex_status.cl.lstick.x);
+					out.ly = static_cast<float>(ks.ex_status.cl.lstick.y);
+					out.rx = static_cast<float>(ks.ex_status.cl.rstick.x);
+					out.ry = static_cast<float>(ks.ex_status.cl.rstick.y);
+				}
+				else if (ks.devType == kWAPDevFreestyle || ks.devType == kWAPDevMPLSFreeStyle)
+				{
+					const uint32_t rawHold = static_cast<uint32_t>(ks.hold);
+					out.buttons = ConvertWiimoteButtonsToVpad(rawHold, ks.devType);
+					out.lx = static_cast<float>(ks.ex_status.fs.stick.x);
+					out.ly = static_cast<float>(ks.ex_status.fs.stick.y);
+					out.rx = 0.0f;
+					out.ry = 0.0f;
+				}
+				else if (ks.devType == kWAPDevCore || ks.devType == kWAPDevMPLS)
+				{
+					const uint32_t rawHold = static_cast<uint32_t>(ks.hold);
+					out.buttons = ConvertWiimoteButtonsToVpad(rawHold, ks.devType);
+					const bool dLeft = (rawHold & kWPADButton_Up) != 0u;
+					const bool dRight = (rawHold & kWPADButton_Down) != 0u;
+					const bool dDown = (rawHold & kWPADButton_Left) != 0u;
+					const bool dUp = (rawHold & kWPADButton_Right) != 0u;
+					out.lx = (dLeft && !dRight) ? -1.0f : ((dRight && !dLeft) ? 1.0f : 0.0f);
+					out.ly = (dUp && !dDown) ? 1.0f : ((dDown && !dUp) ? -1.0f : 0.0f);
+					out.rx = 0.0f;
+					out.ry = 0.0f;
+				}
+				else
+				{
+					out.buttons = ConvertProButtonsToVpad(ks.ex_status.uc.hold);
+					out.lx = static_cast<float>(ks.ex_status.uc.lstick.x);
+					out.ly = static_cast<float>(ks.ex_status.uc.lstick.y);
+					out.rx = static_cast<float>(ks.ex_status.uc.rstick.x);
+					out.ry = static_cast<float>(ks.ex_status.uc.rstick.y);
+				}
+				return true;
+			};
+			auto sampleWpad = [&](bool requireConnected) -> bool {
+				const uint32_t activeCh = g_activeLocalKpadChannel.load(std::memory_order_acquire);
+				if (activeCh < InputManager::kMaxWPADControllers && sampleWpadChannel(activeCh, requireConnected))
 					return true;
+				for (size_t ch = 0u; ch < InputManager::kMaxWPADControllers; ++ch)
+				{
+					if (ch == activeCh)
+						continue;
+					if (sampleWpadChannel(ch, requireConnected))
+						return true;
 				}
 				return false;
 			};
 			if (activeSrc == OnlinePlugin::LocalPadSource::Kpad)
 			{
-				if (!sampleWpad0())
-					sampleVpad0();
+				if (!sampleWpad(true) && !sampleVpad(true) && !sampleWpad(false))
+					sampleVpad(false);
 			}
 			else
 			{
-				if (!sampleVpad0())
-					sampleWpad0();
+				if (!sampleVpad(true) && !sampleWpad(true) && !sampleVpad(false))
+					sampleWpad(false);
 			}
 			return out;
 		}
@@ -1130,6 +1308,17 @@ namespace Rollback
 	uint32_t GetLocalGCPhysicalPort()
 	{
 		return g_net.GcLocalPort();
+	}
+
+	void SetActiveLocalKpadChannel(uint32_t channel) noexcept
+	{
+		if (channel < InputManager::kMaxWPADControllers)
+			g_activeLocalKpadChannel.store(channel, std::memory_order_release);
+	}
+
+	uint32_t GetActiveLocalKpadChannel() noexcept
+	{
+		return g_activeLocalKpadChannel.load(std::memory_order_acquire);
 	}
 
 	int GetEffectiveInputDelay()
@@ -1596,6 +1785,7 @@ namespace Rollback
 			return false;
 
 		g_audioClockPacer.Disarm();
+		SyncHostAudioSlowPaceRate(1.0);
 		NotifyHostAudioTransitionFade();
 		OnlinePlugin::OnRollbackMatchEnd();
 		const uint64_t t0 = NowNs();
@@ -1659,6 +1849,7 @@ namespace Rollback
 
 	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession)
 	{
+		SyncHostAudioSlowPaceRate(1.0);
 		NotifyHostAudioTransitionFade();
 		TCL::Rollback_WaitGpuIdle();
 		coreinit::IPC_QuiesceForSnapshot(std::chrono::milliseconds(2000), /*advanceEpoch=*/false);
@@ -1805,6 +1996,7 @@ namespace Rollback
 				g_audioClockPacer.FenceOverrides());
 			g_audioClockPacer.Disarm();
 		}
+		SyncHostAudioSlowPaceRate(1.0);
 		NotifyHostAudioTransitionFade();
 		OnlinePlugin::OnRollbackMatchEnd();
 		if (g_net.IsConnected() || g_net.Stats().framesSimulated > 0)
@@ -2531,6 +2723,9 @@ namespace Rollback
 				g_hasActiveNetOp && g_activeNetOp.rollingBack && (g_net.GetLiveStallMs() > 0u);
 			if (!endedOnStalledResimOnly)
 			{
+#if defined(ENABLE_4GLORY_PLUGIN)
+				SyncHostAudioSlowPaceRate(WiiuNetAdapter::ActiveSlowPaceRate());
+#endif
 				g_net.PaceAndSampleSubframe(nextLocalIdx, [&](double phase) {
 					return SampleLocalNetInput(curLocalIdx, phase);
 				});

@@ -2822,37 +2822,59 @@ namespace ForGloryOnline::CoreBackend
 				}
 			}
 			{
-				const auto officialMode = (ho.teamBattle || ho.mode == BrawlOnlineCore::SearchMode::Twos)
-					? smash4_online::OfficialPlayMode::kDoubles2v2
-					: (ho.mode == BrawlOnlineCore::SearchMode::Unranked
-						? smash4_online::OfficialPlayMode::kUnranked1v1
-						: (ho.mode == BrawlOnlineCore::SearchMode::Direct
-							? smash4_online::OfficialPlayMode::kDirect1v1
-							: smash4_online::OfficialPlayMode::kRanked1v1));
-				const auto official = GetOfficialModeRulesetLocked(ActiveModRulesetKeyLocked(), officialMode);
-				const auto& r = official.ruleset;
 				ho.starters.clear();
 				ho.stages.clear();
 				ho.omegaStages.clear();
-				ho.hasOfficialOmegaStages = true;
 				auto appendUnique = [&](uint16_t sid) {
 					if (std::find(ho.stages.begin(), ho.stages.end(), sid) == ho.stages.end())
 						ho.stages.push_back(sid);
 				};
-				for (uint8_t s : r.starters)
+				const bool useCustomRoomStagelist =
+					!isDirectMatch && g_room.inRoom &&
+					(!g_room.ruleset.starters.empty() || !g_room.ruleset.counterpicks.empty());
+				if (useCustomRoomStagelist)
 				{
-					ho.starters.push_back(s);
-					appendUnique(s);
+					ho.hasOfficialOmegaStages = !g_room.ruleset.omegaStages.empty();
+					for (uint16_t s : g_room.ruleset.starters)
+					{
+						ho.starters.push_back(s);
+						appendUnique(s);
+					}
+					for (uint16_t cp : g_room.ruleset.counterpicks)
+						appendUnique(cp);
+					for (uint16_t om : g_room.ruleset.omegaStages)
+					{
+						appendUnique(om);
+						ho.omegaStages.push_back(om);
+					}
 				}
-				for (uint8_t cp : r.counterpicks)
-					appendUnique(cp);
-				for (uint8_t om : r.omega_stages)
+				else
 				{
-					appendUnique(om);
-					ho.omegaStages.push_back(om);
+					const auto officialMode = (ho.teamBattle || ho.mode == BrawlOnlineCore::SearchMode::Twos)
+						? smash4_online::OfficialPlayMode::kDoubles2v2
+						: (ho.mode == BrawlOnlineCore::SearchMode::Unranked
+							? smash4_online::OfficialPlayMode::kUnranked1v1
+							: (ho.mode == BrawlOnlineCore::SearchMode::Direct
+								? smash4_online::OfficialPlayMode::kDirect1v1
+								: smash4_online::OfficialPlayMode::kRanked1v1));
+					const auto official = GetOfficialModeRulesetLocked(ActiveModRulesetKeyLocked(), officialMode);
+					const auto& r = official.ruleset;
+					ho.hasOfficialOmegaStages = true;
+					for (uint8_t s : r.starters)
+					{
+						ho.starters.push_back(s);
+						appendUnique(s);
+					}
+					for (uint8_t cp : r.counterpicks)
+						appendUnique(cp);
+					for (uint8_t om : r.omega_stages)
+					{
+						appendUnique(om);
+						ho.omegaStages.push_back(om);
+					}
+					if (!g_room.inRoom)
+						ho.teamAttack = r.team_attack;
 				}
-				if (!g_room.inRoom)
-					ho.teamAttack = r.team_attack;
 			}
 
 			BrawlOnlineCore::MatchedPlayer selfP{};
@@ -4146,7 +4168,11 @@ namespace ForGloryOnline::CoreBackend
 				std::to_string(Detail::g_room.set.score[1]) + ")";
 		}
 
-		Detail::StageSetupOnGameResultLocked(winnerSide, stageId);
+		const uint8_t stageWinnerArg =
+			(Detail::g_stage.teamsPlan.valid && winnerSide < 2u)
+				? Detail::g_stage.teamsPlan.captainSlot[winnerSide]
+				: winnerSide;
+		Detail::StageSetupOnGameResultLocked(stageWinnerArg, stageId);
 
 		if (Detail::g_transport.IsConnected())
 		{
@@ -4262,6 +4288,12 @@ namespace ForGloryOnline::CoreBackend
 			Detail::g_room.code = prevRoomCode;
 			Detail::g_room.isHost = prevIsHost;
 			Detail::g_room.gameNumber = std::max<uint32_t>(1u, prevGameNum + 1u);
+			// Reset completed/aborted set state so the next Bo3/Bo5/Bo7 set in this room
+			// starts cleanly from Game 1 instead of staying stuck on set.finished == true.
+			Detail::g_room.set = BrawlOnlineCore::RoomSetSnapshot{};
+			if (Detail::g_room.ruleset.bestOf >= 3u)
+				Detail::g_room.set.bestOf = Detail::g_room.ruleset.bestOf;
+			Detail::g_lastReportedSetGame = 0u;
 			for (auto& sl : Detail::g_room.slots)
 			{
 				sl.ready = false;
@@ -4318,6 +4350,13 @@ namespace ForGloryOnline::CoreBackend
 		// NEVER reset g_mmClient or drop the stored assignment!
 		if (Detail::g_mmClient.state() == smash4_online::MatchmakingState::kMatchFound &&
 		    Detail::g_hasStoredAssignment && !Detail::g_handoverConsumed)
+		{
+			return;
+		}
+		// Do not tear down or rejoin the room lobby mid-set while advancing between games
+		// of an active Room Bo3/Bo5/Bo7 set (preserves handover & gameplay port for Game 2+).
+		if (Detail::g_room.set.active && !Detail::g_room.set.finished &&
+		    Detail::g_stage.active && !Detail::g_stage.setDone)
 		{
 			return;
 		}

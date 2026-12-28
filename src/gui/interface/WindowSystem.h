@@ -1,6 +1,7 @@
 #pragma once
 
 #include "input/api/ControllerState.h"
+#include "gui/interface/EscHotkeyGuard.h"
 
 namespace WindowSystem
 {
@@ -45,6 +46,7 @@ namespace WindowSystem
 		std::atomic_bool is_fullscreen;
 		std::atomic_bool debugger_focused;
 		std::atomic_bool chat_typing{ false };
+		std::atomic<uint64_t> suppress_esc_hotkey_until_ms{ 0u };
 
 		struct QueuedImGuiKey
 		{
@@ -141,6 +143,14 @@ namespace WindowSystem
 	void Create();
 
 	WindowInfo& GetWindowInfo();
+
+	inline void ExtendEscapeHotkeySuppression(uint64_t windowMs = 450u) noexcept
+	{
+		ExtendEscapeSuppressionUntil(
+			GetWindowInfo().suppress_esc_hotkey_until_ms,
+			MonotonicNowMs(),
+			windowMs);
+	}
 
 	void UpdateWindowTitles(bool isIdle, bool isLoading, double fps);
 	void GetWindowSize(int& w, int& h);

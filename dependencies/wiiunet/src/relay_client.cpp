@@ -1333,6 +1333,7 @@ struct RelayClient::Impl {
         bool allow_vpn_lan = false;
         bool peer_uses_unique_token = false;
         bool peer_uses_legacy_token = false;
+        bool peer_confirmed_pairwise_token = false;
 
         DualStackPathState path_state{};
         HappyEyeballsRace happy_eyeballs{};
@@ -1468,11 +1469,19 @@ struct RelayClient::Impl {
                 out_is_unique_tok = true;
                 return true;
             }
-            return false;
+            // Once the remote peer has proven cutover to pairwise_direct_token, strictly reject
+            // older tokens; during the 1-RTT KeyOffer/KeyAck window, accept in-flight per-slot or
+            // legacy tokens without elevating CGNAT/same-NAT privileges so live direct traffic
+            // in 3P/4P never drops.
+            if (pb.peer_confirmed_pairwise_token) {
+                return false;
+            }
         }
         const uint64_t per_slot = cfg.peer_connect_tokens[static_cast<size_t>(remote_slot)];
         if (per_slot != 0u && tok == per_slot) {
-            out_is_unique_tok = has_unique_peer_token_locked(remote_slot);
+            // During the unconfirmed pairwise_direct_token grace window, keep out_is_unique_tok=false
+            // so fallback tokens require a known candidate IP until pairwise cutover completes.
+            out_is_unique_tok = (pb.pairwise_direct_token == 0u) && has_unique_peer_token_locked(remote_slot);
             return true;
         }
         if (cfg.connect_token != 0u && tok == cfg.connect_token && !pb.peer_uses_unique_token) {
@@ -1482,9 +1491,12 @@ struct RelayClient::Impl {
         return false;
     }
 
-    void note_peer_token_mode_locked(int remote_slot, bool is_unique_tok, bool is_legacy_tok) {
+    void note_peer_token_mode_locked(int remote_slot, bool is_unique_tok, bool is_legacy_tok, uint64_t matched_tok = 0u) {
         if (remote_slot < 0 || remote_slot >= kMaxPlayers) return;
         PeerBridge& pb = peers[static_cast<size_t>(remote_slot)];
+        if (pb.pairwise_direct_token != 0u && matched_tok == pb.pairwise_direct_token) {
+            pb.peer_confirmed_pairwise_token = true;
+        }
         if (is_unique_tok) {
             pb.peer_uses_unique_token = true;
             pb.peer_uses_legacy_token = false;
@@ -2557,7 +2569,7 @@ struct RelayClient::Impl {
                 sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false, now_us, used_unique_tok, &cgnat_ip_change)) {
                 PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                 if (pb.active) {
-                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok);
+                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok, pkt.token);
                     qos.note_rx(now_us);
                     const uint64_t slot_tok = direct_token_for_slot_locked(static_cast<int>(pkt.slot));
                     ++stats.punch_rx_packets;
@@ -2621,7 +2633,7 @@ struct RelayClient::Impl {
                 sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false, now_us, used_unique_tok, &cgnat_ip_change)) {
                 PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                 if (pb.active) {
-                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok);
+                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok, pkt.token);
                     qos.note_rx(now_us);
                     ++stats.punch_rx_packets;
                     pb.seen_peer_punch_ack = true;
@@ -2655,7 +2667,7 @@ struct RelayClient::Impl {
                 sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, false, now_us, used_unique_tok, &cgnat_ip_change)) {
                 PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                 if (pb.active) {
-                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok);
+                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok, pkt.token);
                     if (should_update_direct_addr(pb, from, now_us)) {
                         if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
                         pb.direct_addr = from;
@@ -2693,7 +2705,7 @@ struct RelayClient::Impl {
                 s4nt_sender_slot_matches(pkt.payload_ptr, pkt.payload_len, pkt.slot)) {
                 PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                 if (pb.active) {
-                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok);
+                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok, pkt.token);
                     qos.note_rx(now_us);
                     if (should_update_direct_addr(pb, from, now_us)) {
                         if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
@@ -2739,7 +2751,7 @@ struct RelayClient::Impl {
                 sender_matches_slot_v4_locked(static_cast<int>(pkt.slot), from, true, now_us, used_unique_tok, &cgnat_ip_change)) {
                 PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                 if (pb.active && pb.direct_ready) {
-                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok);
+                    note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique_tok, used_legacy_tok, pkt.token);
                     if (should_update_direct_addr(pb, from, now_us)) {
                         if (cgnat_ip_change) note_cgnat_ip_change_locked(static_cast<int>(pkt.slot), pb, from);
                         pb.direct_addr = from;
@@ -3137,9 +3149,17 @@ struct RelayClient::Impl {
                             // Pace the remaining 1024..1031 low-port probes at 20 ms without accelerating backoff.
                             pb.next_bg_punch_us = now_us + 20'000ull;
                         } else {
+                            // When direct path is already proven reachable and held on relay solely
+                            // by RTT hysteresis, cap probe backoff strictly below direct_failover_quiet_ms
+                            // (<= 1s by default) so direct_ready stays warm and transient load spikes
+                            // recover to Direct P2P quickly instead of lingering on split-route relay.
+                            const uint32_t quiet_cap_ms =
+                                std::max<uint32_t>(500u, (std::max<uint32_t>(200u, cfg.direct_failover_quiet_ms) * 2u) / 3u);
+                            const uint32_t eff_max_ms =
+                                (pb.direct_ready || pb.direct6_ready) ? std::min<uint32_t>(max_ms, quiet_cap_ms) : max_ms;
                             const uint32_t next_ms =
-                                (pb.bg_punch_interval_ms >= max_ms / 2u) ? max_ms : (pb.bg_punch_interval_ms * 2u);
-                            pb.bg_punch_interval_ms = std::clamp(next_ms, init_ms, max_ms);
+                                (pb.bg_punch_interval_ms >= eff_max_ms / 2u) ? eff_max_ms : (pb.bg_punch_interval_ms * 2u);
+                            pb.bg_punch_interval_ms = std::clamp(next_ms, init_ms, eff_max_ms);
                             pb.next_bg_punch_us = now_us + uint64_t(pb.bg_punch_interval_ms) * 1000ull;
                         }
                     }
@@ -3279,7 +3299,7 @@ struct RelayClient::Impl {
                         sender_matches_slot_v6_locked(static_cast<int>(pkt.slot), from6, true, used_unique6)) {
                         PeerBridge& pb = peers[static_cast<size_t>(pkt.slot)];
                         if (pb.active && pb.direct6_ready) {
-                            note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique6, used_legacy6);
+                            note_peer_token_mode_locked(static_cast<int>(pkt.slot), used_unique6, used_legacy6, pkt.token);
                             pb.direct6_addr = from6;
                             pb.last_direct6_rx_us = now_us;
                             pb.path_state.on_rx6(now_us);

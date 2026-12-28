@@ -157,10 +157,13 @@ namespace Smash4Online::Detail
 	bool g_pendingLaunch = false;
 	std::atomic<bool> g_pendingForceLaunchGuest{ false };
 	std::atomic<bool> g_pendingEnterPractice{ false };
+	PracticeQueueAckState g_practiceQueueAck{};
 	std::atomic<bool> g_awaitingPracticeLaunch{ false };
 	std::atomic<bool> g_inPracticeQueue{ false };
 	std::atomic<bool> g_practiceFighterActivated{ false };
 	std::atomic<bool> g_pendingExitPracticeToCss{ false };
+	PostStrikeCharPickState g_postStrikeCharPick{};
+	std::atomic<bool> g_forceClear1v1P2Panel{ false };
 	std::atomic<bool> g_awaitingEnterState3{ false };
 	PendingOnlineMenuTransitionState g_onlineMenuTransitionState{};
 	std::atomic<SssSceneLifecycle> g_sssLifecycle{ SssSceneLifecycle::Inactive };
@@ -387,6 +390,7 @@ namespace Smash4Online::Detail
 	std::vector<BrawlOnlineCore::RoomRulesetEntry> g_availableRulesets;
 	int g_selectedRulesetIdx = 0;
 	int g_lastRoomLocalSlot = -1;
+	bool g_returningFromRoomMatch = false;
 	uint32_t g_roomSlotTransitionFrame = 0;
 	bool g_cssCoinEntrySnapPending = true;
 	bool g_panelP1McForced = false;
@@ -580,6 +584,7 @@ namespace Smash4Online::Detail
 	bool g_cssLumenTextDirty = false;
 	bool g_cssMsbtRefreshPending = false;
 	uint32_t g_cssLastSearchSecRendered = UINT32_MAX;
+	int g_cssLastCharPickSecRendered = -1;
 	bool g_cssHadTransientErrRendered = false;
 	bool g_roomOptHasTeams = false;
 	BrawlOnlineCore::RoomTeamsMode g_roomOptTeamsMode = BrawlOnlineCore::RoomTeamsMode::Ffa;
@@ -710,12 +715,16 @@ namespace Smash4Online::Detail
 	bool g_injectedSkipStageStrike = false;
 	BrawlOnlineCore::MatchHandover g_injectedTestHandover{};
 	bool g_pendingBo3NextGame = false;
+	int g_bo3LastWinnerSlot = -1;
 	PairedRematchState g_pairedRematchState = PairedRematchState::Idle;
 	uint32_t g_pairedRematchCount = 0u;
 	uint8_t g_pairedLastStageId = 0xFFu;
 	std::string g_pairedOpponentName;
 	std::chrono::steady_clock::time_point g_pairedLastPeerRxAt{};
+	bool g_pairedPeerEverHeardOnCss = false;
+	std::atomic<bool> g_shutdownDisconnectSent{ false };
 	HoldZDisconnectTracker g_holdZTracker{};
+	std::array<CssHoldZTracker, 3> g_pairedUnlockedHoldZ{};
 	uint64_t g_matchResultWallMs = 0u;
 	uint32_t g_resultUpdateTicks = 0u;
 	bool g_gameEndSlowMoCompleted = false;
@@ -753,6 +762,7 @@ namespace Smash4Online::Detail
 	std::atomic<int> g_sssPendingSfx{ -1 };
 	uint32_t g_sssSceneThis = 0;
 	uint32_t g_sssIconGridPtr = 0;
+	std::atomic<uint32_t> g_sssUpdateFrames{ 0u };
 	uint32_t g_sssHeaderDoc = 0;
 	uint32_t g_sssHeaderTextId = 0;
 	uint32_t g_sssHeaderPoolSlot = UINT32_MAX;
@@ -988,33 +998,7 @@ namespace Smash4Online
 
 	const std::vector<StageCatalogEntry>& GetStageCatalog()
 	{
-		static const std::vector<StageCatalogEntry> kCatalog = {
-			// Default Starters (5)
-			{ 1,  "BF",       "Battlefield",          true,  false },
-			{ 2,  "FD",       "Final Destination",    true,  false },
-			{ 20, "Lylat",    "Lylat Cruise",         true,  false },
-			{ 29, "T&C",      "Town and City",        true,  false },
-			{ 30, "SV",       "Smashville",           true,  false },
-			// Default Counterpicks (2)
-			{ 39, "DuckHunt", "Duck Hunt",            false, true  },
-			{ 48, "DL64",     "Dream Land 64",        false, true  },
-			// Additional toggleable (14)
-			{ 46, "Umbra",    "Umbra Clock Tower",    false, false },
-			{ 23, "Halberd",  "Halberd",              false, false },
-			{ 5,  "Delfino",  "Delfino Plaza",        false, false },
-			{ 26, "CastleSg", "Castle Siege",         false, false },
-			{ 11, "Kongo64",  "Kongo Jungle 64",      false, false },
-			{ 41, "Miiverse", "Miiverse",             false, false },
-			{ 19, "YoshiIsl", "Yoshi's Island",       false, false },
-			{ 12, "Skyloft",  "Skyloft",              false, false },
-			{ 34, "Wuhu",     "Wuhu Island",          false, false },
-			{ 21, "Kalos",    "Kalos Pokemon League", false, false },
-			{ 24, "Stadium2", "Pokemon Stadium 2",    false, false },
-			{ 3,  "MarioGal", "Mario Galaxy",         false, false },
-			{ 8,  "LuigiMan", "Luigi's Mansion",      false, false },
-			{ 6,  "MarioCir", "Mario Circuit",        false, false },
-		};
-		return kCatalog;
+		return DefaultStageCatalog();
 	}
 
 

@@ -152,6 +152,7 @@ namespace Smash4Online::Detail
 		}
 		if (panelIdx == 1)
 		{
+			const bool rankedBlind = IsRankedOpponentBlind();
 			std::lock_guard lk(g_mtx);
 			if (g_onlineCssLock)
 				return "Searching...";
@@ -160,11 +161,14 @@ namespace Smash4Online::Detail
 			if (g_activeSearchMode == BrawlOnlineCore::SearchMode::Twos)
 				return "2v2 Queue";
 			if (g_charPickActive && !g_charPickPeerName.empty())
-				return g_charPickPeerName;
+			{
+				const bool cpRanked = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
+				return ResolveMaskedRankedPeerName(cpRanked, rankedBlind, g_charPickPeerName, "Opponent");
+			}
 			if (g_directPeerConnected && !g_directOpponentName.empty())
 				return g_directOpponentName;
 			if (!g_rankedOpponentName.empty())
-				return g_rankedOpponentName;
+				return ResolveMaskedRankedPeerName(g_activeSearchMode == BrawlOnlineCore::SearchMode::Ranked, rankedBlind, g_rankedOpponentName, "Opponent");
 			return "OPEN";
 		}
 		return {};
@@ -587,12 +591,12 @@ namespace Smash4Online::Detail
 			roomCpPeerName = g_charPickPeerName;
 			if (roomCpActive)
 			{
-				const auto rem = std::chrono::duration_cast<std::chrono::seconds>(
-					g_charPickDeadline - std::chrono::steady_clock::now()).count();
-				roomCpSecs = static_cast<int>(std::clamp<long long>(rem, 0, 45));
+				roomCpSecs = ComputeCharPickSecondsLeft(std::chrono::steady_clock::now(), g_charPickDeadline);
 			}
 			if (!g_onlineCssTransientError.empty() && std::chrono::steady_clock::now() < g_onlineCssErrorUntil)
 				transientErr = g_onlineCssTransientError;
+			if (inRoom)
+				g_cssLastCharPickSecRendered = (roomCpActive && transientErr.empty()) ? roomCpSecs : -1;
 		}
 
 		const auto cssHeaderMetrics = Smash4Theme::GetCssHeaderLayoutMetrics();
@@ -706,6 +710,9 @@ namespace Smash4Online::Detail
 			std::string directCode;
 			bool cpActive = false;
 			bool cpMyLock = false;
+			bool cpPeerLock = false;
+			bool cpIsRanked = false;
+			int cpMySlot = 0;
 			int cpWinSlot = -1;
 			uint8_t cpPeerFid = 0xFF;
 			std::string cpPeerName;
@@ -722,16 +729,25 @@ namespace Smash4Online::Detail
 				directCode = g_activeConnectCode;
 				cpActive = g_charPickActive;
 				cpMyLock = g_charPickMyLocked;
+				cpPeerLock = g_charPickPeerLocked;
+				cpIsRanked = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
+				cpMySlot = std::clamp(g_charPickHandover.localSlot, 0, 7);
 				cpWinSlot = g_charPickWinnerSlot;
 				cpPeerFid = g_charPickPeerFighter;
 				cpPeerName = g_charPickPeerName;
 				if (cpActive && !pairedRematch)
 				{
-					const auto rem = std::chrono::duration_cast<std::chrono::seconds>(
-						g_charPickDeadline - std::chrono::steady_clock::now()).count();
-					cpSecs = static_cast<int>(std::clamp<long long>(rem, 0, 45));
+					cpSecs = ComputeCharPickSecondsLeft(std::chrono::steady_clock::now(), g_charPickDeadline);
+					g_cssLastCharPickSecRendered = transientErr.empty() ? cpSecs : -1;
+				}
+				else
+				{
+					g_cssLastCharPickSecRendered = -1;
 				}
 			}
+			const bool rankedBlindNow = IsRankedOpponentBlind();
+			const std::string shownCpPeerName = ResolveMaskedRankedPeerName(
+				cpIsRanked, rankedBlindNow, cpPeerName, "opponent");
 			const bool isTwosQueue = inTwos || (sm == BrawlOnlineCore::SearchMode::Twos);
 			const char* modeTitle = isTwosQueue ? "Unranked 2v2"
 				: ((sm == BrawlOnlineCore::SearchMode::Ranked) ? "Ranked"
@@ -798,18 +814,10 @@ namespace Smash4Online::Detail
 			}
 			else if (cpActive)
 			{
-				const int mySlot = g_charPickHandover.localSlot;
-				char cbuf[128]{};
-				if (cpMyLock)
-					std::snprintf(cbuf, sizeof(cbuf), "LOCKED - Waiting on %s (%ds)", cpPeerName.empty() ? "opponent" : cpPeerName.c_str(), cpSecs);
-				else if (cpWinSlot >= 0 && cpWinSlot != mySlot && cpPeerFid == 0xFF)
-					std::snprintf(cbuf, sizeof(cbuf), "Waiting for %s to pick (%ds)", cpPeerName.empty() ? "winner" : cpPeerName.c_str(), cpSecs);
-				else if (cpWinSlot >= 0 && cpWinSlot != mySlot && cpPeerFid != 0xFF)
-					std::snprintf(cbuf, sizeof(cbuf), "Your turn: %s picked - START (%ds)", cpPeerName.empty() ? "winner" : cpPeerName.c_str(), cpSecs);
-				else
-					std::snprintf(cbuf, sizeof(cbuf), "Opponent: %s - Press START (%ds)", cpPeerName.empty() ? "opponent" : cpPeerName.c_str(), cpSecs);
-				bannerTxt = cbuf;
-				btn08Line2 = "Pick Fighter (" + std::to_string(cpSecs) + "s)";
+				// Keep P2's dimmed empty slot (MmelChara_57) spotless during Ranked CharPick;
+				// Smash4OverlayUi renders the restrained BrawlOnline-style status strip cleanly at bottom-center.
+				bannerTxt.clear();
+				btn08Line2 = FormatCharPickHeaderLine2(cpMyLock, cpWinSlot, cpMySlot, cpPeerLock, cpSecs);
 			}
 			else if (pairedActive && pairedLocalReady)
 			{
@@ -880,7 +888,7 @@ namespace Smash4Online::Detail
 				: ((locked && !pairedActive) ? std::string("Searching...")
 				: (inTwos ? std::string("A: Enter Code")
 				: (isTwosQueue ? std::string("Searching...")
-				: ((cpActive && !cpPeerName.empty()) ? cpPeerName
+				: ((cpActive && (!cpPeerName.empty() || (cpIsRanked && rankedBlindNow))) ? shownCpPeerName
 				: ((directConn && !directOpp.empty()) ? directOpp
 				: ((pairedActive && !pairedOpp.empty()) ? pairedOpp
 				: ((sm == BrawlOnlineCore::SearchMode::Direct)
@@ -932,6 +940,7 @@ namespace Smash4Online::Detail
 		g_cssMsbtRefreshPending = false;
 		g_cssReadyBannerShown = false;
 		g_cssLastSearchSecRendered = UINT32_MAX;
+		g_cssLastCharPickSecRendered = -1;
 		g_cssHadTransientErrRendered = false;
 		g_roomOptHasTeams = false;
 		g_roomOptHasVis = false;
@@ -1896,7 +1905,12 @@ namespace Smash4Online::Detail
 			}
 			else if (vt == kVaVtableBtn03Widget || vt == kVaVtableBtn06StockCount)
 			{
-				if (canCallSetEnabled)
+				// Custom mod CSS chrome (e.g. 4xM chara.lm) uses a pale lock frame on btn_03
+				// that washes out light "Stock" text; lock clicks via w+0x20 while keeping the
+				// readable active frame when a mod ruleset overlay is active.
+				const bool keepReadableModFrame = !canEditRules && vt == kVaVtableBtn03Widget &&
+					ForGloryOnline::Extensions::IsModRulesetOverlayActiveForOnlineDefault();
+				if (canCallSetEnabled && !keepReadableModFrame)
 				{
 					WriteU8(boolScratchVa, canEditRules ? 1u : 0u);
 					PoyoBridge::CallGuest(ctx, kVaCssBtnSetEnabled, w, boolScratchVa);
@@ -2571,6 +2585,7 @@ namespace Smash4Online::Detail
 			WriteU8(sb + 0x18u + 0x06u, 2u);
 			WriteU8(sb + 0x18u + 0x07u, liveFid);
 			WriteU8(sb + 0x18u + 0x08u, liveCid);
+			ClearNonMiiCssSlotCustomMoveFields(sb, 2u, liveFid);
 			{
 				const uint32_t liveMiiSlot = (liveFid >= 1u && liveFid <= 3u && memory_isAddressRangeAccessible(sb + 0x18u + 0x40u, 4u))
 					? ReadBE32(sb + 0x18u + 0x40u) : 0xFFFFFFFFu;
@@ -2599,7 +2614,12 @@ namespace Smash4Online::Detail
 		if (!coinPlaced || liveFid == 0xFFu)
 		{
 			std::lock_guard lk(g_mtx);
-			SetTransientCssErrorLocked("Select your character first", 2);
+			const auto nowErr = std::chrono::steady_clock::now();
+			if (!ShouldPreserveActiveRejectionOverSelectCharError(
+			        nowErr < g_onlineCssErrorUntil, g_onlineCssTransientError))
+			{
+				SetTransientCssErrorLocked("Select your character first", 2);
+			}
 			return;
 		}
 		// Snapshot live _pcrCol[localSlot] at lock-in BEFORE any BaseSnapshot restore so fast
@@ -2658,6 +2678,12 @@ namespace Smash4Online::Detail
 				dst.miiCustomSize = lockedMiiScratch.miiCustomSize;
 				dst.miiStoreData = lockedMiiScratch.miiStoreData;
 				dst.customSpecials = lockedMiiScratch.customSpecials;
+				if (cpWinSlot >= 0 && cpMySlot == cpWinSlot)
+				{
+					// Winner locked in Ranked Bo3 Game 2+: give loser a full 45s counterpick window (+3s grace +15s wait).
+					g_charPickDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(kCharPickSeconds);
+					g_cssLastCharPickSecRendered = -1;
+				}
 				g_cssMsbtRefreshPending = true;
 			}
 			SendS4cpPacket();
@@ -2968,19 +2994,32 @@ namespace Smash4Online::Detail
 				BrawlOnlineCore::RoomRequestRulesetList();
 		}
 
-		// Refresh native Lumen MSBT strings whenever search timer, transient error, or async room state changes!
+		// Refresh native Lumen MSBT strings whenever search timer, Ranked CharPick countdown,
+		// transient error, or async room state changes!
 		bool needMsbtRefresh = false;
 		{
+			const auto nowRefresh = std::chrono::steady_clock::now();
 			std::lock_guard lk(g_mtx);
 			if (g_cssMsbtRefreshPending)
 				needMsbtRefresh = true;
-			const bool errAlive = !g_onlineCssTransientError.empty() && std::chrono::steady_clock::now() < g_onlineCssErrorUntil;
+			const bool errAlive = !g_onlineCssTransientError.empty() && nowRefresh < g_onlineCssErrorUntil;
 			if (errAlive != g_cssHadTransientErrRendered)
 				needMsbtRefresh = true;
+			const bool pairedRematchNow = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+			if (g_charPickActive && !pairedRematchNow)
+			{
+				const int cpSecsNow = ComputeCharPickSecondsLeft(nowRefresh, g_charPickDeadline);
+				if (ShouldRefreshCssCharPickMsbt(true, false, errAlive, cpSecsNow, g_cssLastCharPickSecRendered))
+					needMsbtRefresh = true;
+			}
+			else if (g_cssLastCharPickSecRendered != -1)
+			{
+				g_cssLastCharPickSecRendered = -1;
+			}
 			if (!inRoom && lockedNow)
 			{
 				const uint32_t sec = (g_searchStartedAt.time_since_epoch().count() > 0)
-					? static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - g_searchStartedAt).count())
+					? static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(nowRefresh - g_searchStartedAt).count())
 					: 0u;
 				if (sec != g_cssLastSearchSecRendered)
 				{
@@ -3092,7 +3131,14 @@ namespace Smash4Online::Detail
 						if (oldLocalSlot >= 0 && oldLocalSlot < 4)
 							g_lastCommittedPanel[oldLocalSlot] = {};
 						g_lastCommittedPanel[rmSlotProbe.localSlot] = {};
-						// Keep coin in hand (initFid = 0xFFu) on Room CSS slot entry: never auto-prefill a remembered character.
+						// Preserve exact fighter, costume, and Mii slot for both Host and Guest when
+						// returning from a completed Room match, while keeping cold Room join coin-in-hand.
+						const bool restoreRoomPostMatch = g_returningFromRoomMatch;
+						g_returningFromRoomMatch = false;
+						ResolveRoomSlotTransitionRememberedPick(
+							restoreRoomPostMatch, g_hasRememberedPick,
+							g_rememberedFighterId, g_rememberedCostumeId, g_rememberedMiiSlot,
+							hasRemPick, remFid, remCid, initMiiSlot);
 						transitioned = true;
 					}
 				}
@@ -3219,7 +3265,22 @@ namespace Smash4Online::Detail
 						}
 						if (newSlot > 0 && oldLocalSlot != 0)
 						{
-							PrepareSlotEntry92(dst, 0, false, 1u, 0xFFu, 0u, 0u);
+							uint8_t s0Kind = 1u;
+							uint8_t s0Fid = 0xFFu;
+							uint8_t s0Cid = 0u;
+							uint8_t s0Team = 0u;
+							if (!rmSlotProbe.slots.empty())
+							{
+								const auto& sl0 = rmSlotProbe.slots[0];
+								ResolveRoomPostMatchOtherSlotSeed(
+									true, sl0.occupied, sl0.sittingOut, sl0.watching,
+									sl0.fighterId, sl0.costumeId, rmSlotProbe.set.game, rmSlotProbe.roomStatus,
+									s0Kind, s0Fid, s0Cid);
+								s0Team = wantTeamsTop ? sl0.team : 0u;
+								if (enforceTeamsTop && s0Kind == 2u && s0Fid != 0xFFu)
+									s0Cid = PickTeamColorCostume(s0Team, s0Cid, CostumeCountForFighter(s0Fid));
+							}
+							PrepareSlotEntry92(dst, 0, false, s0Kind, s0Fid, s0Cid, s0Team);
 							PoyoBridge::CallGuest(ctx, kVaCommitSlotEntry, 0u, slotEntryVa);
 						}
 						g_inCommitSlotEntry = false;
@@ -3237,6 +3298,7 @@ namespace Smash4Online::Detail
 							WriteU8(sbOld + 0x18u + 0x03u, 0xFFu);
 							WriteU8(sbOld + 0x18u + 0x06u, 1u);
 							WriteU8(sbOld + 0x18u + 0x07u, 0xFFu);
+							ClearNonMiiCssSlotCustomMoveFields(sbOld, 1u, 0xFFu);
 						}
 						if (newSlot > 0 && oldLocalSlot != 0)
 							WriteU8(kVaCssSelectionBlock + 0x18u + 0x03u, 0xFFu);
@@ -3248,6 +3310,7 @@ namespace Smash4Online::Detail
 						WriteU8(sbNew + 0x18u + 0x07u, initFid);
 						WriteU8(sbNew + 0x18u + 0x08u, initCid);
 						WriteU8(sbNew + 0x18u + 0x09u, static_cast<uint8_t>(newSlot));
+						ClearNonMiiCssSlotCustomMoveFields(sbNew, 2u, initFid);
 					}
 					std::lock_guard lk(g_mtx);
 					g_lastCommittedPanel.fill({});
@@ -3743,6 +3806,7 @@ namespace Smash4Online::Detail
 					WriteU8(sb + 0x18u + 0x07u, fid);
 					WriteU8(sb + 0x18u + 0x08u, cid);
 					WriteU8(sb + 0x18u + 0x09u, static_cast<uint8_t>(slotIdx));
+					ClearNonMiiCssSlotCustomMoveFields(sb, kind, fid);
 				}
 			};
 
@@ -4084,32 +4148,49 @@ namespace Smash4Online::Detail
 		else
 		{
 			bool pairedNow = false;
+			bool cpActiveNow = false;
+			int cpWinSlotNow = -1;
+			bool cpPeerLockedNow = false;
 			uint8_t pairedFid = 0xFFu;
 			uint8_t pairedCid = 0u;
 			uint32_t panelDocReady = 0u;
 			{
 				std::lock_guard lk(g_mtx);
 				pairedNow = (g_pairedRematchState == PairedRematchState::ActiveOnCss);
+				cpActiveNow = g_charPickActive;
+				cpWinSlotNow = g_charPickWinnerSlot;
+				cpPeerLockedNow = g_charPickPeerLocked;
 				pairedFid = g_charPickPeerFighter;
 				pairedCid = g_charPickPeerCostume;
 				panelDocReady = g_panelLumenDoc;
 			}
+			const bool showOppCard = ShouldShow1v1CssOpponentCard(
+				pairedNow, cpActiveNow, cpWinSlotNow, cpPeerLockedNow, pairedFid);
 			const bool cssPanelsReady = (cssThis >= 0x10000000u && panelDocReady >= 0x10000000u);
 			// Keep P3..P4 always empty in 1v1; populate native P2 chara_base card with live opponent
-			// fighter portrait when paired in Unranked/Direct rematch (strictly post-Init, zero pad-slot writes!).
-			for (uint32_t slot = pairedNow ? 2u : 1u; slot < 4u; ++slot)
+			// fighter portrait when paired in Unranked/Direct rematch OR when the Ranked Bo3 winner has
+			// locked their character for Game 2+ counterpick (strictly post-Init, zero pad-slot writes!).
+			for (uint32_t slot = showOppCard ? 2u : 1u; slot < 4u; ++slot)
 			{
 				const uint32_t sb = kVaCssSelectionBlock + slot * kCssSlotStride;
 				WriteU8(sb + 0x18u + 0x06u, 1u); // Empty (blocked from local join)
 				WriteU8(sb + 0x18u + 0x02u, 0xFFu);
 				WriteU8(sb + 0x18u + 0x07u, 0xFFu);
+				ClearNonMiiCssSlotCustomMoveFields(sb, 1u, 0xFFu);
 			}
-			if (!pairedNow && cssPanelsReady)
+			if (!showOppCard && cssPanelsReady)
 			{
+				const uint32_t sb1 = kVaCssSelectionBlock + 1u * kCssSlotStride;
+				const uint8_t liveSb1Kind = memory_isAddressRangeAccessible(sb1 + 0x18u + 0x06u, 1u)
+					? ReadU8(sb1 + 0x18u + 0x06u) : 1u;
+				const uint8_t liveSb1Fid = memory_isAddressRangeAccessible(sb1 + 0x18u + 0x02u, 1u)
+					? ReadU8(sb1 + 0x18u + 0x02u) : 0xFFu;
+				const bool forceClearP2 = g_forceClear1v1P2Panel.load(std::memory_order_acquire);
 				bool needClearP2 = false;
 				{
 					std::lock_guard lk(g_mtx);
-					if (g_lastCommittedPanel[1].kind == 2u)
+					if (ShouldClear1v1P2PanelOnUnpairedCss(
+					        forceClearP2, g_lastCommittedPanel[1].kind, liveSb1Kind, liveSb1Fid))
 					{
 						g_lastCommittedPanel[1] = { 1u, 0xFFu, 0u, 0u, 0u };
 						needClearP2 = true;
@@ -4129,10 +4210,16 @@ namespace Smash4Online::Detail
 						g_inCommitSlotEntry = false;
 						ctx.gpr[3] = savedR3;
 						ctx.gpr[4] = savedR4;
+						ClearNonMiiCssSlotCustomMoveFields(sb1, 1u, 0xFFu);
+						g_forceClear1v1P2Panel.store(false, std::memory_order_release);
+					}
+					else
+					{
+						ClearNonMiiCssSlotCustomMoveFields(sb1, 1u, 0xFFu);
 					}
 				}
 			}
-			if (pairedNow && cssPanelsReady)
+			if (showOppCard && cssPanelsReady)
 			{
 				const uint8_t wantKind = (pairedFid != 0xFFu) ? 2u : 1u;
 				bool needP2Commit = false;
@@ -4147,6 +4234,7 @@ namespace Smash4Online::Detail
 				}
 				if (needP2Commit)
 				{
+					g_forceClear1v1P2Panel.store(false, std::memory_order_release);
 					const uint32_t slotEntryVa = VaSlotEntry92Scratch();
 					if (g_hasCommitSlotEntry && !g_inCommitSlotEntry && slotEntryVa != 0u && memory_isAddressRangeAccessible(slotEntryVa, 92))
 					{
@@ -4171,6 +4259,7 @@ namespace Smash4Online::Detail
 						WriteU8(sb1 + 0x18u + 0x07u, pairedFid);
 						WriteU8(sb1 + 0x18u + 0x08u, pairedCid);
 						WriteU8(sb1 + 0x18u + 0x09u, 1u);
+						ClearNonMiiCssSlotCustomMoveFields(sb1, wantKind, pairedFid);
 					}
 				}
 			}
@@ -4305,18 +4394,22 @@ namespace Smash4Online::Detail
 			{
 				std::string wantP1 = BuildNonRoomPanelDisplayName(0);
 				std::string wantP2 = "1v1 Opponent";
+				const bool rankedBlindCss = IsRankedOpponentBlind();
 				{
 					std::lock_guard lk(g_mtx);
 					if (g_pairedRematchState == PairedRematchState::ActiveOnCss && !g_pairedOpponentName.empty())
 						wantP2 = g_pairedOpponentName;
+					else if (g_charPickActive && (!g_charPickPeerName.empty() || (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked && rankedBlindCss)))
+					{
+						const bool cpRanked = (g_charPickHandover.mode == BrawlOnlineCore::SearchMode::Ranked);
+						wantP2 = ResolveMaskedRankedPeerName(cpRanked, rankedBlindCss, g_charPickPeerName, "Opponent");
+					}
 					else if (g_onlineCssLock)
 						wantP2 = "Searching...";
 					else if (g_inTwosPartyMode)
 						wantP2 = "A: Enter Code";
 					else if (g_activeSearchMode == BrawlOnlineCore::SearchMode::Twos)
 						wantP2 = "2v2 Queue";
-					else if (g_charPickActive && !g_charPickPeerName.empty())
-						wantP2 = g_charPickPeerName;
 					else if (g_directPeerConnected && !g_directOpponentName.empty())
 						wantP2 = g_directOpponentName;
 					else if (g_activeSearchMode == BrawlOnlineCore::SearchMode::Direct)

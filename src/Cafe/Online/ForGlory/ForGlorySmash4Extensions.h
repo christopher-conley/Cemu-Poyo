@@ -231,6 +231,7 @@ namespace ForGloryOnline::Extensions
 	using RankedSssLocalActionFn = void (*)(uint8_t actorSlot, uint16_t stageId, bool isOmega);
 
 	bool IsRankedSssActive() noexcept;
+	bool IsRankedSssSceneReadyForOverlay() noexcept;
 	bool IsRankedSssWaitingPeerTimedOut() noexcept;
 	bool HasRankedSssSetState() noexcept;
 	void SetRankedSssEngaged(bool engaged) noexcept;

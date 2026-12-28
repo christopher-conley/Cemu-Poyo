@@ -164,6 +164,16 @@ namespace
 		OverflowFb7f893CustomMiiSizeAndS4rmFlags,
 		S4rmHandicapBansRoundTripAll256,
 		DirectShortZVanillaVs4xmButtonTarget,
+		Bo3Game2StackAllocatedSeqMgrPopToCss,
+		Bo3Game2SceneStackNeverPopsMeleeLocalSeq,
+
+		// Domain F: Direct Alt+F4 Liveness & Ranked Blind Pick / Counterpick
+		DirectPairedCssDeadPeerTimeout,
+		DirectSssDeadPeerTimeout,
+		RankedBlindPickS4skSymmetry,
+		RankedCharPickLoserNeverPrematureAutoLocks,
+		RankedCharPickTurnFlipAfterWinnerLocks,
+		RankedRandomSssConcealmentBoth0And200,
 
 		Count
 	};
@@ -237,6 +247,14 @@ namespace
 			case ReachId::OverflowFb7f893CustomMiiSizeAndS4rmFlags: return "OverflowFb7f893CustomMiiSizeAndS4rmFlags";
 			case ReachId::S4rmHandicapBansRoundTripAll256: return "S4rmHandicapBansRoundTripAll256";
 			case ReachId::DirectShortZVanillaVs4xmButtonTarget: return "DirectShortZVanillaVs4xmButtonTarget";
+			case ReachId::Bo3Game2StackAllocatedSeqMgrPopToCss: return "Bo3Game2StackAllocatedSeqMgrPopToCss";
+			case ReachId::Bo3Game2SceneStackNeverPopsMeleeLocalSeq: return "Bo3Game2SceneStackNeverPopsMeleeLocalSeq";
+			case ReachId::DirectPairedCssDeadPeerTimeout: return "DirectPairedCssDeadPeerTimeout";
+			case ReachId::DirectSssDeadPeerTimeout: return "DirectSssDeadPeerTimeout";
+			case ReachId::RankedBlindPickS4skSymmetry: return "RankedBlindPickS4skSymmetry";
+			case ReachId::RankedCharPickLoserNeverPrematureAutoLocks: return "RankedCharPickLoserNeverPrematureAutoLocks";
+			case ReachId::RankedCharPickTurnFlipAfterWinnerLocks: return "RankedCharPickTurnFlipAfterWinnerLocks";
+			case ReachId::RankedRandomSssConcealmentBoth0And200: return "RankedRandomSssConcealmentBoth0And200";
 			case ReachId::Count: break;
 		}
 		return "Unknown";
@@ -1849,12 +1867,177 @@ namespace
 		}
 		REACHED(S4rmHandicapBansRoundTripAll256);
 
-		// U2 Direct CSS short-Z button target: Vanilla -> X (0x2000), 4xM PortColors -> ZR/Z (0x0040).
+		// U2 Direct CSS short-Z button target: Vanilla / 4xM 1.8.2 -> 0u (no costume/port-color swap),
+		// 4xM Dev PortColors patch -> ZR/Z (0x0040).
 		FUZZ_CHECK("Direct-ShortZ",
-			Smash4Online::ResolveUnlockedCssShortZInjectButton(false) == Smash4Online::kCssShortZCanonicalBtnX &&
+			Smash4Online::ResolveUnlockedCssShortZInjectButton(false) == 0u &&
 			Smash4Online::ResolveUnlockedCssShortZInjectButton(true) == Smash4Online::kCssShortZCanonicalBtnZr,
 			"Direct CSS short-Z button resolution mismatch");
 		REACHED(DirectShortZVanillaVs4xmButtonTarget);
+
+		// Ranked Bo3 Game 2+ post-strike StageSelectScene -> CSS return scene-stack & CEMU_AREA seqMgr fuzz:
+		{
+			SplitMix64 bo3Rng(0x424F3353535332ULL);
+			constexpr uint32_t kSeq = 0x115F0CC8u;
+			constexpr uint32_t kChild = 0x116A2040u;
+			for (uint32_t i = 0u; i < 4096u; ++i)
+			{
+				const uint32_t mgrBucket = bo3Rng.Range(4u);
+				const uint32_t seqMgr = (mgrBucket == 0u)
+					? (0x0E000000u + (bo3Rng.NextU32() & 0x01BFFFFCu)) // CEMU_AREA default thread stack
+					: (mgrBucket == 1u)
+						? (0x10000000u + (bo3Rng.NextU32() & 0x1FFFFFFCu)) // MEM2
+						: (mgrBucket == 2u)
+							? (bo3Rng.NextU32() & 0x00FFFFFFu) // Invalid low VA
+							: 0u;
+				const uint32_t curBucket = bo3Rng.Range(3u);
+				const uint32_t curScene = (curBucket == 0u) ? kChild : ((curBucket == 1u) ? kSeq : 0u);
+				const uint8_t curIsExiting = bo3Rng.Bool() ? 1u : 0u;
+				const uint32_t topState = bo3Rng.Range(6u);
+				const bool hasPop = bo3Rng.Bool();
+				const bool hasReplace = bo3Rng.Bool();
+
+				const auto act = Smash4Online::ResolveSssReturnToCssAction(
+					kSeq, seqMgr, curScene, curIsExiting, topState, hasPop, hasReplace);
+
+				if (seqMgr < 0x01000000u || !hasReplace || curScene == 0u)
+				{
+					FUZZ_CHECK("Bo3-SSS-Return", act == Smash4Online::SssReturnToCssAction::None,
+						"Invalid seqMgr/hooks/null curScene must fail closed to None");
+				}
+				else if (curScene == kSeq)
+				{
+					FUZZ_CHECK("Bo3-SSS-Return", act == Smash4Online::SssReturnToCssAction::RequestState1Direct,
+						"Already on MeleeLocalSequenceScene must NEVER pop MeleeLocalSequenceScene");
+					REACHED(Bo3Game2SceneStackNeverPopsMeleeLocalSeq);
+				}
+				else if (curIsExiting == 0u && hasPop && topState == 2u)
+				{
+					FUZZ_CHECK("Bo3-SSS-Return", act == Smash4Online::SssReturnToCssAction::PopChildViaRetailBack,
+						"Live StageSelectScene under state 2 with valid stack/MEM2 seqMgr must pop via retail back");
+					if (seqMgr >= 0x0E000000u && seqMgr < 0x10000000u)
+						REACHED(Bo3Game2StackAllocatedSeqMgrPopToCss);
+				}
+				else if (curIsExiting != 0u)
+				{
+					FUZZ_CHECK("Bo3-SSS-Return",
+						act != Smash4Online::SssReturnToCssAction::PopChildViaRetailBack &&
+						act != Smash4Online::SssReturnToCssAction::PopChildAndReplaceState1,
+						"Already-exiting child scene must NEVER double-pop");
+				}
+			}
+		}
+	}
+
+	void FuzzDomainF_DirectLivenessAndRankedCharPick(SplitMix64& rng, uint32_t iterations)
+	{
+		using namespace Smash4Online;
+		const std::array<uint8_t, 32> zeroManifest{};
+		const EffectiveHandicapPolicy zeroHc{};
+		const uint32_t iters = std::max<uint32_t>(iterations, 1000u);
+		for (uint32_t i = 0u; i < iters; ++i)
+		{
+			// 1. Paired CSS & Direct SSS liveness monotonicity + S4KA/S4DC packet validation
+			const bool pairedActive = rng.Bool();
+			const bool heard = rng.Bool();
+			const uint64_t silentMs = rng.Range(20000u);
+			const bool cssTimedOut = EvaluatePairedCssPeerLiveness(pairedActive, heard, silentMs);
+			if (!pairedActive && cssTimedOut)
+				FailHard("DomainF", "EvaluatePairedCssPeerLiveness fired when inactive");
+			if (pairedActive && heard && silentMs >= kPairedCssDeadPeerTimeoutMs)
+			{
+				if (!cssTimedOut)
+					FailHard("DomainF", "EvaluatePairedCssPeerLiveness failed to time out heard peer >= 6s");
+				REACHED(DirectPairedCssDeadPeerTimeout);
+			}
+
+			const bool sssTimedOut = EvaluateDirectSssPeerLiveness(pairedActive, heard, silentMs);
+			if (pairedActive && heard && silentMs >= kS4ssDeadPeerTimeoutMs)
+			{
+				if (!sssTimedOut)
+					FailHard("DomainF", "EvaluateDirectSssPeerLiveness failed to time out heard SSS peer >= 6s");
+				REACHED(DirectSssDeadPeerTimeout);
+			}
+
+			const uint8_t sSlot = static_cast<uint8_t>(rng.Range(8u));
+			const uint8_t lSlot = static_cast<uint8_t>(rng.Range(8u));
+			const uint32_t mh = rng.NextU32() | 1u;
+			const auto ka = MakePairedCssKeepalivePacket(sSlot, mh, i, true);
+			const auto dc = MakePairedCssDisconnectPacket(sSlot, mh, 2u, i % 3u);
+			if (IsValidRemoteKeepalivePacket(ka, lSlot, mh) != (sSlot != lSlot))
+				FailHard("DomainF", "IsValidRemoteKeepalivePacket slot guard mismatch");
+			if (IsValidRemoteDisconnectPacket(dc, lSlot, mh) != (sSlot != lSlot))
+				FailHard("DomainF", "IsValidRemoteDisconnectPacket slot guard mismatch");
+
+			// 2. Ranked Game 1 Blind Pick S4SK symmetry across arbitrary pre-search fighters
+			MatchSetup a{}, b{};
+			a.rankedMode = true;
+			b.rankedMode = true;
+			a.matchSeed = b.matchSeed = rng.NextU64();
+			a.players[0].active = b.players[0].active = true;
+			a.players[1].active = b.players[1].active = true;
+			a.players[0].padSlot = b.players[0].padSlot = 9;
+			a.players[1].padSlot = b.players[1].padSlot = 10;
+			a.players[0].fighterId = static_cast<uint8_t>(rng.Range(60u));
+			a.players[0].costumeId = static_cast<uint8_t>(rng.Range(8u));
+			a.players[0].hasMii = (a.players[0].fighterId >= 1u && a.players[0].fighterId <= 3u);
+			b.players[1].fighterId = static_cast<uint8_t>(rng.Range(60u));
+			b.players[1].costumeId = static_cast<uint8_t>(rng.Range(8u));
+			b.players[1].hasMii = (b.players[1].fighterId >= 1u && b.players[1].fighterId <= 3u);
+			CanonicalizeSetupForPreMatchBlindPick(a, true);
+			CanonicalizeSetupForPreMatchBlindPick(b, true);
+			if (ComputeMatchSetupKeyPure(a, 0x03u, zeroManifest, 1u, 10u, 0u, false, true, false, zeroHc) !=
+			    ComputeMatchSetupKeyPure(b, 0x03u, zeroManifest, 1u, 10u, 0u, false, true, false, zeroHc))
+				FailHard("DomainF", "CanonicalizeSetupForPreMatchBlindPick broke S4SK symmetry");
+			REACHED(RankedBlindPickS4skSymmetry);
+
+			// 3. Game 2+ Loser NEVER prematurely auto-locks while waiting on Winner
+			const int winnerSlot = static_cast<int>(rng.Range(3u)) - 1; // -1, 0, 1
+			const int localSlot = static_cast<int>(rng.Range(2u));
+			const bool myLocked = rng.Bool();
+			const bool peerLocked = rng.Bool();
+			const int64_t elapsedSec = static_cast<int64_t>(rng.Range(30u)) - 5ll;
+			const auto td = EvaluateCharPickTimeout(false, winnerSlot, localSlot, myLocked, peerLocked, elapsedSec);
+			if (winnerSlot >= 0 && localSlot != winnerSlot && !peerLocked)
+			{
+				if (td.shouldAutoLockLocal)
+					FailHard("DomainF", "Game 2+ Loser auto-locked while waiting on Winner");
+				if (elapsedSec >= static_cast<int64_t>(kCharPickGraceSeconds + kCharPickWaitTimeoutSeconds) &&
+				    !myLocked && !td.shouldTimeoutPeer)
+					FailHard("DomainF", "Game 2+ Loser failed to time out stalled Winner");
+				REACHED(RankedCharPickLoserNeverPrematureAutoLocks);
+			}
+
+			// 4. Turn telemetry flips cleanly to (1 - winnerSlot) once Winner locks
+			if (winnerSlot >= 0)
+			{
+				const bool winnerLocked = (localSlot == winnerSlot) ? myLocked : peerLocked;
+				const int turn = ComputeCharPickTurnSlot(true, winnerSlot, localSlot, myLocked, peerLocked);
+				const int expected = winnerLocked ? (1 - winnerSlot) : winnerSlot;
+				if (turn != expected)
+					FailHard("DomainF", "ComputeCharPickTurnSlot mismatch");
+				if (winnerLocked)
+					REACHED(RankedCharPickTurnFlipAfterWinnerLocks);
+			}
+
+			// 5. Random concealment preserves '?' for BOTH 0u and 200u after starter roll
+			MatchSetup rs{};
+			rs.players[0].active = true;
+			rs.players[0].fighterId = rng.Bool() ? 0u : 200u;
+			rs.players[1].active = true;
+			rs.players[1].fighterId = static_cast<uint8_t>(4u + rng.Range(50u));
+			MarkRandomPicksBeforeResolve(rs);
+			rs.players[0].fighterId = 10u; // resolved starter
+			if (!ShouldShowSssCardAsRandom(rs.players[0]) || ShouldShowSssCardAsRandom(rs.players[1]))
+				FailHard("DomainF", "Random SSS concealment invariant violated");
+			REACHED(RankedRandomSssConcealmentBoth0And200);
+
+			// 6. CSS Chat top-offset handles hostileFloat() safely (never NaN/Inf/negative)
+			const float hf = HostileFloat(rng);
+			const float off = ComputeCssChatTopOffsetPx(hf);
+			if (!std::isfinite(off) || off < 0.0f)
+				FailHard("DomainF", "ComputeCssChatTopOffsetPx returned non-finite or negative offset");
+		}
 	}
 } // namespace
 
@@ -1880,6 +2063,7 @@ int main(int argc, char** argv)
 	FuzzDomainC_MatchEndResultGate(rng, iterations);
 	FuzzDomainD_ControllersAndVirtualHub(rng, iterations);
 	VerifyOverflowO2O3Regressions();
+	FuzzDomainF_DirectLivenessAndRankedCharPick(rng, iterations);
 
 	size_t unreached = 0u;
 	uint64_t totalHits = 0u;

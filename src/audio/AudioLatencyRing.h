@@ -43,6 +43,24 @@ public:
 	static constexpr double kSkewDisengageDeadbandSec = 0.0005;
 	static constexpr double kSoftTrimFallbackHoldSec = 1.5;
 
+	// Sustained slow-pace audio rate-matching (peer_follow / slow-PC < 59.5 FPS).
+	// Keeps normal 59.7..60.3 FPS playback 100% bit-exact unity passthrough while allowing
+	// RenderCubicS16 to match sustained 30..58.5 FPS delivery with zero ring underruns.
+	static constexpr double kMinSlowPaceRate = 0.50;
+	static constexpr double kSlowPaceEngageThreshold = 0.995;
+	static constexpr double kSlowPacePiTrim = 0.12;
+	static constexpr double kSlowPaceKp = 6.0;
+	static constexpr double kSlowPaceKi = 2.5;
+	static constexpr double kSlowPaceFillAvgTauSec = 0.06;
+	static constexpr double kSlowPaceRateSmoothTauSec = 0.05;
+	static constexpr double kSlowPaceRecoverTauSec = 0.12;
+	static constexpr double kAutoSlowWindowSec = 0.30; // Exact LCM(12 ms block, 10 ms WASAPI) = 25 blocks
+	static constexpr double kAutoSlowMinRatio = 0.45;
+	static constexpr double kAutoSlowMaxRatio = 0.975;
+	static constexpr double kAutoSlowReleaseRatio = 0.990;
+	static constexpr uint32_t kAutoSlowRequiredWindows = 3u;
+	static constexpr uint32_t kAutoSlowMinBlocksPerWindow = 6u;
+
 	// Temporary rollback burst cushion policy (mirrors AudioBufferPolicy::note_rollback).
 	static constexpr uint32_t kMaxRollbackFloorMs = 32u;
 	static constexpr uint32_t kMaxRollbackExtraMs = 8u;
@@ -115,7 +133,30 @@ public:
 	double GetSkewRate() const noexcept { return m_skewRate; }
 	double GetSkewIntegral() const noexcept { return m_skewIntegral; }
 	bool IsSkewEngaged() const noexcept { return m_skewEngaged; }
+	double GetSlowPaceRate() const noexcept { return EffectiveSlowPaceBaseRate(); }
+	bool IsSlowPaceActive() const noexcept { return EffectiveSlowPaceBaseRate() < kSlowPaceEngageThreshold; }
 	uint32_t GetRollbackExtraMs() const noexcept { return m_rollbackExtraMs; }
+
+	// Sets explicit slow-pace target speed scale in [0.50, 1.0] (e.g. online peer_follow).
+	// Values >= 0.995 or non-finite/non-positive return cleanly to normal 1.0x mode.
+	void SetSlowPaceRate(double rate) noexcept
+	{
+		const double sanitized = (!std::isfinite(rate) || rate <= 0.0 || rate >= kSlowPaceEngageThreshold)
+			? 1.0
+			: std::clamp(rate, kMinSlowPaceRate, 1.0);
+		const bool wasSlow = IsSlowPaceActive();
+		m_explicitSlowPaceRate = sanitized;
+		if (sanitized < kSlowPaceEngageThreshold)
+		{
+			if (!wasSlow)
+				m_skewIntegral = 0.0;
+			m_skewEngaged = true;
+		}
+		else if (!m_autoSlowActive)
+		{
+			m_skewIntegral = std::clamp(m_skewIntegral, -kMaxSkewIntegral, kMaxSkewIntegral);
+		}
+	}
 	bool InRollbackGuard() const noexcept { return m_rollbackSuppressFrames > 0u; }
 	bool IsRepriming() const noexcept { return m_repriming; }
 	bool NeedsFadeOutDrain() const noexcept
@@ -288,6 +329,9 @@ public:
 		m_hasPrevSample = false;
 		m_prevSample.fill(0);
 
+		m_explicitSlowPaceRate = 1.0;
+		ResetAutoSlowPaceLocked();
+
 		m_rollbackExtraMs = 0u;
 		m_rollbackActiveFloorMs = 0u;
 		m_rollbackSuppressFrames = 0u;
@@ -301,6 +345,14 @@ public:
 		m_consecutiveUnderruns = 0u;
 		m_cleanPlaybackFrames = 0u;
 		m_skewWarmupFrames = 0u;
+		m_explicitSlowPaceRate = 1.0;
+		ResetAutoSlowPaceLocked();
+		if (m_skewRate < 1.0 - kMaxRateShift)
+		{
+			m_skewRate = 1.0;
+			m_skewIntegral = 0.0;
+			m_skewEngaged = false;
+		}
 
 		m_hasOutput = false;
 		m_inUnderrun = false;
@@ -402,6 +454,14 @@ public:
 		m_crossfadeRem = 0;
 		m_cleanPlaybackFrames = 0u;
 		m_skewWarmupFrames = 0u;
+		m_explicitSlowPaceRate = 1.0;
+		ResetAutoSlowPaceLocked();
+		if (m_skewRate < 1.0 - kMaxRateShift)
+		{
+			m_skewRate = 1.0;
+			m_skewIntegral = 0.0;
+			m_skewEngaged = false;
+		}
 
 		m_rollbackExtraMs = 0u;
 		m_rollbackActiveFloorMs = 0u;
@@ -486,11 +546,12 @@ public:
 				m_fracPhase = 0.0;
 				m_hasPrevSample = false;
 				// Never keep negative skew integral/rate across an overflow trim; otherwise the
-				// consumer stays < 1.0x and repeatedly drives the ring back into hardMaxFrames.
+				// consumer stays < baseRate and repeatedly drives the ring back into hardMaxFrames.
+				const double floorRate = EffectiveSlowPaceBaseRate();
 				if (m_skewIntegral < 0.0)
 					m_skewIntegral = 0.0;
-				if (m_skewRate < 1.0)
-					m_skewRate = 1.0;
+				if (m_skewRate < floorRate)
+					m_skewRate = floorRate;
 				m_trimAfterHardOverflow = (m_rollbackExtraMs == 0u);
 				if (m_hasOutput && !m_inUnderrun)
 					m_pendingCrossfade = true;
@@ -509,6 +570,8 @@ public:
 		}
 
 		WriteFrames(static_cast<const uint8_t*>(data), m_samplesPerBlock);
+		m_autoWindowPushedFrames += m_samplesPerBlock;
+		++m_autoWindowPushBlocks;
 		if (m_sizeFrames > m_stats.peakBufferedFrames)
 			m_stats.peakBufferedFrames = m_sizeFrames;
 		const size_t typicalPull = ComputeTypicalPullLocked();
@@ -550,6 +613,7 @@ public:
 		// at least reprimeThresholdFrames (24 ms at delay=2) is buffered before resuming.
 		if (m_repriming)
 		{
+			UpdateAutoSlowPaceLocked(nframes, p.effectiveTargetFrames);
 			if (m_sizeFrames >= p.reprimeThresholdFrames && m_sizeFrames > 0u)
 			{
 				m_repriming = false;
@@ -563,8 +627,13 @@ public:
 			else
 			{
 				const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
-				const double relaxRate = std::clamp(1.0 + m_skewIntegral, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
-				m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / kRateSmoothTauSec);
+				const double baseRate = EffectiveSlowPaceBaseRate();
+				const bool slowPace = (baseRate < kSlowPaceEngageThreshold);
+				const double relaxRate = slowPace
+					? std::clamp(baseRate + m_skewIntegral, kMinSlowPaceRate, 1.0 + kMaxRateShift)
+					: std::clamp(1.0 + m_skewIntegral, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
+				const double relaxTau = slowPace ? kSlowPaceRateSmoothTauSec : kRateSmoothTauSec;
+				m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / relaxTau);
 				EmitUnderrunFadeAndSilence(outBytes, 0u, nframes, canRampS16);
 				m_stats.reprimeSilenceFrames += nframes;
 				AdvanceRollbackCushion(nframes);
@@ -592,7 +661,9 @@ public:
 		}
 
 		const size_t prePullFrames = m_sizeFrames;
-		const bool useResampler = canRampS16 && (m_skewEngaged || m_fracPhase != 0.0 || m_skewRate != 1.0);
+		if (m_hasOutput || prePullFrames > 0u)
+			UpdateAutoSlowPaceLocked(nframes, p.effectiveTargetFrames);
+		const bool useResampler = canRampS16 && (m_skewEngaged || m_fracPhase != 0.0 || m_skewRate != 1.0 || IsSlowPaceActive());
 		size_t produced = 0;
 
 		if (m_sizeFrames > 0)
@@ -778,6 +849,7 @@ public:
 		{
 			const size_t missing = nframes - produced;
 			++m_stats.underrunEvents;
+			++m_autoWindowUnderruns;
 			m_stats.underrunFrames += missing;
 			m_postPullAvgFrames = 0.0;
 			m_sustainedSurplusFrames = 0;
@@ -787,8 +859,13 @@ public:
 			// Freeze skew integral across starvation stalls so shader/CPU pauses never wind up pitch.
 			m_skewWarmupFrames = 0u;
 			const double dt = std::clamp(static_cast<double>(nframes) / static_cast<double>(m_sampleRate), 0.0, 0.1);
-			const double relaxRate = std::clamp(1.0 + m_skewIntegral, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
-			m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / kRateSmoothTauSec);
+			const double baseRate = EffectiveSlowPaceBaseRate();
+			const bool slowPace = (baseRate < kSlowPaceEngageThreshold);
+			const double relaxRate = slowPace
+				? std::clamp(baseRate + m_skewIntegral, kMinSlowPaceRate, 1.0 + kMaxRateShift)
+				: std::clamp(1.0 + m_skewIntegral, 1.0 - kMaxRateShift, 1.0 + kMaxRateShift);
+			const double relaxTau = slowPace ? kSlowPaceRateSmoothTauSec : kRateSmoothTauSec;
+			m_skewRate += (relaxRate - m_skewRate) * std::min(1.0, dt / relaxTau);
 
 			if (canRampS16 && !m_inUnderrun)
 			{
@@ -982,8 +1059,12 @@ private:
 		if (m_sampleRate == 0u || dt <= 0.0)
 			return;
 
+		const double baseRate = EffectiveSlowPaceBaseRate();
+		const bool slowPace = (baseRate < kSlowPaceEngageThreshold);
+
 		// Seed EMA from nominal target so transient startup pulls do not pitch-shift on Pull #1.
-		const double fillAlpha = std::min(1.0, dt / kFillAvgTauSec);
+		const double fillTau = slowPace ? kSlowPaceFillAvgTauSec : kFillAvgTauSec;
+		const double fillAlpha = std::min(1.0, dt / fillTau);
 		if (!m_fillAvgInit)
 		{
 			m_fillAvgFrames = target + (midLevel - target) * fillAlpha;
@@ -995,6 +1076,48 @@ private:
 		}
 
 		const double errorSec = (m_fillAvgFrames - target) / static_cast<double>(m_sampleRate);
+
+		if (slowPace)
+		{
+			m_skewEngaged = true;
+			const double minRate = kMinSlowPaceRate;
+			const double maxRate = 1.0 + kMaxRateShift;
+			const double loTrim = std::max(-kSlowPacePiTrim, minRate - baseRate);
+			const double hiTrim = std::min(kSlowPacePiTrim, maxRate - baseRate);
+			const double rawTrim = errorSec * kSlowPaceKp + m_skewIntegral;
+			const bool pushingUpperSat = (rawTrim >= hiTrim && errorSec > 0.0);
+			const bool pushingLowerSat = (rawTrim <= loTrim && errorSec < 0.0);
+			if (!pushingUpperSat && !pushingLowerSat)
+			{
+				m_skewIntegral = std::clamp(
+					m_skewIntegral + errorSec * dt * kSlowPaceKi,
+					loTrim,
+					hiTrim);
+			}
+			const double targetRate = std::clamp(
+				baseRate + std::clamp(errorSec * kSlowPaceKp + m_skewIntegral, loTrim, hiTrim),
+				minRate,
+				maxRate);
+			const double rateAlpha = std::min(1.0, dt / kSlowPaceRateSmoothTauSec);
+			m_skewRate += (targetRate - m_skewRate) * rateAlpha;
+			m_skewRate = std::clamp(m_skewRate, minRate, maxRate);
+			return;
+		}
+
+		// Smoothly glide back from slow-pace into the normal +/-0.5% PI envelope when 60 FPS resumes.
+		if (m_skewRate < 1.0 - kMaxRateShift - 1e-6)
+		{
+			m_skewEngaged = true;
+			m_skewIntegral = std::clamp(m_skewIntegral, -kMaxSkewIntegral, kMaxSkewIntegral);
+			const double targetRate = 1.0 + std::clamp(
+				errorSec * kSkewKp + m_skewIntegral,
+				-kMaxRateShift,
+				kMaxRateShift);
+			const double rateAlpha = std::min(1.0, dt / kSlowPaceRecoverTauSec);
+			m_skewRate += (targetRate - m_skewRate) * rateAlpha;
+			m_skewRate = std::clamp(m_skewRate, kMinSlowPaceRate, 1.0 + kMaxRateShift);
+			return;
+		}
 
 		if (!m_skewEngaged)
 		{
@@ -1044,6 +1167,105 @@ private:
 			m_skewRate = 1.0;
 			m_skewIntegral = 0.0;
 			m_fracPhase = 0.0;
+		}
+	}
+
+	double EffectiveSlowPaceBaseRate() const noexcept
+	{
+		if (m_explicitSlowPaceRate < kSlowPaceEngageThreshold)
+			return std::clamp(m_explicitSlowPaceRate, kMinSlowPaceRate, 1.0);
+		if (m_autoSlowActive && m_autoPaceRatioEma < kSlowPaceEngageThreshold)
+			return std::clamp(m_autoPaceRatioEma, kMinSlowPaceRate, 1.0);
+		return 1.0;
+	}
+
+	void ResetAutoSlowPaceLocked() noexcept
+	{
+		m_autoSlowActive = false;
+		m_autoSlowWindows = 0u;
+		m_autoFreezeWindows = 0u;
+		m_autoPaceRatioEma = 1.0;
+		m_autoWindowPushedFrames = 0u;
+		m_autoWindowPulledFrames = 0u;
+		m_autoWindowPushBlocks = 0u;
+		m_autoWindowUnderruns = 0u;
+	}
+
+	void UpdateAutoSlowPaceLocked(size_t pulledFrames, size_t targetFrames) noexcept
+	{
+		if (m_sampleRate == 0u || pulledFrames == 0u)
+			return;
+		m_autoWindowPulledFrames += pulledFrames;
+		const uint64_t windowFrames = std::max<uint64_t>(
+			1ull, static_cast<uint64_t>(std::llround(static_cast<double>(m_sampleRate) * kAutoSlowWindowSec)));
+		if (m_autoWindowPulledFrames < windowFrames)
+			return;
+
+		const double ratio = static_cast<double>(m_autoWindowPushedFrames) /
+			static_cast<double>(m_autoWindowPulledFrames);
+		const uint32_t blocks = m_autoWindowPushBlocks;
+		const uint32_t underruns = m_autoWindowUnderruns;
+		m_autoWindowPushedFrames = 0u;
+		m_autoWindowPulledFrames = 0u;
+		m_autoWindowPushBlocks = 0u;
+		m_autoWindowUnderruns = 0u;
+
+		// Skip auto-deficit tracking while an explicit peer_follow pace rate is already active.
+		if (m_explicitSlowPaceRate < kSlowPaceEngageThreshold)
+		{
+			m_autoSlowActive = false;
+			m_autoSlowWindows = 0u;
+			m_autoFreezeWindows = 0u;
+			m_autoPaceRatioEma = 1.0;
+			return;
+		}
+
+		const bool starving = m_autoSlowActive || (underruns > 0u) || (m_sizeFrames < targetFrames);
+		if (starving && blocks >= kAutoSlowMinBlocksPerWindow && ratio >= kAutoSlowMinRatio && ratio <= kAutoSlowMaxRatio)
+		{
+			m_autoFreezeWindows = 0u;
+			const double clampedRatio = std::clamp(ratio, kMinSlowPaceRate, kAutoSlowMaxRatio);
+			if (m_autoSlowWindows == 0u && !m_autoSlowActive)
+				m_autoPaceRatioEma = clampedRatio;
+			else
+				m_autoPaceRatioEma = m_autoPaceRatioEma * 0.5 + clampedRatio * 0.5;
+			if (m_autoSlowWindows < 16u)
+				++m_autoSlowWindows;
+			if (!m_autoSlowActive && m_autoSlowWindows >= kAutoSlowRequiredWindows)
+			{
+				const bool wasSlow = IsSlowPaceActive();
+				m_autoSlowActive = true;
+				if (!wasSlow)
+					m_skewIntegral = 0.0;
+				m_skewEngaged = true;
+			}
+		}
+		else if (ratio >= kAutoSlowReleaseRatio || !starving)
+		{
+			m_autoSlowWindows = 0u;
+			m_autoFreezeWindows = 0u;
+			if (m_autoSlowActive && ratio >= kAutoSlowReleaseRatio)
+			{
+				m_autoSlowActive = false;
+				m_autoPaceRatioEma = 1.0;
+				m_skewIntegral = std::clamp(m_skewIntegral, -kMaxSkewIntegral, kMaxSkewIntegral);
+			}
+		}
+		else
+		{
+			// Complete producer freeze (< 45% or < 6 blocks in 300 ms, e.g. shader/menu stall):
+			// never treat a freeze as steady slow-PC rate; release auto-slow if freeze persists.
+			m_autoSlowWindows = 0u;
+			if (m_autoSlowActive)
+			{
+				++m_autoFreezeWindows;
+				if (m_autoFreezeWindows >= 2u)
+				{
+					m_autoSlowActive = false;
+					m_autoPaceRatioEma = 1.0;
+					m_autoFreezeWindows = 0u;
+				}
+			}
 		}
 	}
 
@@ -1312,6 +1534,17 @@ private:
 	bool m_fillAvgInit = false;
 	bool m_hasPrevSample = false;
 	std::array<int16_t, kMaxChannels> m_prevSample{};
+
+	// Slow-pace audio rate-matching state (explicit peer_follow hint + auto sustained-deficit).
+	double m_explicitSlowPaceRate = 1.0;
+	bool m_autoSlowActive = false;
+	uint32_t m_autoSlowWindows = 0u;
+	uint32_t m_autoFreezeWindows = 0u;
+	double m_autoPaceRatioEma = 1.0;
+	uint64_t m_autoWindowPushedFrames = 0u;
+	uint64_t m_autoWindowPulledFrames = 0u;
+	uint32_t m_autoWindowPushBlocks = 0u;
+	uint32_t m_autoWindowUnderruns = 0u;
 
 	void ArmTemporaryCushion(uint32_t extraMs, uint32_t suppressMs) noexcept
 	{

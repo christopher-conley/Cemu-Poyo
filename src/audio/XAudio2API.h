@@ -48,6 +48,11 @@ public:
 	void NotifyDiscontinuity(uint32 rollbackFrames = 0u) override;
 	void NotifyRollbackBurst(uint32 rollbackFrames) override;
 	void NotifyTransitionFade() override;
+	void SetSlowPaceRate(double rate) override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ring.SetSlowPaceRate(rate);
+	}
 	bool GetRingStats(AudioLatencyRing::Stats& outStats) const override;
 
 	static bool InitializeStatic();

@@ -1,5 +1,21 @@
 #include "input/api/XInput/XInputController.h"
 
+#include <array>
+#include <atomic>
+#include <chrono>
+
+namespace
+{
+	constexpr int64_t kXInputReconnectIntervalMs = 500;
+	std::array<std::atomic<int64_t>, XUSER_MAX_COUNT> g_xinputLastReconnectMs{};
+
+	int64_t XInputSteadyNowMs() noexcept
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+}
+
 XInputController::XInputController(uint32 index)
 	: base_type(fmt::format("{}", index), fmt::format("Controller {}", index + 1))
 {
@@ -110,12 +126,27 @@ ControllerState XInputController::raw_state()
 {
 	ControllerState result{};
 	if (!m_connected)
-		return result;
+	{
+		if (m_index < XUSER_MAX_COUNT)
+		{
+			const int64_t nowMs = XInputSteadyNowMs();
+			int64_t prevMs = g_xinputLastReconnectMs[m_index].load(std::memory_order_relaxed);
+			if ((nowMs - prevMs) >= kXInputReconnectIntervalMs &&
+			    g_xinputLastReconnectMs[m_index].compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel))
+			{
+				(void)connect();
+			}
+		}
+		if (!m_connected)
+			return result;
+	}
 
 	XINPUT_STATE state;
 	if (m_provider->m_XInputGetState(m_index, &state) != ERROR_SUCCESS)
 	{
 		m_connected = false;
+		if (m_index < XUSER_MAX_COUNT)
+			g_xinputLastReconnectMs[m_index].store(XInputSteadyNowMs(), std::memory_order_release);
 		return result;
 	}
 

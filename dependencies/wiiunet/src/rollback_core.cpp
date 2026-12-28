@@ -28,8 +28,8 @@ constexpr uint64_t kPeerFollowIntervalUs = 250'000ull; // 250 ms cadence for rap
 constexpr int32_t kPeerFollowStartAfterFrame = 120;
 constexpr double kFollowEngage = 1.0;
 constexpr double kFollowClosing = 0.25;
-constexpr double kFollowCloseRate = 0.04;
-constexpr double kFollowMaxStep = 0.05;
+constexpr double kFollowCloseRate = 0.02;
+constexpr double kFollowMaxStep = 0.04;
 constexpr double kFollowMinSpeed = 0.50;
 constexpr double kFollowTargetMin = 0.5;
 constexpr double kFollowTargetMax = 2.5;
@@ -1277,6 +1277,12 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     }
     last_follow_check_frame_ = current_frame_;
 
+    const double nominal_period_us =
+        (cfg_.nominal_frame_period_us == 16683u || cfg_.nominal_frame_period_us == 0u)
+            ? kNtscFramePeriodUs
+            : static_cast<double>(cfg_.nominal_frame_period_us);
+    const double nominal_fps = 1e6 / nominal_period_us;
+
     const double gap = static_cast<double>(frames_ahead());
     const double change = gap - follow_prev_gap_;
     const bool had_prev_frame = (follow_prev_frame_ >= 0);
@@ -1285,24 +1291,93 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     const double dt_s =
         (follow_prev_us_ > 0 && now_us > follow_prev_us_) ? static_cast<double>(now_us - follow_prev_us_) / 1e6 : 0.0;
 
+    if (dt_s > 0.0 && !local_behind_override_active_ && frames > 0.0 && current_frame_ >= 60) {
+        local_behind_ = (own_late * 2.0 > frames);
+        const double local_fps = frames / dt_s;
+        local_fps_hint_ = local_behind_ ? encode_fps_hint(local_fps) : 0u;
+    }
+
+    const double target = follow_target_gap();
+
     // Measure actual confirmed-frame progress per remote peer over this interval (immune to AdvantageWindow clamp).
+    // Also detect sustained non-blackout slow-PC peers (defense-in-depth for older builds that omit behind=1).
     double min_behind_peer_fps = std::numeric_limits<double>::infinity();
     double min_hint_fps = std::numeric_limits<double>::infinity();
     double worst_ping_ms = 0.0;
+    bool any_inferred_behind = false;
     for (int i = 0; i < cfg_.num_players; ++i) {
         if (i == cfg_.local_slot) continue;
         PeerState& p = storage_->peers[static_cast<size_t>(i)];
         if (!p.active || p.disconnected) continue;
         if (p.rtt_ms > worst_ping_ms) worst_ping_ms = static_cast<double>(p.rtt_ms);
-        if (dt_s > 0.05 && p.follow_prev_confirmed >= 0 && p.last_confirmed_frame >= p.follow_prev_confirmed) {
-            const double pfps = static_cast<double>(p.last_confirmed_frame - p.follow_prev_confirmed) / dt_s;
-            if (p.behind_known && p.behind) {
-                min_behind_peer_fps = std::min(min_behind_peer_fps, pfps);
-            }
+        const bool have_dt_progress =
+            (dt_s > 0.05 && p.follow_prev_confirmed >= 0 && p.last_confirmed_frame >= p.follow_prev_confirmed);
+        const double pfps = have_dt_progress
+                                ? (static_cast<double>(p.last_confirmed_frame - p.follow_prev_confirmed) / dt_s)
+                                : 0.0;
+        if (have_dt_progress && pfps > 0.0) {
+            p.observed_fps_ema = (p.observed_fps_ema > 0.0) ? (p.observed_fps_ema * 0.65 + pfps * 0.35) : pfps;
+        }
+        if (have_dt_progress && p.behind_known && p.behind) {
+            min_behind_peer_fps = std::min(min_behind_peer_fps, pfps);
         }
         if (p.behind_known && p.behind && p.fps_hint > 0u) {
             const double hfps = decode_fps_hint(p.fps_hint);
             if (hfps > 0.0) min_hint_fps = std::min(min_hint_fps, hfps);
+        }
+
+        // Sustained slow-peer fallback detector: requires fresh non-blackout RX, steady frame
+        // delivery strictly below nominal (15..nominal-2.5 FPS), healthy local PC, and persistent
+        // positive lead over THIS specific peer for >=6 consecutive intervals (~1.5s) so jitter,
+        // blackouts, and 3P recovery ramps never falsely trigger mutual slow-mo deadlocks.
+        if (current_frame_ >= kPeerFollowStartAfterFrame && dt_s >= 0.15 && dt_s <= 1.0 && !local_behind_) {
+            const bool rx_live =
+                (p.last_rx_us != 0u && now_us >= p.last_rx_us && (now_us - p.last_rx_us) <= 100'000ull);
+            const bool advancing =
+                (p.follow_prev_confirmed >= 0 && p.last_confirmed_frame > p.follow_prev_confirmed);
+            const int32_t wall_gap = current_frame_ - p.last_confirmed_frame;
+            // When RTT-compensated advantage is available, use it strictly so a high-RTT fast peer
+            // (wall_gap >= 5 from RTT/2 alone) never falsely trips inferred_behind; fall back to
+            // wall_gap only when no remote advantage sample has arrived yet.
+            const bool ahead_of_peer =
+                (p.advantage.count > 0)
+                    ? (p.advantage.average() > static_cast<float>(target + kFollowEngage))
+                    : (wall_gap >= std::max<int32_t>(3, cfg_.max_rollback - 3));
+            const bool peer_recovering =
+                (pfps >= (nominal_fps - 2.0)) ||
+                (p.advantage.count > 0 && p.advantage.average() < -0.5f);
+            const bool steady_slow = rx_live && advancing && pfps >= 15.0 && pfps <= (nominal_fps - 2.5);
+            if (peer_recovering) {
+                p.observed_fps_ema = (p.observed_fps_ema > 0.0) ? (p.observed_fps_ema * 0.5 + pfps * 0.5) : pfps;
+                p.inferred_slow_intervals = 0u;
+                p.inferred_behind = false;
+            } else if (steady_slow && (ahead_of_peer || p.inferred_behind)) {
+                p.observed_fps_ema = (p.observed_fps_ema > 0.0) ? (p.observed_fps_ema * 0.65 + pfps * 0.35) : pfps;
+                if (p.inferred_slow_intervals < 8u) ++p.inferred_slow_intervals;
+                if (p.inferred_slow_intervals >= 6u) p.inferred_behind = true;
+            } else if (!rx_live || !advancing) {
+                if (!p.inferred_behind) {
+                    p.inferred_slow_intervals = 0u;
+                } else if (p.inferred_slow_intervals > 0u) {
+                    --p.inferred_slow_intervals;
+                    if (p.inferred_slow_intervals == 0u) p.inferred_behind = false;
+                }
+            } else if (!ahead_of_peer && !p.inferred_behind) {
+                p.inferred_slow_intervals =
+                    (p.inferred_slow_intervals >= 2u) ? static_cast<uint8_t>(p.inferred_slow_intervals - 2u) : 0u;
+            }
+        } else if (local_behind_) {
+            p.inferred_slow_intervals = 0u;
+            p.inferred_behind = false;
+        }
+
+        if (p.inferred_behind) {
+            any_inferred_behind = true;
+            if (have_dt_progress && pfps > 0.0) {
+                min_behind_peer_fps = std::min(min_behind_peer_fps, pfps);
+            } else if (p.observed_fps_ema > 0.0) {
+                min_behind_peer_fps = std::min(min_behind_peer_fps, p.observed_fps_ema);
+            }
         }
         p.follow_prev_confirmed = p.last_confirmed_frame;
     }
@@ -1312,20 +1387,8 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     follow_prev_own_late_ = own_late_frames_;
     follow_prev_us_ = now_us;
 
-    const double nominal_period_us =
-        (cfg_.nominal_frame_period_us == 16683u || cfg_.nominal_frame_period_us == 0u)
-            ? kNtscFramePeriodUs
-            : static_cast<double>(cfg_.nominal_frame_period_us);
-    const double nominal_fps = 1e6 / nominal_period_us;
-
     if (dt_s <= 0.0) {
         return;
-    }
-
-    if (!local_behind_override_active_ && frames > 0.0 && current_frame_ >= 60) {
-        local_behind_ = (own_late * 2.0 > frames);
-        const double local_fps = frames / dt_s;
-        local_fps_hint_ = local_behind_ ? encode_fps_hint(local_fps) : 0u;
     }
 
     if (current_frame_ < kPeerFollowStartAfterFrame) {
@@ -1333,6 +1396,7 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
     }
 
     const bool peer_behind = any_peer_behind();
+    const bool effective_peer_behind = peer_behind || any_inferred_behind;
 
     // Update OwnPc / PeerPc / Link quality attribution debt (including total stalls where frames == 0).
     if (had_prev_frame) {
@@ -1348,7 +1412,7 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
         const int delta_debt = compute_quality_debt(speed_ratio, worst_ping_ms, lenient);
         if (delta_debt > 0) {
             quality_debt_ += delta_debt;
-            const QualityCause c = classify_interval_cause(speed_ratio, worst_ping_ms, lenient, local_behind_, peer_behind);
+            const QualityCause c = classify_interval_cause(speed_ratio, worst_ping_ms, lenient, local_behind_, effective_peer_behind);
             quality_cause_debt_[static_cast<size_t>(c)] += delta_debt;
         } else if (quality_debt_ > 0) {
             quality_debt_ = std::max(0, quality_debt_ + delta_debt);
@@ -1364,54 +1428,67 @@ void RollbackSession::update_peer_follow(uint64_t now_us) noexcept {
         return;
     }
 
-    // Freeze peer_fps_ EMA while stalled at the rollback wall (frames == 0) so a healthy 60 FPS peer
-    // on a bursty link never collapses into 0.50x slow-mo during a network blackout.
-    if (frames > 0.0) {
-        double est_fps = std::max(0.0, (frames - change) / dt_s);
-        if (std::isfinite(min_behind_peer_fps)) {
-            est_fps = std::min(est_fps, min_behind_peer_fps);
-        } else if (std::isfinite(min_hint_fps)) {
+    // Track actual slow-peer confirmed frame rate directly (without downward min-ratcheting)
+    // and freeze during network blackouts (frames == 0 with no slow-peer progress).
+    if (std::isfinite(min_behind_peer_fps) && min_behind_peer_fps > 0.0) {
+        const double clamped_pfps = std::clamp(min_behind_peer_fps, nominal_fps * kFollowMinSpeed, nominal_fps);
+        peer_fps_ = (peer_fps_ > 0.0) ? (peer_fps_ * 0.65 + clamped_pfps * 0.35) : clamped_pfps;
+    } else if (frames > 0.0) {
+        double est_fps = std::clamp((frames - change) / dt_s, nominal_fps * kFollowMinSpeed, nominal_fps);
+        if (std::isfinite(min_hint_fps) && min_hint_fps > 0.0) {
             est_fps = std::min(est_fps, min_hint_fps);
         }
-        peer_fps_ = (peer_fps_ > 0.0) ? ((peer_fps_ + est_fps) * 0.5) : est_fps;
-    } else if (peer_fps_ <= 0.0 && std::isfinite(min_hint_fps)) {
+        peer_fps_ = (peer_fps_ > 0.0) ? (peer_fps_ * 0.65 + est_fps * 0.35) : est_fps;
+    } else if (peer_fps_ <= 0.0 && std::isfinite(min_hint_fps) && min_hint_fps > 0.0) {
         peer_fps_ = min_hint_fps;
     }
 
-    const double target = follow_target_gap();
     const double over = gap - target;
+    const double effective_over =
+        (last_step_stalled_ && effective_peer_behind) ? std::max(over, 2.0) : over;
 
+    bool just_engaged = false;
     if (!following_peer_) {
-        if (!peer_behind || over <= kFollowEngage || change < -kFollowClosing || local_behind_) {
+        if (!effective_peer_behind || effective_over <= kFollowEngage ||
+            (!last_step_stalled_ && change < -kFollowClosing) || local_behind_) {
             return;
         }
         following_peer_ = true;
-        follow_speed_ = 1.0;
         follow_release_count_ = 0;
-        if (std::isfinite(min_hint_fps) && peer_fps_ > min_hint_fps) {
-            peer_fps_ = min_hint_fps;
+        just_engaged = true;
+        if (std::isfinite(min_behind_peer_fps) && min_behind_peer_fps > 0.0) {
+            peer_fps_ = std::clamp(min_behind_peer_fps, nominal_fps * kFollowMinSpeed, nominal_fps);
+        } else if (std::isfinite(min_hint_fps) && min_hint_fps > 0.0) {
+            peer_fps_ = std::clamp(min_hint_fps, nominal_fps * kFollowMinSpeed, nominal_fps);
         }
+        // Seed initial follow_speed_ directly to the slow peer's measured speed on engage
+        // so we immediately break off the rollback wall without overshooting.
+        follow_speed_ = (peer_fps_ > 0.0) ? std::clamp(peer_fps_ / nominal_fps, kFollowMinSpeed, 1.0) : 1.0;
     }
 
-    if (frames <= 0.0 && last_step_stalled_ && peer_behind) {
+    if (frames <= 0.0 && last_step_stalled_ && effective_peer_behind && !just_engaged && follow_speed_ < 0.99) {
         return;
     }
 
-    const double peer_speed = peer_behind ? (peer_fps_ / nominal_fps) : 1.0;
-    const bool peer_recovered_ahead = (!peer_behind) || (over < -1.0);
-    const double want =
-        peer_recovered_ahead ? 1.0 : (peer_speed - std::clamp(over, -1.0, 4.0) * kFollowCloseRate);
-    const double up_step = !peer_behind ? 0.25 : (over < -1.0 ? 0.20 : kFollowMaxStep);
-    const double down_step = (peer_behind && over > 1.5) ? 0.20 : kFollowMaxStep;
+    // Critically damped BrawlOnline-parity proportional controller (FOLLOW_CLOSE_RATE=0.02):
+    // stay centered on peer_speed while effective_peer_behind is true (never bang-bang snapping
+    // to 1.0 when over < -1.0), and ramp cleanly back to 1.0 once the slow peer recovers.
+    const double peer_speed =
+        effective_peer_behind ? std::clamp(peer_fps_ / nominal_fps, kFollowMinSpeed, 1.0) : 1.0;
+    const double want = effective_peer_behind
+                            ? (peer_speed - std::clamp(effective_over, -1.5, 4.0) * kFollowCloseRate)
+                            : 1.0;
+    const double up_step = effective_peer_behind ? kFollowMaxStep : 0.10;
+    const double down_step = kFollowMaxStep;
     follow_speed_ = std::clamp(
         std::clamp(want, follow_speed_ - down_step, follow_speed_ + up_step),
         kFollowMinSpeed, 1.0);
 
     const bool can_release =
-        (!peer_behind && follow_speed_ >= 0.999) ||
+        (!effective_peer_behind && follow_speed_ >= 0.999) ||
         (peer_speed >= 0.995 && follow_speed_ >= 0.999 && over <= 0.0);
     follow_release_count_ = can_release ? (follow_release_count_ + 1) : 0;
-    if (follow_release_count_ >= kFollowReleaseIntervals || (!peer_behind && follow_speed_ >= 0.999 && over <= 0.25)) {
+    if (follow_release_count_ >= kFollowReleaseIntervals || (!effective_peer_behind && follow_speed_ >= 0.999 && over <= 0.25)) {
         following_peer_ = false;
         follow_speed_ = 1.0;
         follow_release_count_ = 0;
@@ -1497,7 +1574,10 @@ bool RollbackSession::submit_local_input(const InputBlob& pad, uint64_t now_us) 
         const bool remote_adv_fresh =
             (cfg_.num_players <= 2) || (remote.last_remote_adv_us == 0u) ||
             (now_us >= remote.last_remote_adv_us && (now_us - remote.last_remote_adv_us) <= remote_adv_fresh_us);
-        if (remote.has_remote_adv && remote.last_confirmed_frame >= 0 && !last_step_stalled_ &&
+        // Allow advantage updates while stalled ONLY when packets from this peer are actively
+        // arriving (slow-PC peer, NOT a network blackout) so frames_ahead() reflects true lead.
+        const bool can_sample_adv = (!last_step_stalled_) || (remote.last_rx_us != 0u && rx_recent);
+        if (remote.has_remote_adv && remote.last_confirmed_frame >= 0 && can_sample_adv &&
             rx_recent && remote_adv_fresh) {
             const float local_adv = effective_local_advantage(remote, now_us);
             const float remote_adv = static_cast<float>(remote.last_remote_adv_q8) / 256.0f;
@@ -2086,7 +2166,7 @@ bool RollbackSession::process_decoded_packet(const WirePacket& pkt, uint64_t now
             peer.last_remote_adv_q8 = pkt.remote_adv_q8;
             peer.has_remote_adv = true;
             peer.last_remote_adv_us = now_us;
-            if (cfg_.num_players >= 3 && peer.last_confirmed_frame >= 0 && !last_step_stalled_) {
+            if (cfg_.num_players >= 3 && peer.last_confirmed_frame >= 0) {
                 const float local_adv = effective_local_advantage(peer, now_us);
                 const float remote_adv = static_cast<float>(peer.last_remote_adv_q8) / 256.0f;
                 peer.advantage.push((local_adv - remote_adv) * 0.5f);
@@ -2210,16 +2290,23 @@ bool RollbackSession::process_decoded_packet(const WirePacket& pkt, uint64_t now
         if (now_us >= pkt.timestamp_us) {
             const float sample_ms = static_cast<float>(now_us - pkt.timestamp_us) / 1000.0f;
             if (sample_ms >= 0.0f && sample_ms < 2000.0f) {
+                ++peer.pong_samples;
                 peer.rtt_recent[peer.rtt_recent_cursor % 3u] = sample_ms;
                 ++peer.rtt_recent_cursor;
                 if (peer.rtt_recent_count < 3u) ++peer.rtt_recent_count;
 
-                if (peer.rtt_ms <= 0.0f) {
+                if (peer.pong_samples <= 1u || peer.rtt_ms <= 0.0f) {
                     peer.rtt_ms = sample_ms;
                     peer.jitter_ms = 0.0f;
                 } else {
                     const float diff = std::fabs(sample_ms - peer.last_rtt_ms);
-                    peer.jitter_ms = peer.jitter_ms * 0.85f + diff * 0.15f;
+                    // Unbiased cold-start mean over the first 5 inter-sample diffs (pongs 2..6),
+                    // transitioning smoothly into alpha=0.15 steady-state EWMA so pre-Frame-0
+                    // jitter measurement converges in 4-5 pongs instead of losing 85% to cold start.
+                    const float jit_alpha = (peer.pong_samples <= 6u)
+                                                ? (1.0f / static_cast<float>(peer.pong_samples - 1u))
+                                                : 0.15f;
+                    peer.jitter_ms = peer.jitter_ms * (1.0f - jit_alpha) + diff * jit_alpha;
                     // Median-of-3 pre-filter rejects single WiFi spike pongs from distorting smoothed RTT
                     // while preserving exact inter-sample jitter telemetry above.
                     float filtered_rtt = sample_ms;
@@ -2230,7 +2317,10 @@ bool RollbackSession::process_decoded_packet(const WirePacket& pkt, uint64_t now
                         if (a > b) std::swap(a, b);
                         filtered_rtt = b;
                     }
-                    peer.rtt_ms = peer.rtt_ms * 0.85f + filtered_rtt * 0.15f;
+                    const float rtt_alpha = (peer.pong_samples <= 5u)
+                                                ? (1.0f / static_cast<float>(peer.pong_samples))
+                                                : 0.15f;
+                    peer.rtt_ms = peer.rtt_ms * (1.0f - rtt_alpha) + filtered_rtt * rtt_alpha;
                 }
                 peer.last_rtt_ms = sample_ms;
             }
@@ -2507,13 +2597,15 @@ void RollbackSession::tick_network(uint64_t now_us) noexcept {
             continue;
         }
 
-        // In 3P-8P broadcast mode, piggyback a lightweight per-peer kInputAck at 10 Hz during
-        // startup (f <= 180) or when advantage skew exceeds 0.25f, and 4 Hz in calm steady state,
-        // so 4P/8P peers converge tightly to 0.0 +/- 0.15f without inflating steady-state PPS.
+        // In 3P-8P broadcast mode, emit a lightweight per-peer kInputAck at 20 Hz (50ms,
+        // strictly below submit_local_input's 66.7ms remote_adv freshness window) during startup,
+        // skew > 0.25f, slow-peer following, or stalls, and 4 Hz in calm steady state.
         if (cfg_.num_players >= 3 && peer.last_confirmed_frame >= 0) {
             const float adv_now = effective_local_advantage(peer, now_us);
-            const uint64_t adv_cadence_us =
-                (current_frame_ <= 180 || std::fabs(adv_now) > 0.25f) ? 85'000ull : kPingIntervalUs;
+            const bool active_skew =
+                (current_frame_ <= 180 || std::fabs(adv_now) > 0.25f ||
+                 any_peer_behind() || following_peer_ || last_step_stalled_);
+            const uint64_t adv_cadence_us = active_skew ? 50'000ull : kPingIntervalUs;
             if (peer.last_adv_ack_tx_us == 0u ||
                 (now_us >= peer.last_adv_ack_tx_us && (now_us - peer.last_adv_ack_tx_us) >= adv_cadence_us)) {
                 WirePacket ack{};
@@ -2529,7 +2621,13 @@ void RollbackSession::tick_network(uint64_t now_us) noexcept {
             }
         }
 
-        if (peer.last_ping_tx_us == 0 || (now_us >= peer.last_ping_tx_us && now_us - peer.last_ping_tx_us >= kPingIntervalUs)) {
+        // Pre-Frame-0 fast ping cadence (85ms, comfortably > 50ms PongFilter even under -35ms jitter)
+        // until 5 genuine kPong samples land per peer, then 4 Hz (250ms) steady state.
+        constexpr uint64_t kPreMatchPingIntervalUs = 85'000ull;
+        const uint64_t ping_interval_us =
+            (current_frame_ == 0 && peer.pong_samples < 5u) ? kPreMatchPingIntervalUs : kPingIntervalUs;
+        if (peer.last_ping_tx_us == 0 ||
+            (now_us >= peer.last_ping_tx_us && now_us - peer.last_ping_tx_us >= ping_interval_us)) {
             ping_mask[static_cast<size_t>(i)] = true;
             any_ping = true;
             peer.last_ping_tx_us = now_us;
@@ -3018,7 +3116,7 @@ int RollbackSession::recommended_hard_sync_stall_frames() noexcept {
 }
 
 bool RollbackSession::consume_discrete_catchup_frame() noexcept {
-    if (!cfg_.enable_time_sync || current_frame_ <= 120 || last_step_stalled_) return false;
+    if (!cfg_.enable_time_sync || current_frame_ <= 120 || last_step_stalled_ || local_behind_) return false;
     const float ahead = frames_ahead();
     if (ahead >= -0.6f) {
         discrete_catchup_burst_count_ = 0;
@@ -3175,9 +3273,13 @@ SessionStats RollbackSession::stats() const noexcept {
     s.estimated_peer_fps = peer_fps_;
     s.local_behind = local_behind_;
     s.any_peer_behind = any_peer_behind();
+    s.remote_behind_mask = 0u;
+    s.slowest_peer_slot = -1;
+    s.slowest_peer_fps = 0.0;
     s.followed_frames = followed_frames_;
     s.own_late_frames = own_late_frames_;
     s.quality_cause = quality_cause();
+    double best_slow_fps = std::numeric_limits<double>::infinity();
     for (int i = 0; i < cfg_.num_players; ++i) {
         const PeerState& p = storage_->peers[static_cast<size_t>(i)];
         PeerStats& ps = s.peers[static_cast<size_t>(i)];
@@ -3197,10 +3299,29 @@ SessionStats RollbackSession::stats() const noexcept {
         ps.early_worse_count = p.early_judge.worse_count();
         ps.behind_known = p.behind_known;
         ps.behind = p.behind;
+        ps.inferred_behind = p.inferred_behind;
         ps.fps_hint = p.fps_hint;
+        ps.observed_fps = p.observed_fps_ema;
         ps.capabilities = p.capabilities;
         ps.packet_loss_pct = std::max(p.rx_loss_ewma, p.tx_loss_ewma) * 100.0f;
         ps.adaptive_redundancy = p.adaptive_redundancy;
+        ps.pong_samples = p.pong_samples;
+
+        if (i != cfg_.local_slot && p.active && !p.disconnected &&
+            ((p.behind_known && p.behind) || p.inferred_behind)) {
+            s.remote_behind_mask |= static_cast<uint8_t>(1u << static_cast<unsigned>(i));
+            const double hfps = (p.fps_hint > 0u) ? decode_fps_hint(p.fps_hint) : 0.0;
+            const double pfps_est =
+                (p.observed_fps_ema > 0.0) ? p.observed_fps_ema : ((hfps > 0.0) ? hfps : peer_fps_);
+            if (pfps_est > 0.0 && pfps_est < best_slow_fps) {
+                best_slow_fps = pfps_est;
+                s.slowest_peer_slot = i;
+                s.slowest_peer_fps = pfps_est;
+            } else if (s.slowest_peer_slot < 0) {
+                s.slowest_peer_slot = i;
+                s.slowest_peer_fps = (pfps_est > 0.0) ? pfps_est : peer_fps_;
+            }
+        }
     }
     return s;
 }

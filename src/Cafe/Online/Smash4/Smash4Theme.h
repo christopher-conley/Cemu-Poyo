@@ -51,10 +51,11 @@ namespace Smash4Theme
 
 	struct Fonts
 	{
-		ImFont* display = nullptr; // Folk (Smash 4 display/header font)
-		ImFont* body = nullptr;    // Gothic (Smash 4 UI body font)
-		ImFont* small = nullptr;   // Gothic small (pre-downsampled for crisp 11-18px UI)
-		ImFont* icons = nullptr;   // lumen_extra button glyphs (A/B/X/Y/L/R/D-Pad/+/-)
+		ImFont* display = nullptr;      // Folk (Smash 4 display/header font, 40px)
+		ImFont* displaySmall = nullptr; // Folk small (pre-downsampled 20px for crisp 11-21px display badges/titles)
+		ImFont* body = nullptr;         // Gothic (Smash 4 UI body font, 28px)
+		ImFont* small = nullptr;        // Gothic small (pre-downsampled 18px for crisp 10-18px UI)
+		ImFont* icons = nullptr;        // lumen_extra button glyphs (A/B/X/Y/L/R/D-Pad/+/-, 24px)
 		bool ready = false;
 	};
 

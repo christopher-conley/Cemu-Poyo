@@ -306,8 +306,10 @@ uint32 LoadSharedData()
 	bool hasAllShareddataFiles = true;
 	for (sint32 i = 0; i < sizeof(shareddataDef) / sizeof(shareddataDef[0]); i++)
 	{
-		bool existsInMLC = fs::exists(ActiveSettings::GetMlcPath(shareddataDef[i].mlcPath));
-		bool existsInResources = fs::exists(ActiveSettings::GetDataPath(shareddataDef[i].resourcePath));
+		std::error_code ecMlc;
+		std::error_code ecRes;
+		bool existsInMLC = fs::exists(ActiveSettings::GetMlcPath(shareddataDef[i].mlcPath), ecMlc) && !ecMlc;
+		bool existsInResources = fs::exists(ActiveSettings::GetDataPath(shareddataDef[i].resourcePath), ecRes) && !ecRes;
 
 		if (!existsInMLC && !existsInResources)
 		{

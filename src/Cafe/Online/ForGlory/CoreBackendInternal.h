@@ -248,6 +248,71 @@ namespace ForGloryOnline::CoreBackend::Detail
 		uint16_t m_port = 0u;
 	};
 
+	// Resolves the active local physical WUP-028 GameCube port (0..7 across Adapter #0/#1).
+	// Must be lock-free and safe to invoke from USB/rollback threads.
+	using LocalGcPortResolverFn = uint32_t (*)() noexcept;
+
+	inline constexpr uint32_t kMaxLocalGcPortIndex = 7u;
+
+	// Deterministic resolution for the local physical WUP-028 GameCube port (0..7):
+	// 1. Explicit env override (CEMU_NET_GC_PORT=0..7) wins when >= 0.
+	// 2. When local source is GameCube: prefer activeLocalGcPort (0..7) if it is physically
+	//    connected or no physical ports are reported (virtual/headless tests); if that port
+	//    disconnected while another physical port 0..7 is connected, fall back to the lowest
+	//    connected physical port.
+	// 3. When local source is non-GC (VPAD/KPAD): prefer lowest connected physical port
+	//    if any, otherwise fallbackCachedPort (0..7).
+	inline constexpr uint32_t ResolveEffectiveLocalGcPort(
+		int envOverridePort,
+		bool activeSourceIsGc,
+		uint32_t activeLocalGcPort,
+		uint8_t connectedPhysicalPortMask,
+		uint32_t fallbackCachedPort = 0u) noexcept
+	{
+		if (envOverridePort >= 0)
+			return static_cast<uint32_t>(envOverridePort <= static_cast<int>(kMaxLocalGcPortIndex)
+				? envOverridePort
+				: static_cast<int>(kMaxLocalGcPortIndex));
+		const auto firstConnected = [](uint8_t mask) noexcept -> uint32_t {
+			for (uint32_t p = 0u; p <= kMaxLocalGcPortIndex; ++p)
+			{
+				if ((mask & static_cast<uint8_t>(1u << p)) != 0u)
+					return p;
+			}
+			return 0u;
+		};
+		if (activeSourceIsGc)
+		{
+			const uint32_t want = activeLocalGcPort & kMaxLocalGcPortIndex;
+			if (connectedPhysicalPortMask == 0u ||
+			    (connectedPhysicalPortMask & static_cast<uint8_t>(1u << want)) != 0u)
+			{
+				return want;
+			}
+			return firstConnected(connectedPhysicalPortMask);
+		}
+		if (connectedPhysicalPortMask != 0u)
+			return firstConnected(connectedPhysicalPortMask);
+		return fallbackCachedPort & kMaxLocalGcPortIndex;
+	}
+
+	// Resolves local ctrl/GC slot membership across 4Glory vs non-4Glory sessions:
+	// - In 4Glory crossplay mode (Smash4CrossplayHpad), every human slot uses canonical HPAD
+	//   (padSlot = 9 + slot, gcSlotMask bit set) so S4SK and 8-byte wire format match 0.3.19
+	//   and 4glory-jit while mapped VPAD/KPAD/Delfinovin inputs project cleanly to HPAD.
+	// - In non-4Glory mode, only set ctrl=1 when local source is GameCube (2) AND a physical
+	//   WUP-028 or virtual GC device is actually connected (never for VPAD/KPAD/dead WUP-028).
+	inline constexpr bool ResolveNonForGloryLocalIsGc(
+		bool isForGloryMode,
+		uint8_t activeLocalSource,
+		bool hasPhysicalGcPort,
+		bool hasVirtualGcDevice) noexcept
+	{
+		if (isForGloryMode)
+			return true;
+		return (activeLocalSource == 2u) && (hasPhysicalGcPort || hasVirtualGcDevice);
+	}
+
 	// ---- Thin Rollback::ITransportAdapter backed by libwiiunet (CoreBackendTransport.cpp) ----
 	class WiiuNetCoreTransport final : public Rollback::ITransportAdapter
 	{
@@ -276,6 +341,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void SetLocalAppBlob(const uint8_t* data, size_t len) noexcept;
 		bool GetPeerAppBlob(int slot, std::vector<uint8_t>& out) const noexcept;
 		void SetGuestMemReader(GuestMemReadFn reader) noexcept;
+		void SetLocalGcPortResolver(LocalGcPortResolverFn resolver) noexcept;
+		void SetLocalGcPort(uint32_t port) noexcept;
 		bool ResetForNextMatch(uint32_t nextMatchIndex, uint64_t nextMatchSeed, bool isSaltyRunback);
 		bool SendSetupAction(uint8_t actionKind, uint8_t targetSlot, std::span<const uint8_t> payload, uint32_t matchIndex);
 		size_t DrainSetupActions(std::vector<smash4_online::ReceivedSetupAction>& out);
@@ -320,6 +387,7 @@ namespace ForGloryOnline::CoreBackend::Detail
 		void SetPostMatchStallTimeoutUs(uint64_t timeoutUs) noexcept override;
 		size_t FlushMatchEndInputTail(uint32_t tailFrames = 8u) noexcept override;
 		bool CaptureDesyncSnapshot(int32_t targetFrame, TransportDesyncSnapshot& out) const noexcept;
+		bool CaptureSlowPeerTelemetry(Rollback::WiiuNetSlowPeerTelemetry& out) const noexcept;
 		void Shutdown() override;
 
 	private:
@@ -391,7 +459,9 @@ namespace ForGloryOnline::CoreBackend::Detail
 		GameplayPortReservation* m_portReservation = nullptr;
 		uint8_t m_activeSlotMask = 0x03u;
 		uint8_t m_gcSlotMask = 0x03u;
-		uint32_t m_gcLocalPort = 0u;
+		mutable std::atomic<uint32_t> m_gcLocalPort{ 0u };
+		std::atomic<LocalGcPortResolverFn> m_localGcPortResolver{ nullptr };
+		std::atomic<int> m_envGcPortOverride{ -1 };
 		std::string m_remoteName;
 		std::string m_remoteCode;
 		wiiunet::AppBlob m_pendingLocalAppBlob{};
@@ -766,6 +836,8 @@ namespace ForGloryOnline::CoreBackend::Detail
 	void ClosePersistentPreMatchRelay(bool sendDisconnectBurst = false,
 	                                  uint32_t matchId = 0u,
 	                                  int localSlot = 0) noexcept;
+	void SetLocalGcPortResolver(LocalGcPortResolverFn resolver) noexcept;
+	void SetLocalGcPort(uint32_t port) noexcept;
 	// Direct 1v1 rematches enter Stage Select cleanly; only Unranked skips Stage Strike on paired rematch.
 	inline constexpr bool ShouldSkipPairedRematchStageStrike(BrawlOnlineCore::SearchMode mode) noexcept
 	{

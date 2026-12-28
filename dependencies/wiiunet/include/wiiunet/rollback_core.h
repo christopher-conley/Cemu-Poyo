@@ -305,10 +305,13 @@ struct PeerStats {
     uint64_t early_worse_count = 0;
     bool behind_known = false;
     bool behind = false;
+    bool inferred_behind = false;
     uint8_t fps_hint = 0;
+    double observed_fps = 0.0;
     uint8_t capabilities = 0;
     float packet_loss_pct = 0.0f;
     uint8_t adaptive_redundancy = 4;
+    uint32_t pong_samples = 0;
 };
 
 struct SessionStats {
@@ -339,6 +342,9 @@ struct SessionStats {
     double estimated_peer_fps = 0.0;
     bool local_behind = false;
     bool any_peer_behind = false;
+    uint8_t remote_behind_mask = 0;
+    int slowest_peer_slot = -1;
+    double slowest_peer_fps = 0.0;
     uint64_t followed_frames = 0;
     uint64_t own_late_frames = 0;
     QualityCause quality_cause = QualityCause::kLink;
@@ -689,11 +695,15 @@ private:
         uint8_t fps_hint = 0;
         uint8_t capabilities = 0;
         int32_t follow_prev_confirmed = -1;
+        uint8_t inferred_slow_intervals = 0;
+        bool inferred_behind = false;
+        double observed_fps_ema = 0.0;
 
         AdvantageWindow advantage{};
         float rtt_ms = 0.0f;
         float jitter_ms = 0.0f;
         float last_rtt_ms = 0.0f;
+        uint32_t pong_samples = 0;
         std::array<float, 3> rtt_recent{};
         uint8_t rtt_recent_count = 0;
         uint8_t rtt_recent_cursor = 0;

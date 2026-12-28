@@ -25,6 +25,8 @@ namespace Rollback
 			int32_t lastRemoteDigestSlot = -1;
 		};
 
+		std::atomic<double> g_activeSlowPaceRate{ 1.0 };
+
 		LastWiiuNetDesyncDiagStore& DesyncDiagStore() noexcept
 		{
 			static LastWiiuNetDesyncDiagStore s_store{};
@@ -952,11 +954,17 @@ namespace Rollback
 				m_session.set_peer_capabilities(s, m_handshake.peer_caps[static_cast<size_t>(s)]);
 		}
 
+		m_lastSentLocal = wiiunet::InputBlob{};
+		m_lastEarlyPayload = wiiunet::InputBlob{};
 		m_earlyThrottle.configure(InputSizeBytes(), ActiveClassifier());
-		m_earlyThrottle.reset_frame(0, m_lastSentLocal.data.data());
+		m_earlyThrottle.reset_frame(-1, m_lastSentLocal.data.data());
+		m_earlyDamper.configure(InputSizeBytes(), ActiveClassifier());
 		m_earlyDamper.reset();
 		m_earlySeq = 0u;
 		m_hasLastEarly = false;
+		m_lastEarlyTargetFrame = -1;
+		m_lastConfirmedDamperFrame = -1;
+		m_prevFrameRolledBack = false;
 		m_framesSimulated = 0u;
 		m_frame0BarrierPending = false;
 		m_inFrame0Barrier = false;
@@ -983,8 +991,12 @@ namespace Rollback
 		m_emaResimUs = 1500.0;
 		const uint64_t nowUs = NowUs();
 		m_nextFrameWallUs = nowUs;
+		m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
+		m_prevFrameHadSchedule = false;
+		m_prevFrameRollbackOrStall = false;
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("handshake_done");
+		g_activeSlowPaceRate.store(1.0, std::memory_order_release);
 		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
 		m_connected.store(true, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
@@ -1185,6 +1197,7 @@ namespace Rollback
 
 	void WiiuNetAdapter::CloseSocketsForReopen(bool sendDisconnectBurst) noexcept
 	{
+		g_activeSlowPaceRate.store(1.0, std::memory_order_release);
 		ClearCachedBarrierAck();
 		m_loopWatch.disarm();
 		m_stallStartUs.store(0u, std::memory_order_release);
@@ -1678,9 +1691,11 @@ namespace Rollback
 		}
 
 		const uint16_t seq = ++m_earlySeq;
-		if (m_session.submit_local_early_input(targetFrame, seq, std::span<const uint8_t>(cur.data.data(), inSize), cur.flags))
+		const uint8_t earlyFlags = ComputeEarlyInputFlags(isFollowUp);
+		if (m_session.submit_local_early_input(targetFrame, seq, std::span<const uint8_t>(cur.data.data(), inSize), earlyFlags))
 		{
 			m_lastEarlyPayload = cur;
+			m_lastEarlyTargetFrame = targetFrame;
 			m_hasLastEarly = true;
 			m_suggestionsSent++;
 			FlushOutbox(nowUs);
@@ -1691,6 +1706,7 @@ namespace Rollback
 
 	void WiiuNetAdapter::PaceAndSampleSubframe(int32_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal)
 	{
+		(void)nextInputFrame;
 		wiiunet::mark_game_thread();
 		m_loopWatch.set_phase("pace_wait");
 
@@ -1700,6 +1716,8 @@ namespace Rollback
 		// Defense-in-depth: never add a pacing sleep while already stalled on a missing remote packet.
 		if (!isDisconnected && m_stallStartUs.load(std::memory_order_acquire) != 0u)
 		{
+			m_prevFrameRollbackOrStall = true;
+			m_prevFrameHadSchedule = false;
 			m_holdRxActive = false;
 			PollNetwork(NowUs(), /*holdRx=*/false);
 			return;
@@ -1734,24 +1752,42 @@ namespace Rollback
 			m_pendingLiveDueUs = 0u;
 			frameStartUs = (m_nextFrameWallUs > baseUs) ? (m_nextFrameWallUs - baseUs) : nowUs;
 			periodUs = baseUs;
+			m_prevFrameNominalPeriodUs = baseUs;
+			m_prevFrameHadSchedule = true;
+			m_prevFrameRollbackOrStall = true;
 			m_holdRxActive = false;
 		}
 		else
 		{
+			// BrawlOnline-parity own-late tracking (LATE_MS = 2.0ms): measure whether the
+			// just-finished live frame missed its pacing deadline without a rollback/stall,
+			// so slow PCs set local_behind_ + fps_hint and peers engage smooth peer_follow.
+			const uint64_t nowEntryUs = NowUs();
+			if (!isDisconnected && m_prevFrameHadSchedule && m_session.current_frame() > 0)
+			{
+				const bool ownLate = IsLocalFrameOwnLateUs(
+					nowEntryUs, m_nextFrameWallUs, m_prevFrameNominalPeriodUs, baseUs, m_prevFrameRollbackOrStall);
+				m_session.note_local_frame_timing(ownLate, nowEntryUs);
+			}
+			m_prevFrameRollbackOrStall = false;
+
 			// Drain any tail-deferred RX packets immediately at the start of the sleep slack
 			// so PacedSleepLead can pre-pay their rollback before the next frame deadline.
 			m_holdRxActive = false;
 			if (!isDisconnected)
-				PollNetwork(NowUs(), /*holdRx=*/false);
+				PollNetwork(nowEntryUs, /*holdRx=*/false);
 
 			const int hardStallFrames = isDisconnected ? 0 : m_session.recommended_hard_sync_stall_frames();
 			const bool discreteCatchup = !isDisconnected && (hardStallFrames <= 0) && m_session.consume_discrete_catchup_frame();
+			const bool followingNow = !isDisconnected && m_session.following_peer();
+			const double speedScaleNow = followingNow ? std::clamp(m_session.recommended_speed_scale(), 0.50, 1.0) : 1.0;
+			g_activeSlowPaceRate.store(speedScaleNow, std::memory_order_release);
 			periodUs = isDisconnected
 				? baseUs
 				: ComputePacedFramePeriodUs(
 					baseUs,
-					m_session.following_peer(),
-					m_session.recommended_speed_scale(),
+					followingNow,
+					speedScaleNow,
 					m_session.recommended_pace_delta_us(),
 					hardStallFrames,
 					discreteCatchup);
@@ -1762,6 +1798,8 @@ namespace Rollback
 				if (!m_disconnected.load(std::memory_order_acquire))
 					PollNetwork(now, /*holdRx=*/false);
 				m_nextFrameWallUs = now;
+				m_prevFrameHadSchedule = false;
+				m_prevFrameRollbackOrStall = true;
 				Rollback::SetCurrentFrameDueNs(static_cast<int64_t>(m_nextFrameWallUs) * 1000LL);
 				return;
 			}
@@ -1771,6 +1809,8 @@ namespace Rollback
 			const uint64_t now0 = NowUs();
 			if (now0 > m_nextFrameWallUs + baseUs)
 				m_nextFrameWallUs = now0;
+			m_prevFrameNominalPeriodUs = periodUs;
+			m_prevFrameHadSchedule = true;
 			allowPrepaidRollback = !isDisconnected && (m_session.current_frame() > 0);
 		}
 
@@ -1799,7 +1839,11 @@ namespace Rollback
 						(now > frameStartUs) ? static_cast<double>(now - frameStartUs) / static_cast<double>(periodUs) : 0.0,
 						0.0, 0.99);
 					if (phase >= 0.05)
-						MaybeSendEarlyInput(nextInputFrame, sampleLocal(phase), now);
+					{
+						const int32_t earlyTargetFrame =
+							ComputeEarlyInputTargetFrame(m_session.current_frame(), m_session.config().local_delay);
+						MaybeSendEarlyInput(earlyTargetFrame, sampleLocal(phase), now);
+					}
 				}
 
 				// PacedSleepLead: wake early by `pendingRb * emaResimUs + 1 ms` before hold_rx
@@ -1868,10 +1912,29 @@ namespace Rollback
 
 		const bool isFirstLiveSubmit = !m_frame0LiveInputSubmitted;
 		m_frame0LiveInputSubmitted = true;
+		const int32_t localTargetFrame =
+			ComputeEarlyInputTargetFrame(m_session.current_frame(), m_session.config().local_delay);
 		const wiiunet::InputBlob localBlob = PackPadInputToWiiuNetBlob(localInput, m_cfg.mode, m_cfg.gcMode);
+		if (localTargetFrame > m_lastConfirmedDamperFrame)
+		{
+			if (m_cfg.enableEarlyInputs)
+			{
+				const uint8_t* sentEarlyPtr =
+					(m_hasLastEarly && m_lastEarlyTargetFrame == localTargetFrame)
+						? m_lastEarlyPayload.data.data()
+						: nullptr;
+				m_earlyDamper.on_frame_confirmed(
+					m_lastSentLocal.data.data(),
+					sentEarlyPtr,
+					localBlob.data.data(),
+					m_prevFrameRolledBack);
+			}
+			m_lastSentLocal = localBlob;
+			m_lastConfirmedDamperFrame = localTargetFrame;
+			m_hasLastEarly = false;
+			m_lastEarlyTargetFrame = -1;
+		}
 		m_session.submit_local_input(localBlob, nowUs);
-		m_lastSentLocal = localBlob;
-		m_hasLastEarly = false;
 		FlushOutbox(nowUs);
 		if (isFirstLiveSubmit)
 			SendFrame0ReadySignal(nowUs);
@@ -1935,6 +1998,9 @@ namespace Rollback
 			}
 			const uint64_t doneUs = NowUs();
 			m_nextFrameWallUs = doneUs;
+			m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
+			m_prevFrameHadSchedule = false;
+			m_prevFrameRollbackOrStall = false;
 			m_frame0BarrierDoneUs = doneUs;
 			m_frame0BarrierCompleted = true;
 			m_lastFrame0BarrierWaitUs = (doneUs >= barrierStartUs) ? (doneUs - barrierStartUs) : 0u;
@@ -2022,7 +2088,15 @@ namespace Rollback
 			m_transport.wait_readable(1);
 		}
 		if (stallingRecorded && !plan.stalled)
+		{
 			m_stallStartUs.store(0u, std::memory_order_release);
+			// Reset pacing baseline after a network stall so the remote wait never counts as own_late.
+			m_nextFrameWallUs = lastCurUs;
+			m_prevFrameHadSchedule = false;
+		}
+		if (plan.need_rollback || plan.stalled || stallingRecorded)
+			m_prevFrameRollbackOrStall = true;
+		m_prevFrameRolledBack = plan.need_rollback;
 
 		if (m_stopRequested.load(std::memory_order_acquire) || plan.step_count <= 0)
 			return false;
@@ -2108,6 +2182,7 @@ namespace Rollback
 		}
 		if (!outOps.empty())
 		{
+			m_prevFrameRolledBack = true;
 			m_loopWatch.beat(
 				nowUs,
 				static_cast<uint32_t>(std::max<int32_t>(0, m_session.current_frame())),
@@ -2147,10 +2222,14 @@ namespace Rollback
 		m_lastSentLocal = wiiunet::InputBlob{};
 		m_lastEarlyPayload = wiiunet::InputBlob{};
 		m_earlyThrottle.configure(InputSizeBytes(), ActiveClassifier());
-		m_earlyThrottle.reset_frame(0, m_lastSentLocal.data.data());
+		m_earlyThrottle.reset_frame(-1, m_lastSentLocal.data.data());
+		m_earlyDamper.configure(InputSizeBytes(), ActiveClassifier());
 		m_earlyDamper.reset();
 		m_earlySeq = 0u;
 		m_hasLastEarly = false;
+		m_lastEarlyTargetFrame = -1;
+		m_lastConfirmedDamperFrame = -1;
+		m_prevFrameRolledBack = false;
 		m_framesSimulated = 0u;
 		m_frame0BarrierPending = false;
 		m_inFrame0Barrier = false;
@@ -2175,9 +2254,13 @@ namespace Rollback
 		m_prepaidResimFrames = 0u;
 		const uint64_t nowUs = NowUs();
 		m_nextFrameWallUs = nowUs;
+		m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
+		m_prevFrameHadSchedule = false;
+		m_prevFrameRollbackOrStall = false;
 		m_lastPollNetworkUs = nowUs;
 		m_loopWatch.arm(nowUs);
 		m_loopWatch.set_phase("next_match");
+		g_activeSlowPaceRate.store(1.0, std::memory_order_release);
 		m_lastLoggedStallReports.store(m_loopWatch.stall_report_count(), std::memory_order_release);
 		m_stopRequested.store(false, std::memory_order_release);
 		m_disconnected.store(false, std::memory_order_release);
@@ -2197,54 +2280,101 @@ namespace Rollback
 		return m_session.set_local_delay_before_start(clamped);
 	}
 
-	float WiiuNetAdapter::SampleVerifiedPeerRttMs() const noexcept
+	double WiiuNetAdapter::ActiveSlowPaceRate() noexcept
 	{
-		if (!m_connected.load(std::memory_order_acquire))
-			return 0.0f;
-		const auto st = m_session.stats();
-		float worstSessionRtt = 0.0f;
-		for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
-		{
-			if (i == m_cfg.localSlot)
-				continue;
-			if (st.peers[static_cast<size_t>(i)].connected &&
-			    st.peers[static_cast<size_t>(i)].rtt_ms > 0.0f &&
-			    std::isfinite(st.peers[static_cast<size_t>(i)].rtt_ms))
-			{
-				worstSessionRtt = std::max(worstSessionRtt, st.peers[static_cast<size_t>(i)].rtt_ms);
-			}
-		}
-		if (worstSessionRtt > 0.0f)
-			return worstSessionRtt;
+		const double r = g_activeSlowPaceRate.load(std::memory_order_acquire);
+		return (std::isfinite(r) && r > 0.0) ? std::clamp(r, 0.50, 1.0) : 1.0;
+	}
 
+	WiiuNetSlowPeerTelemetry WiiuNetAdapter::SlowPeerTelemetry() const noexcept
+	{
+		WiiuNetSlowPeerTelemetry t{};
+		t.connected = IsConnected();
+		t.localSlot = m_cfg.localSlot;
+		t.numPlayers = std::clamp(m_cfg.numPlayers, 2, wiiunet::kMaxPlayers);
+		if (!m_connected.load(std::memory_order_acquire))
+			return t;
+		const auto st = m_session.stats();
+		t.localBehind = st.local_behind;
+		t.followingPeer = st.following_peer;
+		t.remoteBehindMask = st.remote_behind_mask;
+		t.slowestPeerSlot = st.slowest_peer_slot;
+		t.slowestPeerFps = st.slowest_peer_fps;
+		t.followSpeed = st.follow_speed;
+		t.ownLateFrames = st.own_late_frames;
+		t.followedFrames = st.followed_frames;
+		t.qualityCause = st.quality_cause;
+		for (int s = 0; s < t.numPlayers && s < wiiunet::kMaxPlayers; ++s)
+		{
+			const auto& src = st.peers[static_cast<size_t>(s)];
+			auto& dst = t.peers[static_cast<size_t>(s)];
+			dst.connected = src.connected;
+			dst.behindKnown = src.behind_known;
+			dst.behind = src.behind;
+			dst.inferredBehind = src.inferred_behind;
+			dst.fpsHint = src.fps_hint;
+			dst.observedFps = src.observed_fps;
+		}
+		return t;
+	}
+
+	bool WiiuNetAdapter::SampleVerifiedPeerRttAndJitterForSlot(int remoteSlot, float& outRttMs, float& outJitterMs) const noexcept
+	{
+		outRttMs = 0.0f;
+		outJitterMs = 0.0f;
+		if (!m_connected.load(std::memory_order_acquire))
+			return false;
+		if (remoteSlot < 0 || remoteSlot >= m_cfg.numPlayers || remoteSlot >= wiiunet::kMaxPlayers ||
+		    remoteSlot == m_cfg.localSlot)
+		{
+			return false;
+		}
+		const auto st = m_session.stats();
+		const auto& ps = st.peers[static_cast<size_t>(remoteSlot)];
+		if (ps.connected && ps.rtt_ms > 0.0f && std::isfinite(ps.rtt_ms))
+		{
+			outRttMs = ps.rtt_ms;
+			outJitterMs = (ps.jitter_ms > 0.0f && std::isfinite(ps.jitter_ms)) ? ps.jitter_ms : 0.0f;
+			return true;
+		}
 		// Fallback to verified 2-leg RelayClient RTT (direct P2P or 2-leg S4RP relayed e2e).
 		// NEVER use 1-leg ActiveRelayRttMs() and NEVER accept 0ms!
 		if (m_relayActive.load(std::memory_order_acquire))
 		{
 			if (auto r = SnapshotRelay())
 			{
-				float worstRelayRtt = 0.0f;
-				for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
+				const auto route = r->peer_route(remoteSlot);
+				uint16_t rttMs = 0xFFFFu;
+				if (route == wiiunet::RelayRouteKind::kDirectP2P || route == wiiunet::RelayRouteKind::kDirectIPv6)
+					rttMs = r->peer_direct_rtt_ms(remoteSlot);
+				else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
+					rttMs = r->peer_relayed_rtt_ms(remoteSlot);
+				if (rttMs != 0xFFFFu && rttMs > 0u)
 				{
-					if (i == m_cfg.localSlot)
-						continue;
-					const auto route = r->peer_route(i);
-					uint16_t rttMs = 0xFFFFu;
-					if (route == wiiunet::RelayRouteKind::kDirectP2P || route == wiiunet::RelayRouteKind::kDirectIPv6)
-					{
-						rttMs = r->peer_direct_rtt_ms(i);
-					}
-					else if (route == wiiunet::RelayRouteKind::kRegionalRelay)
-					{
-						rttMs = r->peer_relayed_rtt_ms(i);
-					}
-					if (rttMs != 0xFFFFu && rttMs > 0u)
-						worstRelayRtt = std::max(worstRelayRtt, static_cast<float>(rttMs));
+					outRttMs = static_cast<float>(rttMs);
+					outJitterMs = 0.0f;
+					return true;
 				}
-				return worstRelayRtt;
 			}
 		}
-		return 0.0f;
+		return false;
+	}
+
+	float WiiuNetAdapter::SampleVerifiedPeerRttMs() const noexcept
+	{
+		if (!m_connected.load(std::memory_order_acquire))
+			return 0.0f;
+		float worstRtt = 0.0f;
+		for (int i = 0; i < m_cfg.numPlayers && i < wiiunet::kMaxPlayers; ++i)
+		{
+			if (i == m_cfg.localSlot)
+				continue;
+			float rtt = 0.0f;
+			float jit = 0.0f;
+			if (SampleVerifiedPeerRttAndJitterForSlot(i, rtt, jit) && rtt > worstRtt)
+				worstRtt = rtt;
+		}
+		return worstRtt;
 	}
 
 	float WiiuNetAdapter::SampleVerifiedPeerJitterMs() const noexcept
@@ -2273,54 +2403,44 @@ namespace Rollback
 		const uint64_t startUs = NowUs();
 		const uint32_t clampedWaitMs = std::min<uint32_t>(maxWaitMs, 1000u);
 		const uint64_t deadlineUs = startUs + static_cast<uint64_t>(clampedWaitMs) * 1000ull;
+		const int numPlayers = std::clamp(m_cfg.numPlayers, 2, wiiunet::kMaxPlayers);
+		// Wait for >= 5 real kPong round-trips per active remote peer (driven by RollbackSession's
+		// 85ms pre-Frame-0 ping cadence, comfortably > 50ms PongFilter) instead of fake-resampling
+		// a cached single-pong RTT before Ping #2 is ever sent!
+		constexpr uint32_t kTargetPreMatchPongs = 5u;
 
-		float samples[6]{};
-		int sampleCount = 0;
-		float lastRtt = 0.0f;
-		uint64_t lastSampleUs = 0u;
 		while (!m_stopRequested.load(std::memory_order_acquire) &&
 		       !m_disconnected.load(std::memory_order_acquire))
 		{
 			const uint64_t nowUs = NowUs();
 			PollNetwork(nowUs);
-			const float sampled = SampleVerifiedPeerRttMs();
-			if (sampled > 0.0f && std::isfinite(sampled))
+			const auto st = m_session.stats();
+			int activeRemotes = 0;
+			int readyRemotes = 0;
+			for (int s = 0; s < numPlayers; ++s)
 			{
-				const bool distinct = (sampleCount == 0) ||
-					(std::fabs(sampled - lastRtt) > 0.05f) ||
-					(nowUs >= lastSampleUs + 65'000ull);
-				if (distinct && sampleCount < 6)
-				{
-					samples[sampleCount++] = sampled;
-					lastRtt = sampled;
-					lastSampleUs = nowUs;
-				}
-				const float sessJit = SampleVerifiedPeerJitterMs();
-				if (sampleCount >= 3 || (sampleCount >= 2 && sessJit > 0.0f))
-					break;
+				if (s == m_cfg.localSlot)
+					continue;
+				const auto& ps = st.peers[static_cast<size_t>(s)];
+				if (!ps.connected || ps.disconnected)
+					continue;
+				++activeRemotes;
+				if (ps.pong_samples >= kTargetPreMatchPongs && ps.rtt_ms > 0.0f && std::isfinite(ps.rtt_ms))
+					++readyRemotes;
 			}
+			if (activeRemotes > 0 && readyRemotes >= activeRemotes)
+				break;
 			if (nowUs >= deadlineUs)
 				break;
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			(void)m_transport.wait_readable(2);
 		}
 
-		float jitterEst = SampleVerifiedPeerJitterMs();
-		if (sampleCount >= 2)
-		{
-			float diffSum = 0.0f;
-			for (int i = 1; i < sampleCount; ++i)
-				diffSum += std::fabs(samples[i] - samples[i - 1]);
-			const float avgDiff = diffSum / static_cast<float>(sampleCount - 1);
-			if (std::isfinite(avgDiff) && avgDiff > jitterEst)
-				jitterEst = avgDiff;
-		}
 		// Record any pre-seeded delay frames leaked by older (0.3.18) peers during
 		// pre-match probing so frame0_barrier cannot be bypassed before the peer loads.
 		if (!m_frame0LiveInputSubmitted)
 		{
 			const auto preSt = m_session.stats();
-			const int n = std::clamp(m_cfg.numPlayers, 2, wiiunet::kMaxPlayers);
-			for (int s = 0; s < n; ++s)
+			for (int s = 0; s < numPlayers; ++s)
 			{
 				if (s == m_cfg.localSlot)
 					continue;
@@ -2329,23 +2449,29 @@ namespace Rollback
 					m_preMatchSeededMaxFrame[static_cast<size_t>(s)] = std::max(m_preMatchSeededMaxFrame[static_cast<size_t>(s)], cf);
 			}
 		}
-		outJitterMs = (std::isfinite(jitterEst) && jitterEst > 0.0f) ? jitterEst : 0.0f;
-		// Prefer the median of clean probe samples when >= 3 samples arrived so a single
-		// handshake-era load hitch does not bias pre-match RTT or Auto Input Delay upward.
-		if (sampleCount >= 3)
+
+		// Select the worst active remote peer by effective P95 RTT (rtt + 2 * jitter) across ALL peers.
+		float worstScore = -1.0f;
+		float worstRtt = 0.0f;
+		float worstJit = 0.0f;
+		for (int s = 0; s < numPlayers; ++s)
 		{
-			float sorted[6]{};
-			for (int i = 0; i < sampleCount; ++i)
-				sorted[i] = samples[i];
-			std::sort(sorted, sorted + sampleCount);
-			const float med = sorted[sampleCount / 2];
-			if (med > 0.0f && std::isfinite(med))
-				return med;
+			if (s == m_cfg.localSlot)
+				continue;
+			float rtt = 0.0f;
+			float jit = 0.0f;
+			if (!SampleVerifiedPeerRttAndJitterForSlot(s, rtt, jit))
+				continue;
+			const float score = rtt + 2.0f * jit;
+			if (score > worstScore)
+			{
+				worstScore = score;
+				worstRtt = rtt;
+				worstJit = jit;
+			}
 		}
-		const float finalRtt = SampleVerifiedPeerRttMs();
-		if (finalRtt > 0.0f && std::isfinite(finalRtt))
-			return finalRtt;
-		return (sampleCount > 0) ? samples[sampleCount - 1] : 0.0f;
+		outJitterMs = (std::isfinite(worstJit) && worstJit > 0.0f) ? worstJit : 0.0f;
+		return (std::isfinite(worstRtt) && worstRtt > 0.0f) ? worstRtt : 0.0f;
 	}
 
 	float WiiuNetAdapter::MeasurePreMatchRttMs(uint32_t maxWaitMs) noexcept
@@ -2497,6 +2623,9 @@ namespace Rollback
 	{
 		const uint64_t nowUs = NowUs();
 		m_nextFrameWallUs = nowUs;
+		m_prevFrameNominalPeriodUs = m_cfg.nominalFramePeriodUs > 0u ? m_cfg.nominalFramePeriodUs : 16683ull;
+		m_prevFrameHadSchedule = false;
+		m_prevFrameRollbackOrStall = false;
 		m_frame0BarrierPending = true;
 		m_inFrame0Barrier = false;
 		m_frame0BarrierCompleted = false;

@@ -27,6 +27,7 @@
 namespace Rollback
 {
 	class ITransportAdapter;
+	struct WiiuNetSlowPeerTelemetry;
 }
 
 namespace smash4_online
@@ -435,6 +436,7 @@ namespace ForGloryOnline::CoreBackend
 		std::vector<RecentInputFrame> recentInputs;
 	};
 	bool CaptureTransportDesyncSnapshot(int32_t targetFrame, TransportDesyncSnapshot& out) noexcept;
+	bool CaptureSlowPeerTelemetry(Rollback::WiiuNetSlowPeerTelemetry& out) noexcept;
 
 	// Resolve live numeric in-match ping (ms) for HUD display:
 	// - Any finite measured RTT > 0 ms rounds to >= 1 ms (so sub-ms loopback renders "1 ms", never "-- ms").

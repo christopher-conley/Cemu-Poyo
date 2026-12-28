@@ -4,6 +4,7 @@
 
 #include "audio/AudioLatencyRing.h"
 #include "audio/RollbackAudioClockPacer.h"
+#include "Cafe/Online/ForGlory/SlowPeerNotice.h"
 #include "Cafe/Online/Smash4/Smash4AudioRollbackCore.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 
@@ -3175,6 +3176,504 @@ void TestDeepAuditMenuAndRollbackAudioFixes()
 	std::printf("  [PASS] Deep Audio Audit M1-M5, R1-R4, B1-B2 (menu unity 480/512/960/1024, XAudio2 ext-skew, micro-miss, 40%% slip, BgmStream/Pause)\n");
 }
 
+void TestSlowPeer495FpsZeroUnderrunAndRecovery()
+{
+	// Reproduces BR #232 / 3278709911: steady 49.5 FPS (0.825x) guest audio production
+	// with ZERO hard stalls (both skier under peer_follow and Vellvet on UHD 620).
+	// Before fix: kMaxRateShift=0.005 caused 63 underruns & 62 reprime silence holes in 10s.
+	constexpr double kStepMs = 0.2;
+	constexpr size_t kPullFrames = 480; // 10 ms @ 48 kHz
+	std::vector<int16_t> blockBuf(kBlockFrames * kChannels, 0);
+	std::vector<int16_t> pullBuf(kPullFrames * kChannels, 0);
+
+	auto makeToneBlock = [&](uint64_t blockIdx) {
+		for (size_t f = 0; f < kBlockFrames; ++f)
+		{
+			const double t = static_cast<double>(blockIdx * kBlockFrames + f) / static_cast<double>(kRate);
+			const int16_t s = static_cast<int16_t>(std::lround(12000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * t)));
+			blockBuf[f * kChannels + 0] = s;
+			blockBuf[f * kChannels + 1] = s;
+		}
+	};
+
+	// Subtest A: Explicit SetSlowPaceRate(0.825) (skier following Vellvet at 49.5 FPS) ->
+	// literally 0 underruns, 0 reprimes, 0 hard trims over 10 full seconds!
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		ring.SetSlowPaceRate(0.825);
+		CHECK(ring.IsSlowPaceActive());
+		double nextPushMs = 12.0 / 0.825;
+		double nextPullMs = 10.0;
+		size_t peakFrames = 0;
+		for (double now = 0.0; now <= 10000.0; now += kStepMs)
+		{
+			while (now >= nextPushMs)
+			{
+				nextPushMs += 12.0 / 0.825;
+				makeToneBlock(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				peakFrames = std::max(peakFrames, ring.BufferedFrames());
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+			}
+		}
+		const auto st = ring.GetStats();
+		CHECK(st.underrunEvents == 0u);
+		CHECK(st.reprimeEvents == 0u);
+		CHECK(st.hardTrims == 0u);
+		CHECK(ring.GetSkewRate() >= 0.80 && ring.GetSkewRate() <= 0.85);
+		CHECK(static_cast<double>(peakFrames) * 1000.0 / kRate <= 48.01);
+		REACHED("slow_peer_495fps_explicit_zero_underrun");
+	}
+
+	// Subtest B: Fluctuating 46..53 FPS around peer_follow=0.825 -> centered +/-6% PI trim
+	// absorbs real stage/particle jitter with 0 underruns and 0 overflows!
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		ring.SetSlowPaceRate(0.825);
+		double nextPushMs = 12.0 / 0.825;
+		double nextPullMs = 10.0;
+		for (double now = 0.0; now <= 10000.0; now += kStepMs)
+		{
+			const double instRate = 0.825 + 0.05 * std::sin(2.0 * 3.14159265358979323846 * now / 3000.0);
+			while (now >= nextPushMs)
+			{
+				nextPushMs += 12.0 / instRate;
+				makeToneBlock(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+			}
+		}
+		const auto st = ring.GetStats();
+		CHECK(st.underrunEvents == 0u);
+		CHECK(st.reprimeEvents == 0u);
+		CHECK(st.hardTrims == 0u);
+		REACHED("slow_peer_fluctuating_pi_trim");
+	}
+
+	// Subtest C: Smooth recovery 49.5 FPS -> 60.0 FPS returns cleanly to unity passthrough!
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		ring.SetSlowPaceRate(0.825);
+		double nextPushMs = 12.0 / 0.825;
+		double nextPullMs = 10.0;
+		bool switched = false;
+		for (double now = 0.0; now <= 12000.0; now += kStepMs)
+		{
+			if (!switched && now >= 4000.0)
+			{
+				switched = true;
+				ring.SetSlowPaceRate(1.0);
+			}
+			const double rate = switched ? 1.0 : 0.825;
+			while (now >= nextPushMs)
+			{
+				nextPushMs += 12.0 / rate;
+				makeToneBlock(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+			}
+		}
+		const auto st = ring.GetStats();
+		CHECK(st.underrunEvents == 0u);
+		CHECK(st.reprimeEvents == 0u);
+		CHECK(!ring.IsSlowPaceActive());
+		CHECK(std::abs(ring.GetSkewRate() - 1.0) <= 0.0055);
+		REACHED("slow_peer_smooth_recovery_unity");
+	}
+
+	// Subtest D: Automatic sustained-deficit detection WITHOUT explicit SetSlowPaceRate
+	// (Vellvet's own UHD 620 PC / Local Mode slow PC) -> 0 underruns across steady t=1s..10s!
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		double nextPushMs = 12.0 / 0.825;
+		double nextPullMs = 10.0;
+		AudioLatencyRing::Stats at1s{};
+		bool snapped1s = false;
+		for (double now = 0.0; now <= 10000.0; now += kStepMs)
+		{
+			while (now >= nextPushMs)
+			{
+				nextPushMs += 12.0 / 0.825;
+				makeToneBlock(blk++);
+				ring.PushBlock(blockBuf.data(), kDelayBlocks);
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+			}
+			if (!snapped1s && now >= 1000.0)
+			{
+				snapped1s = true;
+				at1s = ring.GetStats();
+			}
+		}
+		const auto steadyDelta = AudioLatencyRing::ComputeStatsDelta(ring.GetStats(), at1s);
+		CHECK(ring.IsSlowPaceActive());
+		CHECK(steadyDelta.underrunEvents == 0u);
+		CHECK(steadyDelta.reprimeEvents == 0u);
+		CHECK(ring.GetSkewRate() >= 0.78 && ring.GetSkewRate() <= 0.87);
+		REACHED("slow_peer_auto_deficit_zero_steady_underrun");
+	}
+
+	// Subtest E: Hostile floats clamped + single 200ms shader stall never triggers auto-slow!
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		const double nanVal = std::numeric_limits<double>::quiet_NaN();
+		const double infVal = std::numeric_limits<double>::infinity();
+		ring.SetSlowPaceRate(nanVal);
+		CHECK(!ring.IsSlowPaceActive());
+		ring.SetSlowPaceRate(infVal);
+		CHECK(!ring.IsSlowPaceActive());
+		ring.SetSlowPaceRate(-infVal);
+		CHECK(!ring.IsSlowPaceActive());
+		ring.SetSlowPaceRate(0.0);
+		CHECK(!ring.IsSlowPaceActive());
+		ring.SetSlowPaceRate(-2.5);
+		CHECK(!ring.IsSlowPaceActive());
+		ring.SetSlowPaceRate(0.10);
+		CHECK(ring.IsSlowPaceActive());
+		CHECK(std::abs(ring.GetSlowPaceRate() - AudioLatencyRing::kMinSlowPaceRate) < 1e-9);
+		ring.SetSlowPaceRate(1.0);
+		CHECK(!ring.IsSlowPaceActive());
+
+		// Single 200ms freeze stall in an otherwise 60 FPS stream must NOT engage auto-slow.
+		uint64_t blk = 0;
+		for (int i = 0; i < 2; ++i)
+		{
+			makeToneBlock(blk++);
+			ring.PushBlock(blockBuf.data(), kDelayBlocks);
+		}
+		double nextPushMs = 12.0;
+		double nextPullMs = 10.0;
+		bool anyAutoSlow = false;
+		for (double now = 0.0; now <= 2000.0; now += kStepMs)
+		{
+			const bool stalled = (now >= 300.0 && now < 500.0);
+			if (!stalled)
+			{
+				while (now >= nextPushMs)
+				{
+					nextPushMs += 12.0;
+					makeToneBlock(blk++);
+					ring.PushBlock(blockBuf.data(), kDelayBlocks);
+				}
+			}
+			else if (nextPushMs < now)
+			{
+				nextPushMs = now;
+			}
+			while (now >= nextPullMs)
+			{
+				nextPullMs += 10.0;
+				ring.Pull(pullBuf.data(), kPullFrames, kDelayBlocks);
+				if (ring.IsSlowPaceActive())
+					anyAutoSlow = true;
+			}
+		}
+		CHECK(!anyAutoSlow);
+		REACHED("slow_peer_hostile_and_stall_immune");
+	}
+
+	std::printf("  [PASS] Slow-peer 49.5 FPS audio rate-matching (explicit 0 underruns, +/-6%% PI trim, auto-deficit 0 steady underruns, smooth 60 FPS unity recovery)\n");
+}
+
+void TestSlowPeerNoticeBrawlOnlineParity()
+{
+	using Tracker = ForGloryOnline::SlowPeerNoticeTracker;
+
+	// Case 1: Self slow PC (49.5 FPS, >50% non-rollback ownLate) triggers ONCE after 2x300f windows
+	// past frame 120, with exact BrawlOnline copy, 10s yellow OSD timer/fade, and zero duplicates.
+	{
+		Tracker tr;
+		uint64_t nowUs = 1'000'000ULL;
+		uint64_t ownLate = 0u;
+		std::vector<Tracker::EmittedNotice> fired;
+		const uint64_t slowStepUs = static_cast<uint64_t>(std::llround(1e6 / 49.5)); // 20202 us
+		for (int32_t f = 0; f <= 1400; ++f)
+		{
+			nowUs += slowStepUs;
+			if (f > 120 && (f % 4 != 0)) // 75% own-late (>50%)
+				++ownLate;
+			Tracker::FrameInput in{};
+			in.simFrame = f;
+			in.nowUs = nowUs;
+			in.ownLateFrames = ownLate;
+			in.localBehind = (f > 120);
+			in.localSlot = 0;
+			in.numPlayers = 2;
+			in.peers[1].connected = true;
+			in.peers[1].behindKnown = true;
+			in.peers[1].behind = false;
+			in.peers[1].name = "skier";
+			auto em = tr.Update(in);
+			for (auto& e : em)
+				fired.push_back(std::move(e));
+		}
+		CHECK(fired.size() == 1u);
+		CHECK(fired[0].isSelf);
+		CHECK(fired[0].slot == 0);
+		CHECK(fired[0].text == "Your PC can't keep up. Expect slowdowns.");
+		CHECK(fired[0].durationMs == 10000u);
+		CHECK(fired[0].colorArgb == 0xFFFFFF30u);
+		CHECK(fired[0].fps > 48.0 && fired[0].fps < 51.0);
+		CHECK(Tracker::FormatSlowNoticeLogLine(fired[0]).find("notice: Your PC can't keep up. Expect slowdowns. (49.5 frames a second)") == 0u);
+		CHECK(tr.LocalSlowShown());
+		CHECK(!tr.PeerSlowShown(1));
+
+		// Check 10s OSD lifetime & 1s smooth fade-out.
+		Tracker trOsd;
+		uint64_t t0 = 5'000'000ULL;
+		uint64_t lateCnt = 0u;
+		uint64_t fireTimeUs = 0u;
+		for (int32_t f = 0; f <= 725; ++f)
+		{
+			t0 += slowStepUs;
+			if (f > 120)
+				++lateCnt;
+			Tracker::FrameInput in{};
+			in.simFrame = f;
+			in.nowUs = t0;
+			in.ownLateFrames = lateCnt;
+			in.localBehind = true;
+			in.localSlot = 0;
+			in.numPlayers = 2;
+			auto em = trOsd.Update(in);
+			if (!em.empty())
+				fireTimeUs = t0;
+		}
+		CHECK(fireTimeUs > 0u);
+		CHECK(trOsd.ActiveOsdNotices().size() == 1u);
+		CHECK(trOsd.ActiveOsdNotices()[0].AlphaAt(fireTimeUs + 5'000'000ULL) == 1.0f);
+		const float midFade = trOsd.ActiveOsdNotices()[0].AlphaAt(fireTimeUs + 9'500'000ULL);
+		CHECK(midFade > 0.45f && midFade < 0.55f);
+		trOsd.PruneExpiredOsd(fireTimeUs + 10'000'000ULL);
+		CHECK(trOsd.ActiveOsdNotices().empty());
+		REACHED("slow_notice_self_exact_and_osd_timer");
+	}
+
+	// Case 2 & 3: Named peer slow PC vs Ranked blind mode masking (never leaks name) & pre-720 guard.
+	{
+		Tracker trNamed;
+		Tracker trBlind;
+		uint64_t nowUs = 2'000'000ULL;
+		int32_t namedFireFrame = -1;
+		std::vector<Tracker::EmittedNotice> namedOut, blindOut;
+		for (int32_t f = 0; f <= 1000; ++f)
+		{
+			nowUs += 20202ULL;
+			Tracker::FrameInput in{};
+			in.simFrame = f;
+			in.nowUs = nowUs;
+			in.ownLateFrames = 0u;
+			in.localBehind = false;
+			in.localSlot = 1;
+			in.numPlayers = 2;
+			in.peers[0].connected = true;
+			in.peers[0].behindKnown = true;
+			in.peers[0].behind = true;
+			in.peers[0].fpsHint = 3u; // 49.0 FPS
+			in.peers[0].observedFps = 49.5;
+			in.peers[0].name = "Vellvet";
+			auto emN = trNamed.Update(in);
+			if (!emN.empty() && namedFireFrame < 0)
+				namedFireFrame = f;
+			for (auto& e : emN) namedOut.push_back(std::move(e));
+
+			in.rankedBlindActive = true;
+			auto emB = trBlind.Update(in);
+			for (auto& e : emB) blindOut.push_back(std::move(e));
+		}
+		CHECK(namedFireFrame > Tracker::kPeerNoticeMinFrame);
+		CHECK(namedOut.size() == 1u);
+		CHECK(!namedOut[0].isSelf);
+		CHECK(namedOut[0].slot == 0);
+		CHECK(namedOut[0].text == "Vellvet's PC can't keep up. Expect slowdowns.");
+		CHECK(blindOut.size() == 1u);
+		CHECK(blindOut[0].text == "The other player's PC can't keep up. Expect slowdowns.");
+		CHECK(blindOut[0].text.find("Vellvet") == std::string::npos);
+		// Control-char / empty name fallback
+		CHECK(Tracker::FormatSlowNoticeText(false, "  \x01\x07\t  ", false) ==
+			"The other player's PC can't keep up. Expect slowdowns.");
+		REACHED("slow_notice_peer_named_and_ranked_blind");
+	}
+
+	// Case 4: 3P match (Vellvet slow P0, skier healthy P1, Bowsa healthy P2) names ONLY Vellvet!
+	{
+		Tracker tr;
+		uint64_t nowUs = 3'000'000ULL;
+		std::vector<Tracker::EmittedNotice> out;
+		for (int32_t f = 0; f <= 1200; ++f)
+		{
+			nowUs += 20202ULL;
+			Tracker::FrameInput in{};
+			in.simFrame = f;
+			in.nowUs = nowUs;
+			in.ownLateFrames = 0u;
+			in.localBehind = false;
+			in.localSlot = 1; // skier
+			in.numPlayers = 3;
+			in.peers[0] = {true, true, true, false, 3u, 49.5, "Vellvet"};
+			in.peers[2] = {true, true, false, false, 0u, 59.8, "Bowsa"};
+			auto em = tr.Update(in);
+			for (auto& e : em) out.push_back(std::move(e));
+		}
+		CHECK(out.size() == 1u);
+		CHECK(out[0].slot == 0);
+		CHECK(out[0].text == "Vellvet's PC can't keep up. Expect slowdowns.");
+		CHECK(tr.PeerSlowShown(0));
+		CHECK(!tr.PeerSlowShown(2));
+		CHECK(!tr.LocalSlowShown());
+		REACHED("slow_notice_3p_isolates_slow_peer");
+	}
+
+	// Case 5: Single-window shader hitch resets slow_checks to 0 (both self & peer).
+	{
+		Tracker tr;
+		uint64_t nowUs = 4'000'000ULL;
+		uint64_t ownLate = 0u;
+		std::vector<Tracker::EmittedNotice> out;
+		for (int32_t f = 0; f <= 1350; ++f)
+		{
+			// Window 1 (121..421): slow hitch; Window 2 (422..721): healthy 60 FPS; Window 3 (722..1021): slow hitch; Window 4: healthy
+			const bool inHitch = (f > 120 && f <= 421) || (f > 721 && f <= 1021);
+			nowUs += inHitch ? 20202ULL : 16667ULL;
+			if (inHitch)
+				++ownLate;
+			Tracker::FrameInput in{};
+			in.simFrame = f;
+			in.nowUs = nowUs;
+			in.ownLateFrames = ownLate;
+			in.localBehind = inHitch;
+			in.localSlot = 0;
+			in.numPlayers = 2;
+			in.peers[1] = {true, true, inHitch, false, static_cast<uint8_t>(inHitch ? 3u : 0u), inHitch ? 49.0 : 60.0, "PeerA"};
+			auto em = tr.Update(in);
+			for (auto& e : em) out.push_back(std::move(e));
+		}
+		CHECK(out.empty());
+		CHECK(tr.LocalSlowChecks() == 0);
+		CHECK(tr.PeerSlowChecks(1) == 0);
+		REACHED("slow_notice_single_hitch_resets_streak");
+	}
+
+	// Case 6: 160-370 ms network jitter / 5G link (BrawlOnline BR #101) runs at 42 FPS wall clock
+	// with 10% own-late and behind=false -> ZERO false PC blame on either side!
+	{
+		Tracker tr;
+		uint64_t nowUs = 5'000'000ULL;
+		uint64_t ownLate = 0u;
+		std::vector<Tracker::EmittedNotice> out;
+		for (int32_t f = 0; f <= 1500; ++f)
+		{
+			nowUs += 23809ULL; // 42 FPS wall clock from network stalls/rollbacks
+			if (f % 10 == 0)
+				++ownLate; // 10% own_late (well below 50%)
+			Tracker::FrameInput in{};
+			in.simFrame = f;
+			in.nowUs = nowUs;
+			in.ownLateFrames = ownLate;
+			in.localBehind = false;
+			in.localSlot = 0;
+			in.numPlayers = 2;
+			in.peers[1] = {true, true, false, false, 0u, 42.0, "HighPingPeer"};
+			auto em = tr.Update(in);
+			for (auto& e : em) out.push_back(std::move(e));
+		}
+		CHECK(out.empty());
+		CHECK(!tr.LocalSlowShown());
+		CHECK(!tr.PeerSlowShown(1));
+		REACHED("slow_notice_network_jitter_zero_pc_blame");
+	}
+
+	// Case 7: Legacy 0.3.19 peer fallback (behind=0, inferredBehind=1, observedFps=49.5):
+	// fires after simFrame > 720 when local PC is healthy, NEVER fires when localBehind=true!
+	{
+		Tracker trHealthy;
+		Tracker trLocalSlow;
+		uint64_t nowUs = 6'000'000ULL;
+		std::vector<Tracker::EmittedNotice> healthyOut, localSlowOut;
+		for (int32_t f = 0; f <= 1000; ++f)
+		{
+			nowUs += 20202ULL;
+			Tracker::FrameInput in{};
+			in.simFrame = f;
+			in.nowUs = nowUs;
+			in.ownLateFrames = 0u;
+			in.localBehind = false;
+			in.localSlot = 1;
+			in.numPlayers = 2;
+			in.peers[0] = {true, true, false, true, 0u, 49.5, "Vellvet"};
+			// Also hammer duplicate ticks on the same simFrame to verify dedup
+			auto em1 = trHealthy.Update(in);
+			auto em2 = trHealthy.Update(in);
+			CHECK(em2.empty());
+			for (auto& e : em1) healthyOut.push_back(std::move(e));
+
+			in.localBehind = true;
+			in.ownLateFrames = static_cast<uint64_t>(f);
+			auto emS = trLocalSlow.Update(in);
+			for (auto& e : emS) localSlowOut.push_back(std::move(e));
+		}
+		CHECK(healthyOut.size() == 1u);
+		CHECK(healthyOut[0].text == "Vellvet's PC can't keep up. Expect slowdowns.");
+		// When local PC itself is slow, inferred fallback MUST NOT blame the remote peer.
+		CHECK(!trLocalSlow.PeerSlowShown(0));
+		CHECK(trLocalSlow.LocalSlowShown());
+
+		// Reset clears everything cleanly for Game 2 + hostile float safety.
+		trHealthy.Reset();
+		CHECK(!trHealthy.PeerSlowShown(0));
+		CHECK(trHealthy.ActiveOsdNotices().empty());
+		Tracker::FrameInput hostile{};
+		hostile.simFrame = 900;
+		hostile.nowUs = 100ULL;
+		hostile.localSlot = 0;
+		hostile.numPlayers = 2;
+		hostile.peers[1] = {true, true, true, true, 0u, std::numeric_limits<double>::quiet_NaN(), "NaNPeer"};
+		CHECK(trHealthy.Update(hostile).empty());
+		REACHED("slow_notice_legacy_fallback_and_reset");
+	}
+
+	std::printf("  [PASS] SlowPeerNotice BrawlOnline parity (self, named/blind peer, 3P isolation, hitch reset, 5G jitter immunity, legacy 0.3.19 fallback)\n");
+}
+
 } // namespace
 
 int main()
@@ -3199,6 +3698,8 @@ int main()
 	TestBankUnloadFlushesPinnedDeltasAndPostMatchImmediate();
 	TestLoopingSfxRollbackStopAndBgmStreamIsolation();
 	TestBankUnloadRollbackPreservesBankObjVtableAndRefcount();
+	TestSlowPeer495FpsZeroUnderrunAndRecovery();
+	TestSlowPeerNoticeBrawlOnlineParity();
 
 	// Verify all required deep-path REACHED() counters fired
 	const char* requiredTags[] = {
@@ -3255,6 +3756,17 @@ int main()
 		"bank_unload_rollback_pins_bank_obj",
 		"bank_unload_preserves_bank_self_deltas",
 		"audio_ring_stats_delta",
+		"slow_peer_495fps_explicit_zero_underrun",
+		"slow_peer_fluctuating_pi_trim",
+		"slow_peer_smooth_recovery_unity",
+		"slow_peer_auto_deficit_zero_steady_underrun",
+		"slow_peer_hostile_and_stall_immune",
+		"slow_notice_self_exact_and_osd_timer",
+		"slow_notice_peer_named_and_ranked_blind",
+		"slow_notice_3p_isolates_slow_peer",
+		"slow_notice_single_hitch_resets_streak",
+		"slow_notice_network_jitter_zero_pc_blame",
+		"slow_notice_legacy_fallback_and_reset",
 	};
 	for (const char* tag : requiredTags)
 	{

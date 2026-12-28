@@ -364,7 +364,24 @@ namespace Smash4Online::Detail
 		}
 	};
 
+	struct PracticeQueueAckState
+	{
+		std::atomic<bool> awaiting{ false };
+	};
+
+	struct PostStrikeCharPickState
+	{
+		bool active = false;
+		int winnerSlot = -1;
+		uint32_t game = 0u;
+		BrawlOnlineCore::MatchHandover handover{};
+		std::atomic<bool> popSssToCss{ false };
+	};
+
+	extern PracticeQueueAckState g_practiceQueueAck;
 	extern std::atomic<bool> g_pendingExitPracticeToCss;
+	extern PostStrikeCharPickState g_postStrikeCharPick;
+	extern std::atomic<bool> g_forceClear1v1P2Panel;
 	extern std::atomic<bool> g_awaitingEnterState3;
 	extern PendingOnlineMenuTransitionState g_onlineMenuTransitionState;
 	extern std::atomic<SssSceneLifecycle> g_sssLifecycle;
@@ -476,6 +493,7 @@ namespace Smash4Online::Detail
 	extern std::vector<BrawlOnlineCore::RoomRulesetEntry> g_availableRulesets;
 	extern int g_selectedRulesetIdx;
 	extern int g_lastRoomLocalSlot;
+	extern bool g_returningFromRoomMatch;
 	extern uint32_t g_roomSlotTransitionFrame;
 	extern bool g_cssCoinEntrySnapPending;
 	extern bool g_panelP1McForced;
@@ -622,6 +640,7 @@ namespace Smash4Online::Detail
 	extern bool g_cssLumenTextDirty;
 	extern bool g_cssMsbtRefreshPending;
 	extern uint32_t g_cssLastSearchSecRendered;
+	extern int g_cssLastCharPickSecRendered;
 	extern bool g_cssHadTransientErrRendered;
 	extern bool g_roomOptHasTeams;
 	extern BrawlOnlineCore::RoomTeamsMode g_roomOptTeamsMode;
@@ -730,6 +749,7 @@ namespace Smash4Online::Detail
 	extern bool g_injectedSkipStageStrike;
 	extern BrawlOnlineCore::MatchHandover g_injectedTestHandover;
 	extern bool g_pendingBo3NextGame;
+	extern int g_bo3LastWinnerSlot;
 	enum class PairedRematchState : uint8_t
 	{
 		Idle = 0,
@@ -743,7 +763,10 @@ namespace Smash4Online::Detail
 	extern uint8_t g_pairedLastStageId;
 	extern std::string g_pairedOpponentName;
 	extern std::chrono::steady_clock::time_point g_pairedLastPeerRxAt;
+	extern bool g_pairedPeerEverHeardOnCss;
+	extern std::atomic<bool> g_shutdownDisconnectSent;
 	extern HoldZDisconnectTracker g_holdZTracker;
+	extern std::array<CssHoldZTracker, 3> g_pairedUnlockedHoldZ;
 	extern uint64_t g_matchResultWallMs;
 	extern uint32_t g_resultUpdateTicks;
 	extern bool g_gameEndSlowMoCompleted;
@@ -778,6 +801,7 @@ namespace Smash4Online::Detail
 	extern std::atomic<int> g_sssPendingSfx;
 	extern uint32_t g_sssSceneThis;
 	extern uint32_t g_sssIconGridPtr;
+	extern std::atomic<uint32_t> g_sssUpdateFrames;
 	extern uint32_t g_sssHeaderDoc;
 	extern uint32_t g_sssHeaderTextId;
 	extern uint32_t g_sssHeaderPoolSlot;
@@ -832,6 +856,7 @@ namespace Smash4Online::Detail
 
 	// ---- Smash4State.cpp ----
 	BrawlOnlineCore::RoomSnapshot GetEffectiveRoomSnapshot();
+	bool IsRankedOpponentBlind() noexcept;
 	const char* Smash4StageShortName(uint8_t stageId) noexcept;
 	const char* Smash4FighterName(uint8_t fid) noexcept;
 
@@ -893,6 +918,7 @@ namespace Smash4Online::Detail
 	                         int winnerSlot, bool skipStageStrike, bool preLockLocal = false) noexcept;
 	void StartPairedRematchCss(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& prevSetup) noexcept;
 	void DisconnectPairedRematch(bool sendPacket, const std::string& notice) noexcept;
+	void SendShutdownDisconnectBurst() noexcept;
 	void StartAfterPreMatch(const BrawlOnlineCore::MatchHandover& ho, const MatchSetup& setup,
 	                        bool enableCharPick, bool skipStageStrike, bool preLockLocal = false) noexcept;
 	void PumpS4pgSocket() noexcept;
@@ -907,6 +933,7 @@ namespace Smash4Online::Detail
 	void WriteRawUtf16Be(uint32_t dstVa, std::string_view utf8, size_t maxChars) noexcept;
 	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind,
 	                        uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot = 0xFFFFFFFFu) noexcept;
+	void ClearNonMiiCssSlotCustomMoveFields(uint32_t sb, uint8_t kind, uint8_t fid) noexcept;
 	uint32_t WriteMsbtPoolUtf16Be(uint32_t slotIdx, std::string_view utf8) noexcept;
 	uint32_t LookupMsbtOverrideGuestVa(uint32_t labelPtr) noexcept;
 	void SeedDefaultBrawlOnlineMsbtOverrides();
@@ -1054,6 +1081,9 @@ namespace Smash4Online::Detail
 	void SampleLocalSssCursorFromGuest(uint32_t sssThis) noexcept;
 	bool ShouldFinishOnlineStageStrikeNow(uint16_t& outStage, int8_t& outForm) noexcept;
 	void FinishOnlineStageStrike(uint16_t decidedStage, int8_t decidedStageForm = -1);
+	void PopStageSelectSceneToCssGuest(PoyoBridge::GuestHookContext& ctx, uint32_t seqThis) noexcept;
+	void BeginSssReturnToCssRetry() noexcept;
+	void ResetSssAbortReturnTracker() noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectCtor(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectInit(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookStageSelectFinalize(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
@@ -1073,6 +1103,8 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookSeqUpdate(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookLaunchMelee(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnSimStart(PoyoBridge::GuestHookContext&, void*) noexcept;
+	PoyoBridge::GuestHookAction HookStageManagerOnLoadComplete(PoyoBridge::GuestHookContext&, void*) noexcept;
+	PoyoBridge::GuestHookAction HookStageManagerInitPostLoad(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookSetSlotKeyConfig(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookOnEnterResult(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookUpdateResult(PoyoBridge::GuestHookContext&, void*) noexcept;

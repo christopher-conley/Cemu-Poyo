@@ -52,22 +52,33 @@ constexpr uint8_t kSmash4InputSize = 8u;
 constexpr size_t kSmash4WireStride = static_cast<size_t>(kSmash4InputSize) + 1u; // 9 bytes
 
 struct AxisLines {
-    int8_t v[6];
+    int8_t v[10];
     int n;
 };
 
-// Main stick [-56, 56]: walk/tilt +/-16, tap-jump +37, crouch -39, dash/smash +/-45.
-constexpr int8_t kMainWalkTilt = 16;
-constexpr int8_t kMainTapJump = 37;
-constexpr int8_t kMainCrouch = -39;
-constexpr int8_t kMainDashSmash = 45;
-constexpr AxisLines kMainX{{-45, -16, 16, 45, 0, 0}, 4};
-constexpr AxisLines kMainY{{-45, -39, -16, 16, 37, 45}, 6};
+// Main stick [-56, 56] calibrated to retail Smash 4 3-stage pipeline:
+//   PadGc (/ 54.88f) -> BattleMapper trunc(* 127.0f) -> HumanController (/ 118.0f, deadzone 0.20)
+//   Walk/deadzone edge (> 0.20):          +/-11 (ctrl_f=0.2119 vs hpad=10 -> 0.1949)
+//   Tilt/turn mid (>= 0.25):              +/-13 (ctrl_f=0.2542 vs hpad=12 -> 0.2288)
+//   Dash/run tap-jump (Y+ >= 0.5625):       +29 (ctrl_f=0.5678 vs hpad=28 -> 0.5424)
+//   Standing tap-jump / crouch (+/-0.66): +/-34 (ctrl_f=0.6610 vs hpad=33 -> 0.6441)
+//   Dash / pivot / smash (>= 0.80):       +/-42 (ctrl_f=0.8220 vs hpad=41 -> 0.7966)
+//   4xM dash (>= 0.83):                   +/-43 (ctrl_f=0.8390)
+constexpr int8_t kMainWalkTilt = 11;
+constexpr int8_t kMainTiltMid = 13;
+constexpr int8_t kMainRunTapJump = 29;
+constexpr int8_t kMainTapJump = 34;
+constexpr int8_t kMainCrouch = -34;
+constexpr int8_t kMainDashSmash = 42;
+constexpr int8_t kMainDashSmash4xM = 43;
+constexpr AxisLines kMainX{{-43, -42, -13, -11, 11, 13, 42, 43, 0, 0}, 8};
+constexpr AxisLines kMainY{{-42, -34, -13, -11, 11, 13, 29, 34, 42, 0}, 9};
 
-// C-stick [-44, 44]: tilt/smash activation +/-22.
-constexpr int8_t kCStickLine = 22;
-constexpr AxisLines kCStickX{{-22, 22, 0, 0, 0, 0}, 2};
-constexpr AxisLines kCStickY{{-22, 22, 0, 0, 0, 0}, 2};
+// C-stick [-44, 44] calibrated to PadGc (/ 43.12f) -> trunc(* 127.0f) -> / 118.0f:
+//   Tilt/smash activation (>= 0.50): +/-21 (ctrl_f=0.5169 vs hpad=20 -> 0.4915).
+constexpr int8_t kCStickLine = 21;
+constexpr AxisLines kCStickX{{-21, 21, 0, 0, 0, 0, 0, 0, 0, 0}, 2};
+constexpr AxisLines kCStickY{{-21, 21, 0, 0, 0, 0, 0, 0, 0, 0}, 2};
 
 // Analog triggers [0, 150]: Smash 4 retail shield threshold 0x30 (48).
 constexpr uint8_t kTriggerLine = 48;
@@ -542,16 +553,21 @@ struct ActionZones {
 inline ActionZones classify_zones(const Smash4Pad& pad) noexcept {
     ActionZones z{};
     z.action_buttons = static_cast<uint16_t>(pad.buttons & kActionButtons);
-    if (pad.sx <= -kMainDashSmash) z.main_x = -2;
+    if (pad.sx <= -kMainDashSmash) z.main_x = -3;
+    else if (pad.sx <= -kMainTiltMid) z.main_x = -2;
     else if (pad.sx <= -kMainWalkTilt) z.main_x = -1;
-    else if (pad.sx >= kMainDashSmash) z.main_x = 2;
+    else if (pad.sx >= kMainDashSmash) z.main_x = 3;
+    else if (pad.sx >= kMainTiltMid) z.main_x = 2;
     else if (pad.sx >= kMainWalkTilt) z.main_x = 1;
 
-    if (pad.sy <= -kMainDashSmash) z.main_y = -3;
-    else if (pad.sy <= kMainCrouch) z.main_y = -2;
+    if (pad.sy <= -kMainDashSmash) z.main_y = -4;
+    else if (pad.sy <= kMainCrouch) z.main_y = -3;
+    else if (pad.sy <= -kMainTiltMid) z.main_y = -2;
     else if (pad.sy <= -kMainWalkTilt) z.main_y = -1;
-    else if (pad.sy >= kMainDashSmash) z.main_y = 3;
-    else if (pad.sy >= kMainTapJump) z.main_y = 2;
+    else if (pad.sy >= kMainDashSmash) z.main_y = 5;
+    else if (pad.sy >= kMainTapJump) z.main_y = 4;
+    else if (pad.sy >= kMainRunTapJump) z.main_y = 3;
+    else if (pad.sy >= kMainTiltMid) z.main_y = 2;
     else if (pad.sy >= kMainWalkTilt) z.main_y = 1;
 
     if (pad.cx <= -kCStickLine) z.c_x = -1;

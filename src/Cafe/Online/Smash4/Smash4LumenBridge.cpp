@@ -91,7 +91,6 @@ namespace Smash4Online::Detail
 	// coin[slotIdx] directly into cursors[slotIdx]'s hand (P1..P4)!
 	void PrepareSlotEntry92(uint8_t* dst, int slotIdx, bool isLocalHeldEmpty, uint8_t kind, uint8_t fid, uint8_t cid, uint8_t team, uint32_t miiSlot) noexcept
 	{
-		std::memset(dst, 0, 92);
 		uint8_t preservedHandicap = 0u;
 		if (kind == 2u && slotIdx >= 0 && slotIdx < 8)
 		{
@@ -103,21 +102,8 @@ namespace Smash4Online::Detail
 					preservedHandicap = ClampHandicapIdxForPolicy(ReadU8(hcVa), hcPol);
 			}
 		}
-		dst[0] = preservedHandicap; // handicap (preserved & clamped when active; 0 otherwise)
-		dst[1] = 0u; // cpuLevel (dial hidden)
-		dst[2] = fid;
-		dst[3] = ResolveSlotEntryHolderSlot(slotIdx, isLocalHeldEmpty);
-		dst[4] = cid;
-		dst[5] = team;
-		dst[6] = kind;
-		dst[7] = fid;
-		dst[8] = cid;
-		dst[9] = static_cast<uint8_t>(slotIdx);
-		// dst[0x10..0x15] (equipStats[3]) remain 0!
-		dst[22] = 0xFFu;
-		dst[23] = 0xFFu;
-		dst[24] = 0xFFu;
-		if (fid >= 1u && fid <= 3u)
+		InitSlotEntry92Base(dst, slotIdx, isLocalHeldEmpty, kind, fid, cid, team, preservedHandicap);
+		if (kind != 1u && fid >= 1u && fid <= 3u)
 		{
 #if defined(ENABLE_4GLORY_PLUGIN)
 			uint32_t liveMiiSlot = ForGloryOnline::Hygiene::kInvalidMiiSaveSlot;
@@ -148,6 +134,13 @@ namespace Smash4Online::Detail
 			dst[0x43u] = static_cast<uint8_t>(resolvedMii & 0xFFu);
 #endif
 		}
+		else
+		{
+			// Retail cross_f.rpx (0x028BA340..0x028BA3D4) renders the grey O custom-moves ring
+			// ("equip_mc") if *(int32_t*)(entry92 + 0x40) != -1 OR (customMovesFlag != 0 &&
+			// *(int32_t*)(entry92 + 0x38) != 0x40). Clear all 3 fields for non-Mii / Empty slots.
+			ClearNonMiiCssSelectionCustomMoveFields(dst, kind, fid);
+		}
 		// Preserve existing LocalCssBlock[slot] + 0x5C (entry92 + 0x44..0x59, 22B UTF-16BE nametag)
 		// for Human slots so CommitSlotEntry (START auto-drop, restore pick, X/Y team shade, Room
 		// slot transitions) never wipes the player's selected nametag.
@@ -156,6 +149,18 @@ namespace Smash4Online::Detail
 			const uint32_t tagVa = kVaCssSelectionBlock + static_cast<uint32_t>(slotIdx) * kCssSlotStride + 0x5Cu;
 			if (memory_isAddressRangeAccessible(tagVa, 22u))
 				std::memcpy(dst + 0x44u, memory_getPointerFromVirtualOffset(tagVa), 22u);
+		}
+	}
+
+	void ClearNonMiiCssSlotCustomMoveFields(uint32_t sb, uint8_t kind, uint8_t fid) noexcept
+	{
+		if (kind != 1u && fid >= 1u && fid <= 3u)
+			return;
+		if (IsGuestWritable(sb + 0x18u + 0x38u, 12u))
+		{
+			WriteBE32(sb + 0x18u + 0x38u, 0x00000040u);
+			WriteBE32(sb + 0x18u + 0x3Cu, 0xFFFFFFFFu);
+			WriteBE32(sb + 0x18u + 0x40u, 0xFFFFFFFFu);
 		}
 	}
 

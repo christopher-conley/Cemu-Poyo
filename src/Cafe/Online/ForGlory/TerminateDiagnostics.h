@@ -452,9 +452,24 @@ namespace ForGloryOnline::TerminateDiagnostics
 			return;
 		std::error_code ec;
 		std::filesystem::create_directories(dir, ec);
-		const std::string utf8 = dir.string();
+		std::string utf8;
+		try
+		{
+			const auto u8 = dir.u8string();
+			utf8.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+		}
+		catch (...)
+		{
+		}
 #if defined(_WIN32)
-		const std::wstring wide = dir.wstring();
+		std::wstring wide;
+		try
+		{
+			wide = dir.wstring();
+		}
+		catch (...)
+		{
+		}
 #endif
 		auto& ctx = Detail::GlobalContext();
 		ctx.BeginWrite();
@@ -775,5 +790,10 @@ namespace ForGloryOnline::TerminateDiagnostics
 		(void)::_set_purecall_handler(&Detail::OnPureCall);
 		(void)std::signal(SIGABRT, &Detail::OnSigAbrt);
 #endif
+	}
+
+	inline void InstallHandlers() noexcept
+	{
+		InstallHandlers(std::filesystem::path{}, std::string_view{});
 	}
 } // namespace ForGloryOnline::TerminateDiagnostics

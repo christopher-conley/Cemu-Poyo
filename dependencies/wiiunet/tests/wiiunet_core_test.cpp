@@ -371,7 +371,7 @@ void test_smash4_9b_parity_and_spring_return() {
     Smash4Pad p_prev1{};
     p_prev1.buttons = kBtnX | kBtnStart;
     p_prev1.sx = 8;   // strictly decaying inward below settle_thresh(10) from >=30 -> settles to 0
-    p_prev1.cx = 10;  // strictly decaying inward below 22 from >=22 -> settles to 0
+    p_prev1.cx = 10;  // strictly decaying inward below 21 from >=21 -> settles to 0
     p_prev1.tl = 12;  // strictly decaying inward below 24 from >=48 -> settles to 0
 
     uint8_t b2[8]{}, b1[8]{}, pred[8]{};
@@ -3114,6 +3114,1117 @@ void test_brawlonline_nat_p0_p1_fixes() {
     std::printf("[PASS] test_brawlonline_nat_p0_p1_fixes\n");
 }
 
+void test_3p_slow_peer_follow_prematch_jitter_and_relay_cutover() {
+    auto make_pad = [](int frame, int slot) {
+        InputBlob b{};
+        b.flags = kInputFlagConnected;
+        b.data[0] = static_cast<uint8_t>((frame + slot * 17) & 0xFF);
+        b.data[1] = static_cast<uint8_t>(((frame / 3) ^ (slot * 29)) & 0xFF);
+        return b;
+    };
+
+    auto pace_period_us = [](const RollbackSession& s, uint64_t base_us) -> uint64_t {
+        if (s.following_peer()) {
+            const double scale = std::clamp(s.recommended_speed_scale(), 0.50, 1.0);
+            return std::clamp<uint64_t>(
+                static_cast<uint64_t>(std::llround(static_cast<double>(base_us) / scale)),
+                base_us, base_us * 2ull);
+        }
+        const int64_t adj = std::clamp<int64_t>(static_cast<int64_t>(s.recommended_pace_delta_us()), -1500ll, 1500ll);
+        return static_cast<uint64_t>(std::max<int64_t>(1000ll, static_cast<int64_t>(base_us) + adj));
+    };
+
+    struct QueuedNetPkt {
+        uint64_t deliver_us = 0;
+        int from = 0;
+        int to = 0;
+        uint16_t len = 0;
+        std::array<uint8_t, kMaxDatagramBytes> data{};
+    };
+
+    auto run_3p_sim = [&](bool slow_p0, bool p0_reports_own_late, bool inject_jitter_and_blackout) {
+        constexpr uint64_t kBaseUs = 16683ull;
+        constexpr uint64_t kSlowUs = 20408ull; // ~49.0 FPS (Vellvet UHD 620)
+        // Asymmetric 3P one-way latencies matching 3278709911 (P0<->P1=82ms, P0<->P2=99ms, P1<->P2=60ms)
+        const uint64_t one_way[3][3] = {
+            {0ull, 41'000ull, 49'500ull},
+            {41'000ull, 0ull, 30'000ull},
+            {49'500ull, 30'000ull, 0ull},
+        };
+
+        std::array<RollbackSession, 3> sess;
+        for (int i = 0; i < 3; ++i) {
+            SessionConfig sc{};
+            sc.session_id = 0x33787099u;
+            sc.num_players = 3;
+            sc.local_slot = i;
+            sc.local_delay = 3;
+            sc.max_rollback = 8;
+            sc.input_size = 8;
+            sc.enable_time_sync = true;
+            sc.enable_peer_follow = true;
+            sc.enable_input_compression = true;
+            sc.enable_packet_bundling = true;
+            sc.enable_early_inputs = false;
+            sc.disconnect_timeout_us = 10'000'000ull;
+            sess[static_cast<size_t>(i)].reset(sc);
+        }
+
+        std::vector<QueuedNetPkt> wire_q;
+        wire_q.reserve(4096u);
+        uint32_t rng = 0x13579BDFu;
+        auto next_u32 = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+
+        auto flush_from = [&](int src, uint64_t now_us) {
+            sess[static_cast<size_t>(src)].drain_outgoing([&](int dst, const uint8_t* data, size_t len) {
+                if (dst < 0 || dst >= 3 || dst == src || len == 0u || len > kMaxDatagramBytes) return;
+                // 300ms blackout window on P0 -> {P1, P2} during adversarial false-positive check.
+                if (inject_jitter_and_blackout && src == 0 &&
+                    now_us >= 5'000'000ull && now_us < 5'300'000ull) {
+                    return;
+                }
+                uint64_t ow = one_way[src][dst];
+                if (inject_jitter_and_blackout) {
+                    // +/- 10ms one-way jitter (= 20ms RTT jitter)
+                    const int64_t j = static_cast<int64_t>(next_u32() % 20'001u) - 10'000ll;
+                    ow = static_cast<uint64_t>(std::max<int64_t>(5'000ll, static_cast<int64_t>(ow) + j));
+                }
+                QueuedNetPkt q{};
+                q.deliver_us = now_us + ow;
+                q.from = src;
+                q.to = dst;
+                q.len = static_cast<uint16_t>(len);
+                std::memcpy(q.data.data(), data, len);
+                wire_q.push_back(q);
+            });
+        };
+
+        auto deliver_due = [&](int dst, uint64_t now_us) {
+            size_t write_idx = 0u;
+            for (size_t i = 0u; i < wire_q.size(); ++i) {
+                if (wire_q[i].to == dst && wire_q[i].deliver_us <= now_us) {
+                    sess[static_cast<size_t>(dst)].on_packet_received(
+                        std::span<const uint8_t>(wire_q[i].data.data(), wire_q[i].len),
+                        now_us, wire_q[i].from);
+                } else {
+                    if (write_idx != i) wire_q[write_idx] = wire_q[i];
+                    ++write_idx;
+                }
+            }
+            wire_q.resize(write_idx);
+        };
+
+        // Pre-match RTT warmup so follow_target_gap() sees real peer RTTs.
+        for (uint64_t t = 0ull; t <= 450'000ull; t += 5'000ull) {
+            for (int i = 0; i < 3; ++i) {
+                deliver_due(i, t);
+                sess[static_cast<size_t>(i)].tick_network(t);
+                flush_from(i, t);
+            }
+        }
+
+        uint64_t next_due[3] = {500'000ull, 500'000ull, 500'000ull};
+        uint64_t steady_stalls_slow_phase[3] = {};
+        uint64_t followed_slow_phase[3] = {};
+        bool p0_saw_local_behind = false;
+        bool p1_followed_during_slow = false;
+        bool p2_followed_during_slow = false;
+        uint8_t p1_slow_mask_peak = 0u;
+        int p1_slowest_slot_peak = -1;
+        double p1_slowest_fps_peak = 0.0;
+
+        // Run up to 22 simulated seconds (Phase 1: 0..13s slow P0, Phase 2: 13..22s recovered 60 FPS P0).
+        constexpr uint64_t kSimStartUs = 500'000ull;
+        constexpr uint64_t kRecoveryUs = 13'500'000ull;
+        constexpr uint64_t kSimEndUs = 21'500'000ull;
+
+        for (uint64_t now = kSimStartUs; now <= kSimEndUs; now += 1'000ull) {
+            for (int i = 0; i < 3; ++i) {
+                deliver_due(i, now);
+                sess[static_cast<size_t>(i)].tick_network(now);
+                flush_from(i, now);
+
+                if (now >= next_due[i]) {
+                    const bool is_slow_now = (i == 0) && slow_p0 && (now < kRecoveryUs);
+                    auto& s = sess[static_cast<size_t>(i)];
+                    const int32_t cf_before = s.current_frame();
+                    s.submit_local_input(make_pad(cf_before, i), now);
+                    flush_from(i, now);
+                    const StepPlan plan = s.plan_step(now, true);
+                    flush_from(i, now);
+
+                    if (is_slow_now && p0_reports_own_late && !plan.stalled && !plan.need_rollback) {
+                        s.note_local_frame_timing(true, now);
+                    }
+                    if (i == 0 && now < kRecoveryUs && s.local_behind()) {
+                        p0_saw_local_behind = true;
+                    }
+                    if (now >= kSimStartUs + 4'500'000ull && now < kRecoveryUs) {
+                        if (plan.stalled) ++steady_stalls_slow_phase[i];
+                        if (s.following_peer()) {
+                            ++followed_slow_phase[i];
+                            if (i == 1) {
+                                p1_followed_during_slow = true;
+                                const auto st1 = s.stats();
+                                if (st1.remote_behind_mask != 0u) {
+                                    p1_slow_mask_peak = st1.remote_behind_mask;
+                                    p1_slowest_slot_peak = st1.slowest_peer_slot;
+                                    p1_slowest_fps_peak = st1.slowest_peer_fps;
+                                }
+                            }
+                            if (i == 2) p2_followed_during_slow = true;
+                        }
+                    }
+
+                    if (plan.stalled) {
+                        // Re-poll after 2ms when stalled at rollback wall (like StepSession).
+                        next_due[i] = now + 2'000ull;
+                    } else if (is_slow_now) {
+                        next_due[i] = now + kSlowUs;
+                    } else {
+                        next_due[i] = now + pace_period_us(s, kBaseUs);
+                    }
+                }
+            }
+        }
+
+        struct SimSummary {
+            bool p0_saw_local_behind = false;
+            bool p1_followed = false;
+            bool p2_followed = false;
+            bool p1_released = false;
+            bool p2_released = false;
+            uint64_t p1_steady_stalls = 0;
+            uint64_t p2_steady_stalls = 0;
+            uint64_t p1_followed_frames = 0;
+            uint64_t p2_followed_frames = 0;
+            uint64_t total_followed_all = 0;
+            uint8_t p1_slow_mask = 0u;
+            int p1_slowest_slot = -1;
+            double p1_slowest_fps = 0.0;
+            uint8_t p1_post_recovery_mask = 0u;
+            int p1_post_recovery_slot = -1;
+        };
+        SimSummary out{};
+        out.p0_saw_local_behind = p0_saw_local_behind;
+        out.p1_followed = p1_followed_during_slow;
+        out.p2_followed = p2_followed_during_slow;
+        out.p1_released = !sess[1].following_peer();
+        out.p2_released = !sess[2].following_peer();
+        out.p1_steady_stalls = steady_stalls_slow_phase[1];
+        out.p2_steady_stalls = steady_stalls_slow_phase[2];
+        out.p1_followed_frames = followed_slow_phase[1];
+        out.p2_followed_frames = followed_slow_phase[2];
+        out.total_followed_all = sess[0].stats().followed_frames +
+                                 sess[1].stats().followed_frames +
+                                 sess[2].stats().followed_frames;
+        out.p1_slow_mask = p1_slow_mask_peak;
+        out.p1_slowest_slot = p1_slowest_slot_peak;
+        out.p1_slowest_fps = p1_slowest_fps_peak;
+        const auto end_st1 = sess[1].stats();
+        out.p1_post_recovery_mask = end_st1.remote_behind_mask;
+        out.p1_post_recovery_slot = end_st1.slowest_peer_slot;
+        return out;
+    };
+
+    // 1A. 3P match with 49 FPS P0 reporting note_local_frame_timing: P1 & P2 smoothly follow & release.
+    {
+        const auto r = run_3p_sim(/*slow_p0=*/true, /*p0_reports_own_late=*/true, /*inject_jitter_and_blackout=*/false);
+        CHECK(r.p0_saw_local_behind);
+        CHECK(r.p1_followed);
+        CHECK(r.p2_followed);
+        CHECK(r.p1_followed_frames >= 350u);
+        CHECK(r.p2_followed_frames >= 350u);
+        CHECK(r.p1_steady_stalls == 0u);
+        CHECK(r.p2_steady_stalls == 0u);
+        CHECK(r.p1_slow_mask == 0x01u);
+        CHECK(r.p1_slowest_slot == 0);
+        CHECK(r.p1_slowest_fps >= 44.0 && r.p1_slowest_fps <= 53.0);
+        CHECK(r.p1_released);
+        CHECK(r.p2_released);
+        CHECK(r.p1_post_recovery_mask == 0u);
+        CHECK(r.p1_post_recovery_slot == -1);
+    }
+
+    // 1B. 3P match with legacy 0.3.19 49 FPS P0 (behind=0): P1 & P2 still infer slow peer, follow, and release cleanly.
+    {
+        const auto r = run_3p_sim(/*slow_p0=*/true, /*p0_reports_own_late=*/false, /*inject_jitter_and_blackout=*/false);
+        CHECK(r.p1_followed);
+        CHECK(r.p2_followed);
+        CHECK(r.p1_followed_frames >= 250u);
+        CHECK(r.p2_followed_frames >= 250u);
+        CHECK(r.p1_steady_stalls <= 2u);
+        CHECK(r.p2_steady_stalls <= 2u);
+        CHECK(r.p1_slow_mask == 0x01u);
+        CHECK(r.p1_slowest_slot == 0);
+        CHECK(r.p1_slowest_fps >= 44.0 && r.p1_slowest_fps <= 53.0);
+        CHECK(r.p1_released);
+        CHECK(r.p2_released);
+        CHECK(r.p1_post_recovery_mask == 0u);
+        CHECK(r.p1_post_recovery_slot == -1);
+    }
+
+    // 1C. Adversarial zero-false-positive check: healthy 60 FPS peers under 20ms WiFi jitter + 300ms blackout
+    //     MUST NEVER falsely engage peer_follow.
+    {
+        const auto r = run_3p_sim(/*slow_p0=*/false, /*p0_reports_own_late=*/true, /*inject_jitter_and_blackout=*/true);
+        CHECK(r.total_followed_all == 0u);
+    }
+
+    // 1D. High-RTT (160ms) fast peer P2 alongside 49 FPS slow peer P0: P1 MUST follow P0 ONLY
+    //     (remote_behind_mask == 0x01, NEVER setting inferred_behind on healthy 160ms peer P2!).
+    {
+        SessionConfig sc{};
+        sc.session_id = 0x33787100u;
+        sc.num_players = 3;
+        sc.local_slot = 1;
+        sc.local_delay = 3;
+        sc.max_rollback = 8;
+        sc.input_size = 8;
+        sc.enable_time_sync = true;
+        sc.enable_peer_follow = true;
+        RollbackSession s1(sc);
+        // P1 and P2 both run at 49 FPS (following P0) with 160ms RTT between P1 and P2 ->
+        // P1 sees wall_gap >= 5 on P2 from RTT/2 alone, yet P2's advantage is ~0.0f (NOT > 0).
+        // Confirm P1 NEVER falsely sets inferred_behind on P2!
+        for (int f = 0; f < 450; ++f) {
+            const uint64_t now = 1'000'000ull + static_cast<uint64_t>(f) * 20'408ull;
+            s1.submit_local_input(make_pad(f, 1), now);
+            // Deliver P0 (slot 0) 6 frames behind with explicit behind=1, and P2 (slot 2) 5 frames
+            // behind on wire (160ms RTT/2 = 4.8f) reporting remote_adv_q8 = +5f (so balanced adv = 0.0f!).
+            for (int src : {0, 2}) {
+                const int32_t cf = std::max(0, f - (src == 0 ? 6 : 5));
+                WirePacket in{};
+                in.type = PacketType::kInput;
+                in.session_id = sc.session_id;
+                in.sender_slot = static_cast<uint8_t>(src);
+                in.peer_behind_known = true;
+                in.peer_behind = (src == 0);
+                in.fps_hint = (src == 0) ? encode_fps_hint(49.0) : 0u;
+                in.latest_frame = cf;
+                in.ack_frame = f;
+                in.remote_adv_q8 = static_cast<int16_t>((src == 0 ? -6 : 8) * 256);
+                in.input_count = 1u;
+                in.inputs[0] = make_pad(cf, src);
+                std::array<uint8_t, kMaxDatagramBytes> buf{};
+                size_t len = 0u;
+                if (encode_wire_packet(in, buf, len, 8)) {
+                    s1.on_packet_received(std::span<const uint8_t>(buf.data(), len), now, src);
+                }
+            }
+            (void)s1.plan_step(now, true);
+            s1.drain_outgoing([](int, const uint8_t*, size_t) {});
+        }
+        const auto st = s1.stats();
+        CHECK(!st.peers[2].inferred_behind);
+        CHECK((st.remote_behind_mask & (1u << 2)) == 0u);
+    }
+
+    // 2. Pre-Frame-0 fast ping cadence (85ms) + unbiased cold-start jitter convergence on 75ms/12ms-jitter 3P mesh.
+    {
+        SessionConfig c0{};
+        c0.session_id = 0x32787099u;
+        c0.num_players = 3;
+        c0.local_slot = 0;
+        c0.local_delay = 2;
+        c0.max_rollback = 8;
+        c0.input_size = 8;
+        RollbackSession s0(c0);
+
+        const uint64_t rtt_p1_us[6] = {70'000ull, 82'000ull, 70'000ull, 82'000ull, 70'000ull, 82'000ull};
+        const uint64_t rtt_p2_us[6] = {25'000ull, 25'200ull, 25'100ull, 25'300ull, 25'000ull, 25'200ull};
+        int pings_to_p1 = 0;
+        int pings_to_p2 = 0;
+        std::vector<QueuedNetPkt> pongs;
+
+        for (uint64_t now = 1'000'000ull; now <= 1'500'000ull; now += 100ull) {
+            // Deliver due pongs
+            size_t w = 0u;
+            for (size_t i = 0u; i < pongs.size(); ++i) {
+                if (pongs[i].deliver_us <= now) {
+                    s0.on_packet_received(std::span<const uint8_t>(pongs[i].data.data(), pongs[i].len),
+                                          now, pongs[i].from);
+                } else {
+                    if (w != i) pongs[w] = pongs[i];
+                    ++w;
+                }
+            }
+            pongs.resize(w);
+
+            s0.tick_network(now);
+            s0.drain_outgoing([&](int dst, const uint8_t* data, size_t len) {
+                WirePacket wp{};
+                if (!decode_wire_packet(std::span<const uint8_t>(data, len), wp, 8)) return;
+                if (wp.type != PacketType::kPing) return;
+                uint64_t rtt = 25'000ull;
+                if (dst == 1) {
+                    rtt = rtt_p1_us[pings_to_p1 % 6];
+                    ++pings_to_p1;
+                } else if (dst == 2) {
+                    rtt = rtt_p2_us[pings_to_p2 % 6];
+                    ++pings_to_p2;
+                }
+                WirePacket pong{};
+                pong.type = PacketType::kPong;
+                pong.session_id = c0.session_id;
+                pong.sender_slot = static_cast<uint8_t>(dst);
+                pong.timestamp_us = wp.timestamp_us;
+                std::array<uint8_t, kMaxDatagramBytes> buf{};
+                size_t out_len = 0u;
+                if (encode_wire_packet(pong, buf, out_len, 8)) {
+                    QueuedNetPkt q{};
+                    q.deliver_us = now + rtt;
+                    q.from = dst;
+                    q.to = 0;
+                    q.len = static_cast<uint16_t>(out_len);
+                    std::memcpy(q.data.data(), buf.data(), out_len);
+                    pongs.push_back(q);
+                }
+            });
+        }
+        const auto st = s0.stats();
+        CHECK(pings_to_p1 >= 5);
+        CHECK(pings_to_p2 >= 5);
+        CHECK(st.peers[1].pong_samples >= 5u);
+        CHECK(st.peers[2].pong_samples >= 5u);
+        CHECK(st.peers[1].rtt_ms >= 72.5f && st.peers[1].rtt_ms <= 79.0f);
+        CHECK(st.peers[1].jitter_ms >= 10.0f && st.peers[1].jitter_ms <= 13.5f);
+        CHECK(st.peers[2].rtt_ms >= 24.5f && st.peers[2].rtt_ms <= 26.0f);
+        CHECK(st.peers[2].jitter_ms <= 0.6f);
+
+        // Once steady state starts (pong_samples >= 5 and current_frame > 0), ping rate drops back to 4 Hz (250ms).
+        s0.submit_local_input(make_pad(0, 0), 1'510'000ull);
+        (void)s0.plan_step(1'510'000ull, true);
+        int steady_pings_p1 = 0;
+        for (uint64_t now = 1'600'000ull; now <= 2'600'000ull; now += 16'683ull) {
+            s0.tick_network(now);
+            s0.drain_outgoing([&](int dst, const uint8_t* data, size_t len) {
+                WirePacket wp{};
+                if (decode_wire_packet(std::span<const uint8_t>(data, len), wp, 8) &&
+                    wp.type == PacketType::kPing && dst == 1) {
+                    ++steady_pings_p1;
+                }
+            });
+        }
+        CHECK(steady_pings_p1 >= 3 && steady_pings_p1 <= 5);
+    }
+
+    // 3A. 3P pairwise_direct_token KeyOffer cutover grace (zero dropped in-flight direct packets) +
+    //     strict lock-in once peer proves pairwise token (still blocks CGNAT & downgrade spoofs).
+    {
+        auto ipv4_be = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) -> uint32_t {
+            return htonl((uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(c) << 8) | uint32_t(d));
+        };
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "198.51.100.1";
+        cfg.relay_port = 43200u;
+        cfg.match_id = 0x57400301u;
+        cfg.relay_token = 0x1122334455667788ull;
+        cfg.connect_token = 0x8877665544332211ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 3;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.enable_low_ttl_opener = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.11", 41001u, "", 0u, "", 0u});
+        cfg.peers.push_back(RelayPeerTarget{2, "198.51.100.12", 41002u, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        const uint64_t t0 = rc.opened_at_us();
+
+        // Register relay so S4RP KeyOffer is accepted.
+        {
+            RelayPacket rack{};
+            rack.type = RelayMsgType::kRelayRegisterAck;
+            rack.match_id = cfg.match_id;
+            rack.token = cfg.relay_token;
+            rack.slot = 0u;
+            rack.observed_ipv4_be = ipv4_be(203, 0, 113, 1);
+            rack.observed_port = 40000u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(rack, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 1), 43200u, t0 + 5'000ull);
+        }
+
+        uint64_t peer1_pairwise_tok = 0u;
+        rc.set_v4_tx_hook_for_test([&](uint32_t dst_ip, uint16_t, const uint8_t* data, size_t len) {
+            if (dst_ip != ipv4_be(198, 51, 100, 11)) return;
+            RelayPacket p{};
+            if (decode_relay_packet(data, len, p) &&
+                (p.type == RelayMsgType::kPunch || p.type == RelayMsgType::kPunchAck) &&
+                p.token != cfg.connect_token) {
+                peer1_pairwise_tok = p.token;
+            }
+        });
+
+        // Slot 1 sends S4RP KeyOffer via relay -> Peer 0 derives pairwise_direct_token.
+        {
+            RelayPacket rd{};
+            rd.type = RelayMsgType::kRelayData;
+            rd.match_id = cfg.match_id;
+            rd.token = cfg.relay_token;
+            rd.slot = 1u;
+            rd.dst_slot = 0u;
+            rd.payload.resize(16u, 0u);
+            rd.payload[0] = 'S'; rd.payload[1] = '4'; rd.payload[2] = 'R'; rd.payload[3] = 'P';
+            rd.payload[4] = 1u; rd.payload[5] = 3u; // kS4rpKindKeyOffer
+            const uint64_t nonce1 = 0xCAFEBABE12345678ull;
+            wire::write_u64_le(rd.payload.data() + 8u, nonce1);
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(rd, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 1), 43200u, t0 + 10'000ull);
+        }
+
+        // Before slot 1 receives KeyAck, slot 1 sends an in-flight kPunchAck using legacy connect_token
+        // from its KNOWN candidate IP:port -> MUST be accepted with ZERO dropped_invalid!
+        {
+            RelayPacket ack{};
+            ack.type = RelayMsgType::kPunchAck;
+            ack.match_id = cfg.match_id;
+            ack.token = cfg.connect_token;
+            ack.slot = 1u;
+            ack.dst_slot = 0u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(ack, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 11), 41001u, t0 + 15'000ull);
+            CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+            CHECK(rc.stats().dropped_invalid == 0u);
+        }
+
+        // Trigger a punch so we observe Peer 0's derived pairwise_direct_token.
+        rc.poll_once(t0 + 20'000ull);
+        {
+            RelayPacket p{};
+            p.type = RelayMsgType::kPunch;
+            p.match_id = cfg.match_id;
+            p.token = cfg.connect_token;
+            p.slot = 1u;
+            p.dst_slot = 0u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(p, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 11), 41001u, t0 + 25'000ull);
+        }
+        CHECK(peer1_pairwise_tok != 0u && peer1_pairwise_tok != cfg.connect_token);
+
+        // Unmatched CGNAT IP with legacy connect_token MUST STILL BE REJECTED!
+        {
+            RelayPacket spoof{};
+            spoof.type = RelayMsgType::kPunch;
+            spoof.match_id = cfg.match_id;
+            spoof.token = cfg.connect_token;
+            spoof.slot = 1u;
+            spoof.dst_slot = 0u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(spoof, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(203, 0, 113, 99), 49999u, t0 + 30'000ull);
+            CHECK(rc.stats().dropped_invalid == 1u);
+        }
+
+        // Now slot 1 completes cutover by sending a packet with pairwise_direct_token -> locks exclusively!
+        {
+            RelayPacket p{};
+            p.type = RelayMsgType::kPunch;
+            p.match_id = cfg.match_id;
+            p.token = peer1_pairwise_tok;
+            p.slot = 1u;
+            p.dst_slot = 0u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(p, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 11), 41001u, t0 + 35'000ull);
+            CHECK(rc.stats().dropped_invalid == 1u);
+        }
+        // Subsequent legacy connect_token downgrade spoof MUST be rejected!
+        {
+            RelayPacket downgrade{};
+            downgrade.type = RelayMsgType::kPunch;
+            downgrade.match_id = cfg.match_id;
+            downgrade.token = cfg.connect_token;
+            downgrade.slot = 1u;
+            downgrade.dst_slot = 0u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(downgrade, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 11), 41001u, t0 + 40'000ull);
+            CHECK(rc.stats().dropped_invalid == 2u);
+        }
+        rc.close();
+    }
+
+    // 3B. Split-route hysteresis fast recovery: direct_ready peer held on kRegionalRelay by a transient
+    //     direct RTT spike caps bg_punch backoff at <=2s and recovers to kDirectP2P quickly once direct RTT improves.
+    {
+        auto ipv4_be = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) -> uint32_t {
+            return htonl((uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(c) << 8) | uint32_t(d));
+        };
+        RelayConfig cfg{};
+        cfg.bind_host = "127.0.0.1";
+        cfg.relay_host = "198.51.100.1";
+        cfg.relay_port = 43200u;
+        cfg.match_id = 0x57400302u;
+        cfg.relay_token = 0x1122334455667788ull;
+        cfg.connect_token = 0x8877665544332211ull;
+        cfg.local_slot = 0;
+        cfg.num_players = 2;
+        cfg.policy = RelayPolicy::kAuto;
+        cfg.direct_prefer_ms = 500u;
+        cfg.punch_timeout_ms = 600u;
+        cfg.upgrade_punch_initial_ms = 500u;
+        cfg.upgrade_punch_max_ms = 10'000u;
+        cfg.direct_rtt_hysteresis_ms = 5u;
+        cfg.enable_upnp_natpmp = false;
+        cfg.enable_qos = false;
+        cfg.enable_low_ttl_opener = false;
+        cfg.enable_low_port_punch = false;
+        cfg.enable_port_stride_prediction = false;
+        cfg.peers.push_back(RelayPeerTarget{1, "198.51.100.21", 42001u, "", 0u, "", 0u});
+
+        RelayClient rc;
+        std::string err;
+        CHECK(rc.open(cfg, err));
+        const uint64_t t0 = rc.opened_at_us();
+
+        // Register relay & fall onto kRegionalRelay past punch_timeout_ms.
+        {
+            RelayPacket rack{};
+            rack.type = RelayMsgType::kRelayRegisterAck;
+            rack.match_id = cfg.match_id;
+            rack.token = cfg.relay_token;
+            rack.slot = 0u;
+            rack.observed_ipv4_be = ipv4_be(203, 0, 113, 1);
+            rack.observed_port = 40000u;
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(rack, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 1), 43200u, t0 + 10'000ull);
+        }
+
+        uint16_t last_punch_attempt = 0u;
+        uint64_t last_punch_time = 0u;
+        int bg_punch_probes = 0;
+        std::vector<uint64_t> punch_times;
+        rc.set_v4_tx_hook_for_test([&](uint32_t dst_ip, uint16_t, const uint8_t* data, size_t len) {
+            RelayPacket p{};
+            if (!decode_relay_packet(data, len, p)) return;
+            if (dst_ip == ipv4_be(198, 51, 100, 21) && p.type == RelayMsgType::kPunch) {
+                last_punch_attempt = p.attempt;
+                last_punch_time = 1u;
+                ++bg_punch_probes;
+            }
+        });
+
+        // Establish 90ms relayed e2e RTT via S4RP ping/pong.
+        uint64_t s4rp_tok = 0u;
+        uint64_t s4rp_tx_us = 0u;
+        rc.set_v4_tx_hook_for_test([&](uint32_t dst_ip, uint16_t, const uint8_t* data, size_t len) {
+            RelayPacket p{};
+            if (!decode_relay_packet(data, len, p)) return;
+            if (dst_ip == ipv4_be(198, 51, 100, 1) && p.type == RelayMsgType::kRelayData &&
+                p.payload.size() == 16u && p.payload[0] == 'S' && p.payload[5] == 1u) {
+                s4rp_tok = wire::rd_u64_le(p.payload.data() + 8u);
+                s4rp_tx_us = 1u;
+            } else if (dst_ip == ipv4_be(198, 51, 100, 21) && p.type == RelayMsgType::kPunch) {
+                last_punch_attempt = p.attempt;
+                last_punch_time = 1u;
+                ++bg_punch_probes;
+            }
+        });
+
+        rc.poll_once(t0 + 700'000ull);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kRegionalRelay);
+        rc.poll_once(t0 + 710'000ull);
+        CHECK(s4rp_tx_us != 0u);
+        {
+            RelayPacket rd{};
+            rd.type = RelayMsgType::kRelayData;
+            rd.match_id = cfg.match_id;
+            rd.token = cfg.relay_token;
+            rd.slot = 1u;
+            rd.dst_slot = 0u;
+            rd.payload.resize(16u, 0u);
+            rd.payload[0] = 'S'; rd.payload[1] = '4'; rd.payload[2] = 'R'; rd.payload[3] = 'P';
+            rd.payload[4] = 1u; rd.payload[5] = 2u; // kS4rpKindPong
+            wire::write_u64_le(rd.payload.data() + 8u, s4rp_tok);
+            std::vector<uint8_t> wire;
+            CHECK(encode_relay_packet(rd, wire));
+            rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 1), 43200u, t0 + 790'000ull);
+        }
+
+        // First bg punch probe at t0+1.25s gets a spiked 180ms direct RTT -> direct_ready=true, stays on relay.
+        // Next 3 probes stay spiked (150ms) to push backoff up, then direct path stabilizes to 80ms!
+        int spike_count = 0;
+        uint64_t recovered_at_us = 0u;
+        for (uint64_t now = t0 + 800'000ull; now <= t0 + 14'000'000ull; now += 50'000ull) {
+            last_punch_time = 0u;
+            rc.poll_once(now);
+            if (last_punch_time != 0u) {
+                punch_times.push_back(now);
+                const uint64_t rtt_us = (spike_count < 4) ? 160'000ull : 80'000ull;
+                ++spike_count;
+                RelayPacket ack{};
+                ack.type = RelayMsgType::kPunchAck;
+                ack.match_id = cfg.match_id;
+                ack.token = cfg.connect_token;
+                ack.slot = 1u;
+                ack.dst_slot = 0u;
+                ack.attempt = last_punch_attempt;
+                std::vector<uint8_t> wire;
+                CHECK(encode_relay_packet(ack, wire));
+                rc.inject_inbound_v4_for_test(wire.data(), wire.size(), ipv4_be(198, 51, 100, 21), 42001u, now + rtt_us);
+                rc.poll_once(now + rtt_us);
+                if (rc.peer_route(1) == RelayRouteKind::kDirectP2P && recovered_at_us == 0u) {
+                    recovered_at_us = now + rtt_us;
+                    break;
+                }
+            }
+        }
+        // Check backoff stayed <= 2.1s between consecutive probes while direct_ready was true!
+        uint64_t max_gap_us = 0u;
+        for (size_t i = 1u; i < punch_times.size(); ++i) {
+            max_gap_us = std::max(max_gap_us, punch_times[i] - punch_times[i - 1u]);
+        }
+        CHECK(max_gap_us <= 1'150'000ull);
+        CHECK(rc.peer_route(1) == RelayRouteKind::kDirectP2P);
+        rc.close();
+    }
+
+    std::printf("[PASS] test_3p_slow_peer_follow_prematch_jitter_and_relay_cutover\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 20: Retail Smash 4 3-stage stick-pipeline thresholds in hpad_policy.h
+// ---------------------------------------------------------------------------
+void test_smash4_hpad_3stage_stick_thresholds() {
+    using namespace wiiunet::smash4;
+
+    // Exact retail Smash 4 3-stage pipeline:
+    //   PadGc (/ 54.88f main, / 43.12f C-stick) -> BattleMapper trunc(* 127.0f) -> HumanController (/ 118.0f)
+    auto forward_ctrl_f = [](int8_t hpad_s8, float pad_div = 54.88f) noexcept -> float {
+        const float pad_f = std::clamp(static_cast<float>(hpad_s8) / pad_div, -1.0f, 1.0f);
+        const int8_t s8 = static_cast<int8_t>(static_cast<int32_t>(pad_f * 127.0f));
+        return std::clamp(static_cast<float>(s8) / 118.0f, -1.0f, 1.0f);
+    };
+
+    // Verify 3-stage mathematical boundaries match the Smash 4 HPAD constants:
+    // 1. Walk / deadzone edge (> 0.20): hpad=10 -> 0.1949 (dead), hpad=11 -> 0.2119 (active)
+    CHECK(forward_ctrl_f(10) <= 0.20f);
+    CHECK(forward_ctrl_f(11) > 0.20f);
+    CHECK(kMainWalkTilt == 11);
+
+    // 2. Tilt / turn mid (>= 0.25): hpad=12 -> 0.2288, hpad=13 -> 0.2542
+    CHECK(forward_ctrl_f(12) < 0.25f);
+    CHECK(forward_ctrl_f(13) >= 0.25f);
+    CHECK(kMainTiltMid == 13);
+
+    // 3. Dash/run tap-jump (Y+ >= 0.5625): hpad=28 -> 0.5424, hpad=29 -> 0.5678
+    CHECK(forward_ctrl_f(28) < 0.5625f);
+    CHECK(forward_ctrl_f(29) >= 0.5625f);
+    CHECK(kMainRunTapJump == 29);
+
+    // 4. Standing tap-jump / crouch / fast-fall (+/-0.66): hpad=33 -> 0.6441, hpad=34 -> 0.6610
+    CHECK(forward_ctrl_f(33) < 0.66f);
+    CHECK(forward_ctrl_f(34) >= 0.66f);
+    CHECK(kMainTapJump == 34);
+    CHECK(kMainCrouch == -34);
+
+    // 5. Dash / pivot / F-Smash / U-Smash / D-Smash (>= 0.80 Vanilla, >= 0.83 4xM):
+    //    hpad=41 -> 0.7966, hpad=42 -> 0.8220, hpad=43 -> 0.8390
+    CHECK(forward_ctrl_f(41) < 0.80f);
+    CHECK(forward_ctrl_f(42) >= 0.80f);
+    CHECK(forward_ctrl_f(42) < 0.83f);
+    CHECK(forward_ctrl_f(43) >= 0.83f);
+    CHECK(kMainDashSmash == 42);
+    CHECK(kMainDashSmash4xM == 43);
+
+    // 6. C-stick tilt/smash activation (>= 0.50): hpad=20 -> 0.4915, hpad=21 -> 0.5169
+    CHECK(forward_ctrl_f(20, 43.12f) < 0.50f);
+    CHECK(forward_ctrl_f(21, 43.12f) >= 0.50f);
+    CHECK(kCStickLine == 21);
+
+    // 7. Analog trigger retail shield threshold 0x30 (48) exact
+    CHECK(kTriggerLine == 48u);
+
+    auto make_sx = [](int8_t v) noexcept { Smash4Pad p{}; p.sx = v; return p; };
+    auto make_sy = [](int8_t v) noexcept { Smash4Pad p{}; p.sy = v; return p; };
+    auto make_cx = [](int8_t v) noexcept { Smash4Pad p{}; p.cx = v; return p; };
+    auto make_cy = [](int8_t v) noexcept { Smash4Pad p{}; p.cy = v; return p; };
+    auto make_tl = [](uint8_t v) noexcept { Smash4Pad p{}; p.tl = v; return p; };
+    auto make_tr = [](uint8_t v) noexcept { Smash4Pad p{}; p.tr = v; return p; };
+    const Smash4Pad neutral{};
+
+    // Walk/deadzone crossings at +/-11 (and zero noise inside [-10, +10])
+    CHECK(!matters(make_sx(10), neutral));
+    CHECK(!matters(make_sx(-10), neutral));
+    CHECK(matters(make_sx(11), neutral));
+    CHECK(matters(make_sx(-11), neutral));
+    CHECK(!matters(make_sy(10), neutral));
+    CHECK(!matters(make_sy(-10), neutral));
+    CHECK(matters(make_sy(11), neutral));
+    CHECK(matters(make_sy(-11), neutral));
+    CHECK(same_action_zone(make_sx(10), neutral));
+    CHECK(!same_action_zone(make_sx(11), neutral));
+
+    // Tilt/turn mid crossings at +/-13
+    CHECK(!matters(make_sx(12), make_sx(11)));
+    CHECK(matters(make_sx(13), make_sx(11)));
+    CHECK(matters(make_sx(-13), make_sx(-11)));
+    CHECK(matters(make_sy(13), make_sy(11)));
+    CHECK(matters(make_sy(-13), make_sy(-11)));
+    CHECK(!same_action_zone(make_sx(11), make_sx(13)));
+
+    // Dash/run tap-jump at Y+ = +29 (asymmetric: not on Y-)
+    CHECK(!matters(make_sy(28), make_sy(14)));
+    CHECK(matters(make_sy(29), make_sy(28)));
+    CHECK(!matters(make_sy(-29), make_sy(-28)));
+
+    // Standing tap-jump (Y+ = +34) and crouch/fast-fall (Y- = -34)
+    CHECK(!matters(make_sy(33), make_sy(29)));
+    CHECK(matters(make_sy(34), make_sy(33)));
+    CHECK(!matters(make_sy(-33), make_sy(-14)));
+    CHECK(matters(make_sy(-34), make_sy(-33)));
+
+    // Dash / pivot / F-Smash / U-Smash / D-Smash at +/-42 (Vanilla) and +/-43 (4xM X)
+    CHECK(!matters(make_sx(41), make_sx(14)));
+    CHECK(matters(make_sx(42), make_sx(41)));
+    CHECK(matters(make_sx(-42), make_sx(-41)));
+    CHECK(matters(make_sx(43), make_sx(42)));
+    CHECK(matters(make_sx(-43), make_sx(-42)));
+    CHECK(!matters(make_sx(51), make_sx(44)));
+    CHECK(!matters(make_sy(41), make_sy(35)));
+    CHECK(matters(make_sy(42), make_sy(41)));
+    CHECK(matters(make_sy(-42), make_sy(-41)));
+    // Vanilla dash ramp 42 -> 51 stays in the same dash/smash action zone (0 worse_cost)
+    CHECK(same_action_zone(make_sx(42), make_sx(51)));
+    CHECK(worse_cost(neutral, make_sx(42), make_sx(51)) == 0u);
+    CHECK(worse_cost(neutral, make_sx(11), make_sx(42)) == 0u);
+    CHECK(worse_cost(neutral, make_sy(34), make_sy(51)) == 0u);
+    // False crossing that falls back into deadzone is penalized
+    CHECK(worse_cost(neutral, make_sx(13), make_sx(10)) > 0u);
+
+    // C-stick activation at +/-21
+    CHECK(!matters(make_cx(20), neutral));
+    CHECK(!matters(make_cx(-20), neutral));
+    CHECK(matters(make_cx(21), neutral));
+    CHECK(matters(make_cx(-21), neutral));
+    CHECK(!matters(make_cy(20), neutral));
+    CHECK(!matters(make_cy(-20), neutral));
+    CHECK(matters(make_cy(21), neutral));
+    CHECK(matters(make_cy(-21), neutral));
+
+    // Analog triggers exact 48 (0x30)
+    CHECK(!matters(make_tl(47u), neutral));
+    CHECK(matters(make_tl(48u), neutral));
+    CHECK(!matters(make_tr(47u), neutral));
+    CHECK(matters(make_tr(48u), neutral));
+
+    std::printf("[PASS] test_smash4_hpad_3stage_stick_thresholds\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 21: kEarlyInput target_frame = current_frame + local_delay (0,1,2,3)
+//          + isFollowUp flag + early_judge / GenericEarlySendDamper integrity
+// ---------------------------------------------------------------------------
+void test_early_input_local_delay_and_judge_integrity() {
+    using namespace wiiunet::smash4;
+
+    auto make_action_pad = [](int32_t target_frame) noexcept -> Smash4Pad {
+        Smash4Pad p{};
+        const int32_t phase = target_frame % 12;
+        if (phase == 2) p.buttons = kBtnA;
+        else if (phase == 4) p.sx = 11;       // walk crossing
+        else if (phase == 6) p.sx = 42;       // dash crossing
+        else if (phase == 8) p.sy = -34;      // crouch crossing
+        else if (phase == 10) p.cx = 21;      // C-stick crossing
+        return p;
+    };
+
+    // Part A: With target_frame = current_frame + local_delay across local_delay = 0, 1, 2, 3:
+    // - kEarlyInput is never dropped as stale when delivered ahead of delayed kInput
+    // - isFollowUp flag is 0 on first edge and kEarlyFlagFollowUp on follow-up
+    // - peer.early_judge stays 100% trusted with 0 worse_count
+    // - sender GenericEarlySendDamper records clean predictions and never pauses
+    for (int delay = 0; delay <= 3; ++delay) {
+        SessionConfig cfg0{};
+        cfg0.session_id = 0x4541524Cu + static_cast<uint32_t>(delay);
+        cfg0.num_players = 2;
+        cfg0.local_slot = 0;
+        cfg0.local_delay = delay;
+        cfg0.max_rollback = 8;
+        cfg0.input_size = kSmash4InputSize;
+        cfg0.classifier = &smash4_hpad_classifier();
+        cfg0.enable_early_inputs = true;
+        cfg0.enable_early_piggyback = true;
+        cfg0.enable_packet_bundling = false;
+
+        SessionConfig cfg1 = cfg0;
+        cfg1.local_slot = 1;
+
+        RollbackSession s0, s1;
+        s0.reset(cfg0);
+        s1.reset(cfg1);
+
+        GenericFollowUpThrottle throttle{};
+        throttle.configure(kSmash4InputSize, &smash4_hpad_classifier());
+        GenericEarlySendDamper damper{};
+        damper.configure(kSmash4InputSize, &smash4_hpad_classifier());
+        damper.reset();
+
+        InputBlob last_sent_p0 = pack_smash4_blob(Smash4Pad{}, kInputFlagConnected);
+        throttle.reset_frame(-1, last_sent_p0.data.data());
+
+        struct DelayedPkt {
+            uint64_t deliver_us = 0;
+            std::vector<uint8_t> bytes;
+        };
+        std::vector<DelayedPkt> p0_to_p1_kinput;
+        std::vector<DelayedPkt> p1_to_p0;
+        uint16_t early_seq = 0u;
+        uint64_t initial_flag_zero_count = 0u;
+        uint64_t followup_flag_set_count = 0u;
+        bool p0_prev_rb = false;
+
+        // Exact Auto-Delay link physics: one-way link latency is `delay` frames + 6ms so
+        // kInput(f + delay) sent at T_f arrives 6ms AFTER P1 simulates frame f + delay,
+        // while kEarlyInput(f + delay) sent mid-sleep (T_f - 10ms) arrives 4ms BEFORE P1
+        // simulates frame f + delay (and its piggyback confirms only through f + delay - 1).
+        constexpr uint64_t kFrameUs = 16683ull;
+        const uint64_t one_way_us = static_cast<uint64_t>(delay) * kFrameUs + 6000ull;
+
+        for (int f = 0; f < 90; ++f) {
+            const uint64_t now = 1'000'000ull + static_cast<uint64_t>(f) * kFrameUs;
+            const int32_t target_frame = s0.current_frame() + delay;
+            const Smash4Pad live_pad = make_action_pad(target_frame);
+            const InputBlob live_blob = pack_smash4_blob(live_pad, kInputFlagConnected);
+
+            // Simulate two mid-frame subframe polls (now - 10ms and now - 7ms):
+            // First poll triggers the action crossing (isFollowUp == false),
+            // second poll refines analog slightly 3ms later (isFollowUp == true) on dash frames.
+            if (target_frame != throttle.target_frame()) {
+                throttle.reset_frame(target_frame, last_sent_p0.data.data());
+            }
+            InputBlob sent_early{};
+            bool has_early = false;
+            auto try_send_early = [&](const Smash4Pad& sample, uint64_t sample_us) {
+                const InputBlob cur = pack_smash4_blob(sample, kInputFlagConnected);
+                bool is_follow_up = false;
+                if (!throttle.should_send(static_cast<int64_t>(sample_us) * 1000ll,
+                                          cur.data.data(),
+                                          EarlyRules::kAllEdges,
+                                          is_follow_up)) {
+                    return;
+                }
+                const uint8_t flags = is_follow_up ? kEarlyFlagFollowUp : 0u;
+                CHECK(s0.submit_local_early_input(
+                    target_frame,
+                    ++early_seq,
+                    std::span<const uint8_t>(cur.data.data(), kSmash4InputSize),
+                    flags));
+                sent_early = cur;
+                has_early = true;
+
+                // Drain kEarlyInput immediately and verify flags + queue over the exact same link latency!
+                std::array<FixedDatagram, 16> eout{};
+                const size_t en = s0.poll_outgoing(eout);
+                for (size_t i = 0; i < en; ++i) {
+                    WirePacket dec{};
+                    if (decode_wire_packet(eout[i].span(), dec, kSmash4InputSize, &smash4_hpad_classifier()) &&
+                        dec.type == PacketType::kEarlyInput) {
+                        CHECK(dec.early.frame == target_frame);
+                        if (!is_follow_up) {
+                            CHECK((dec.early.flags & kEarlyFlagFollowUp) == 0u);
+                            ++initial_flag_zero_count;
+                        } else {
+                            CHECK((dec.early.flags & kEarlyFlagFollowUp) != 0u);
+                            ++followup_flag_set_count;
+                        }
+                    }
+                    p0_to_p1_kinput.push_back({sample_us + one_way_us, std::vector<uint8_t>(eout[i].span().begin(), eout[i].span().end())});
+                }
+            };
+
+            try_send_early(live_pad, now - 10000ull);
+            if (live_pad.sx == 42) {
+                Smash4Pad refined = live_pad;
+                refined.sx = 46; // Same dash zone, 3ms later -> follow-up packet
+                try_send_early(refined, now - 7000ull);
+            }
+
+            // Deliver due packets in arrival order
+            auto deliver_due = [&](std::vector<DelayedPkt>& q, RollbackSession& dst, int from_slot) {
+                size_t keep = 0;
+                for (size_t i = 0; i < q.size(); ++i) {
+                    if (q[i].deliver_us <= now) {
+                        dst.on_packet_received(q[i].bytes, q[i].deliver_us, from_slot);
+                    } else {
+                        if (keep != i) q[keep] = std::move(q[i]);
+                        ++keep;
+                    }
+                }
+                q.resize(keep);
+            };
+            deliver_due(p0_to_p1_kinput, s1, 0);
+            deliver_due(p1_to_p0, s0, 1);
+
+            // Confirm on sender damper before submitting live frame
+            const InputBlob final_blob = (live_pad.sx == 42)
+                ? pack_smash4_blob(Smash4Pad{0, 46, 0, 0, 0, 0, 0}, kInputFlagConnected)
+                : live_blob;
+            damper.on_frame_confirmed(
+                last_sent_p0.data.data(),
+                has_early ? sent_early.data.data() : nullptr,
+                final_blob.data.data(),
+                p0_prev_rb);
+
+            s0.submit_local_input(final_blob, now);
+            last_sent_p0 = final_blob;
+            s1.submit_local_input(pack_smash4_blob(Smash4Pad{}, kInputFlagConnected), now);
+
+            std::array<FixedDatagram, 16> out0{}, out1{};
+            const size_t n0 = s0.poll_outgoing(out0);
+            const size_t n1 = s1.poll_outgoing(out1);
+            for (size_t i = 0; i < n0; ++i) {
+                p0_to_p1_kinput.push_back({now + one_way_us, std::vector<uint8_t>(out0[i].span().begin(), out0[i].span().end())});
+            }
+            for (size_t i = 0; i < n1; ++i) {
+                p1_to_p0.push_back({now + one_way_us, std::vector<uint8_t>(out1[i].span().begin(), out1[i].span().end())});
+            }
+
+            const StepPlan p0 = s0.plan_step(now, true);
+            const StepPlan p1 = s1.plan_step(now, true);
+            p0_prev_rb = p0.need_rollback;
+            (void)p1;
+        }
+
+        const SessionStats st1 = s1.stats();
+        CHECK(initial_flag_zero_count > 0u);
+        CHECK(followup_flag_set_count > 0u);
+        CHECK(st1.peers[0].early_predictions_used > 0u);
+        CHECK(st1.peers[0].early_trusted);
+        CHECK(st1.peers[0].early_worse_count == 0u);
+        CHECK(st1.peers[0].early_judge_bucket == 0u);
+        CHECK(damper.clean_predictions() > 0u);
+        CHECK(damper.penalized_predictions() == 0u);
+        CHECK(!damper.paused());
+    }
+
+    // Part B: Direct regression proof of LIVE BUG #1 at local_delay = 2:
+    // Tagging kEarlyInput with raw current_frame (missing + local_delay):
+    //   1) On low RTT (peer already confirmed up to current_frame + 1), 100% dropped (early_predictions_used == 0).
+    //   2) On mid/high RTT (piggyback off, peer confirmed behind current_frame), injects frame N+2's press
+    //      at frame N -> trips peer.early_judge and permanently mutes early inputs!
+    {
+        auto run_bug_comparison = [](bool use_buggy_raw_frame, bool low_rtt) {
+            SessionConfig cfg0{};
+            cfg0.session_id = 0xBEEF0001u;
+            cfg0.num_players = 2;
+            cfg0.local_slot = 0;
+            cfg0.local_delay = 2;
+            cfg0.max_rollback = 8;
+            cfg0.input_size = kSmash4InputSize;
+            cfg0.classifier = &smash4_hpad_classifier();
+            cfg0.enable_early_inputs = true;
+            cfg0.enable_early_piggyback = false;
+            cfg0.enable_packet_bundling = false;
+
+            SessionConfig cfg1 = cfg0;
+            cfg1.local_slot = 1;
+
+            RollbackSession s0, s1;
+            s0.reset(cfg0);
+            s1.reset(cfg1);
+
+            struct DelayedPkt {
+                uint64_t deliver_us = 0;
+                std::vector<uint8_t> bytes;
+            };
+            std::vector<DelayedPkt> p0_to_p1;
+            std::vector<DelayedPkt> p1_to_p0;
+            uint16_t seq = 0u;
+            constexpr uint64_t kFrameUs = 16683ull;
+            // low_rtt: 1-frame transit (peer already confirmed frame f+1 when f's early arrives)
+            // high_rtt: 4-frame transit (peer confirmed frame f-2 when f's early arrives)
+            const uint64_t net_us = low_rtt ? 10000ull : 68000ull;
+
+            for (int f = 0; f < 60; ++f) {
+                const uint64_t now = 2'000'000ull + static_cast<uint64_t>(f) * kFrameUs;
+                const int32_t real_target = s0.current_frame() + 2;
+                const bool press_a = (real_target >= 10) && ((real_target % 6) == 0);
+                Smash4Pad pad{};
+                if (press_a) pad.buttons = kBtnA;
+                const InputBlob blob = pack_smash4_blob(pad, kInputFlagConnected);
+
+                if (press_a) {
+                    const int32_t early_frame = use_buggy_raw_frame ? s0.current_frame() : real_target;
+                    CHECK(s0.submit_local_early_input(
+                        early_frame, ++seq,
+                        std::span<const uint8_t>(blob.data.data(), kSmash4InputSize), 0u));
+                    std::array<FixedDatagram, 8> eout{};
+                    const size_t en = s0.poll_outgoing(eout);
+                    for (size_t i = 0; i < en; ++i) {
+                        s1.on_packet_received(eout[i].span(), now, 0);
+                    }
+                }
+
+                auto deliver_due = [&](std::vector<DelayedPkt>& q, RollbackSession& dst, int from_slot) {
+                    size_t keep = 0;
+                    for (size_t i = 0; i < q.size(); ++i) {
+                        if (q[i].deliver_us <= now) {
+                            dst.on_packet_received(q[i].bytes, now, from_slot);
+                        } else {
+                            if (keep != i) q[keep] = std::move(q[i]);
+                            ++keep;
+                        }
+                    }
+                    q.resize(keep);
+                };
+                deliver_due(p0_to_p1, s1, 0);
+                deliver_due(p1_to_p0, s0, 1);
+
+                s0.submit_local_input(blob, now);
+                s1.submit_local_input(pack_smash4_blob(Smash4Pad{}, kInputFlagConnected), now);
+
+                std::array<FixedDatagram, 16> out0{}, out1{};
+                const size_t n0 = s0.poll_outgoing(out0);
+                const size_t n1 = s1.poll_outgoing(out1);
+                for (size_t i = 0; i < n0; ++i) {
+                    p0_to_p1.push_back({now + net_us, std::vector<uint8_t>(out0[i].span().begin(), out0[i].span().end())});
+                }
+                for (size_t i = 0; i < n1; ++i) {
+                    p1_to_p0.push_back({now + net_us, std::vector<uint8_t>(out1[i].span().begin(), out1[i].span().end())});
+                }
+
+                (void)s0.plan_step(now, true);
+                (void)s1.plan_step(now, true);
+            }
+            return s1.stats().peers[0];
+        };
+
+        // Low RTT: buggy raw frame is 100% silently dropped
+        const auto buggy_low = run_bug_comparison(/*use_buggy_raw_frame=*/true, /*low_rtt=*/true);
+        CHECK(buggy_low.early_predictions_used == 0u);
+
+        // High RTT: buggy raw frame injects 2 frames early and permanently mutes early_judge!
+        const auto buggy_high = run_bug_comparison(/*use_buggy_raw_frame=*/true, /*low_rtt=*/false);
+        CHECK(buggy_high.early_worse_count >= 5u);
+        CHECK(!buggy_high.early_trusted);
+
+        // Fixed target_frame = current_frame + local_delay under exact same high RTT:
+        // predictions are used cleanly, 0 worse_count, stays 100% trusted!
+        const auto fixed_high = run_bug_comparison(/*use_buggy_raw_frame=*/false, /*low_rtt=*/false);
+        CHECK(fixed_high.early_predictions_used > 0u);
+        CHECK(fixed_high.early_worse_count == 0u);
+        CHECK(fixed_high.early_trusted);
+    }
+
+    std::printf("[PASS] test_early_input_local_delay_and_judge_integrity\n");
+}
+
 } // namespace
 
 int main() {
@@ -3135,9 +4246,12 @@ int main() {
     test_jp_pppoe_ssdp_punch_window_and_stride_isolation();
     test_vanilla_digital_click_passthrough_bone_stock_equivalence();
     test_brawlonline_nat_p0_p1_fixes();
+    test_3p_slow_peer_follow_prematch_jitter_and_relay_cutover();
+    test_smash4_hpad_3stage_stick_thresholds();
+    test_early_input_local_delay_and_judge_integrity();
 
     if (g_failures == 0) {
-        std::printf("[PASS] wiiunet_core_test: all 18 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1)\n");
+        std::printf("[PASS] wiiunet_core_test: all 21 suites passed (0 allocs on hot path, 25k torture, NAT+LoopWatch+RectangleProfile+LateAck+SA110ms+JpPppoeStride+VanillaDigitalClick+BrawlOnlineNatP0P1+3PSlowPeerJitterCutover+Smash4Hpad3Stage+EarlyInputDelayJudge)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] wiiunet_core_test: %d failure(s)\n", g_failures);

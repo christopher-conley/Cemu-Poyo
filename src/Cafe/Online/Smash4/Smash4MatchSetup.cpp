@@ -652,8 +652,10 @@ namespace Smash4Online::Detail
 					WriteBE16(sb + 0x18u + smash4_online::kCssSelMiiHatIdOff, 0u);
 					WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff, 0u);
 					WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff + 1u, 0u);
-					WriteBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 0xFFFFFFFFu);
+					ClearNonMiiCssSlotCustomMoveFields(sb, static_cast<uint8_t>(p.isCpu ? 3u : 2u), p.fighterId);
 				}
+#else
+				ClearNonMiiCssSlotCustomMoveFields(sb, static_cast<uint8_t>(p.isCpu ? 3u : 2u), p.fighterId);
 #endif
 				// Also bind pad slot in appState + 0xB58 (8 x 12B) and zero trailing bytes
 				const uint32_t padEntry = kVaAppState + 0xB58u + slot * 12u;
@@ -684,8 +686,8 @@ namespace Smash4Online::Detail
 				WriteBE16(sb + 0x18u + smash4_online::kCssSelMiiHatIdOff, 0u);
 				WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff, 0u);
 				WriteU8(sb + 0x18u + smash4_online::kCssSelMiiFavColorOff + 1u, 0u);
-				WriteBE32(sb + 0x18u + smash4_online::kCssSelMiiSlotOff, 0xFFFFFFFFu);
 #endif
+				ClearNonMiiCssSlotCustomMoveFields(sb, 1u, 0xFFu);
 				const uint32_t padEntry = kVaAppState + 0xB58u + slot * 12u;
 				WriteU8(padEntry + 0x00u, static_cast<uint8_t>(-1));
 				WriteU8(padEntry + 0x01u, 120u);
@@ -1430,9 +1432,11 @@ namespace Smash4Online::Detail
 		uint8_t liveCssCid = 0u;
 		const bool hasLiveCssPick = ReadLocalCssPick(liveCssFid, liveCssCid);
 		uint32_t rememberedMiiSlotSnap = kMiiSlotInvalid;
+		bool stayPairedSnap = false;
 		{
 			std::lock_guard lk(g_mtx);
 			rememberedMiiSlotSnap = g_rememberedMiiSlot;
+			stayPairedSnap = (g_pairedRematchState != PairedRematchState::Idle);
 		}
 		uint8_t humanMask = 0u;
 		for (const auto& p : ho.players)
@@ -1462,8 +1466,48 @@ namespace Smash4Online::Detail
 			{
 				dst.teamId = rm.slots[p.slot].team;
 			}
-			dst.fighterId = p.isLocal ? (hasLiveCssPick ? liveCssFid : g_rememberedFighterId) : kDefaultRosterFighterIds[p.slot % 4];
-			dst.costumeId = p.isLocal ? (hasLiveCssPick ? liveCssCid : g_rememberedCostumeId) : 0u;
+			if (p.isLocal)
+			{
+				dst.fighterId = hasLiveCssPick ? liveCssFid : g_rememberedFighterId;
+				dst.costumeId = hasLiveCssPick ? liveCssCid : g_rememberedCostumeId;
+			}
+			else
+			{
+				bool hasRoomPick = false;
+				uint8_t roomFid = 0xFFu;
+				uint8_t roomCid = 0u;
+				if (inRoom && rm.inRoom && p.slot < static_cast<int>(rm.slots.size()))
+				{
+					const auto& rsl = rm.slots[p.slot];
+					if (rsl.occupied && !rsl.sittingOut && !rsl.watching && rsl.fighterId != 0xFFu)
+					{
+						hasRoomPick = true;
+						roomFid = rsl.fighterId;
+						roomCid = rsl.costumeId;
+					}
+				}
+				uint8_t liveRemKind = 1u;
+				uint8_t liveRemFid = 0xFFu;
+				uint8_t liveRemCid = 0u;
+				const int cssSlotForRemote = inRoom
+					? p.slot
+					: ((stayPairedSnap && ho.players.size() == 2u) ? 1 : -1);
+				if (cssSlotForRemote >= 0 && cssSlotForRemote < 8)
+				{
+					const uint32_t sbRem = kVaCssSelectionBlock + static_cast<uint32_t>(cssSlotForRemote) * kCssSlotStride;
+					if (memory_isAddressRangeAccessible(sbRem + 0x18u, 0x0Cu))
+					{
+						liveRemKind = ReadU8(sbRem + 0x18u + 0x06u);
+						liveRemFid = ReadU8(sbRem + 0x18u + 0x02u);
+						liveRemCid = ReadU8(sbRem + 0x18u + 0x04u);
+					}
+				}
+				ResolveRemoteHandoffInitialFighter(
+					hasRoomPick, roomFid, roomCid,
+					liveRemKind, liveRemFid, liveRemCid,
+					kDefaultRosterFighterIds[p.slot % 4],
+					dst.fighterId, dst.costumeId);
+			}
 			if (p.isLocal)
 			{
 				const uint32_t cssSlot = (inRoom && rm.localSlot >= 0 && rm.localSlot < 4)
@@ -1645,6 +1689,7 @@ namespace Smash4Online::Detail
 			if (!BrawlOnlineCore::StageSetupSetDone())
 			{
 				g_pendingBo3NextGame = true;
+				g_bo3LastWinnerSlot = static_cast<int>(mr.winnerSlot);
 				g_pendingClearHandoverOnReturn = false;
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (IsForGloryMode())
@@ -1658,6 +1703,7 @@ namespace Smash4Online::Detail
 			else
 			{
 				g_pendingBo3NextGame = false;
+				g_bo3LastWinnerSlot = -1;
 				g_pendingClearHandoverOnReturn = true;
 #if defined(ENABLE_4GLORY_PLUGIN)
 				if (IsForGloryMode())
@@ -1668,17 +1714,70 @@ namespace Smash4Online::Detail
 		else if (g_inRoomSessionMode && validWinner && BrawlOnlineCore::IsAvailable() && g_coreInited)
 		{
 			const auto rm = g_mockRoomActive ? g_mockRoomSnapshot : BrawlOnlineCore::GetRoomSnapshot();
-			if (rm.set.active)
+			const auto setPlan = EvaluateRoomSetReportBeforeGame(
+				g_inRoomSessionMode,
+				validWinner,
+				rm.set.active,
+				rm.set.finished,
+				rm.set.bestOf,
+				rm.ruleset.bestOf,
+				g_roomRules.bestOf,
+				rm.set.game,
+				gameNum);
+			if (setPlan.shouldReport)
 			{
-				const uint8_t winSide = (mr.winnerSlot == rm.set.sideSlots[1]) ? 1u : 0u;
-				BrawlOnlineCore::RoomReportSetGame(rm.set.game, winSide, g_activeSetup.stageId);
-#if defined(ENABLE_4GLORY_PLUGIN)
-				if (IsForGloryMode() && ForGloryOnline::Extensions::HasRankedSssSetState())
+				if (!g_mockRoomActive && rm.set.bestOf < 3u && rm.ruleset.bestOf < 3u && setPlan.effectiveBestOf >= 3u)
+					(void)BrawlOnlineCore::RoomSetBestOf(setPlan.effectiveBestOf);
+
+				uint8_t side0Team = 0u;
+				for (int s = 0; s < 4; ++s)
 				{
-					(void)ForGloryOnline::Extensions::AdvanceRankedSssNextGame(
-						winSide, g_activeSetup.stageId, g_activeSetup.stageForm);
+					if (g_activeSetup.players[s].active)
+					{
+						side0Team = g_activeSetup.players[s].teamId;
+						break;
+					}
 				}
+				const uint8_t winnerTeam = (mr.winnerSlot < 4u) ? g_activeSetup.players[mr.winnerSlot].teamId : 0u;
+				const uint8_t winSide = ResolveRoomMatchResultWinSide(
+					g_activeSetup.teamBattle,
+					mr.winnerSlot,
+					winnerTeam,
+					side0Team,
+					rm.set.active,
+					rm.set.sideSlots[1]);
+				BrawlOnlineCore::RoomReportSetGame(setPlan.reportGameNum, winSide, g_activeSetup.stageId);
+
+				const auto rmAfter = g_mockRoomActive ? g_mockRoomSnapshot : BrawlOnlineCore::GetRoomSnapshot();
+				const bool stageActiveAfter = BrawlOnlineCore::StageSetupIsActive();
+				const bool stageSetDoneAfter = BrawlOnlineCore::StageSetupSetDone();
+				if (ShouldContinueRoomSetToNextGame(
+				        rmAfter.set.finished, stageActiveAfter, stageSetDoneAfter, setPlan.effectiveBestOf))
+				{
+					g_pendingBo3NextGame = true;
+					g_bo3LastWinnerSlot = static_cast<int>(mr.winnerSlot);
+					g_pendingClearHandoverOnReturn = false;
+#if defined(ENABLE_4GLORY_PLUGIN)
+					if (IsForGloryMode() && ForGloryOnline::Extensions::HasRankedSssSetState())
+					{
+						(void)ForGloryOnline::Extensions::AdvanceRankedSssNextGame(
+							winSide, g_activeSetup.stageId, g_activeSetup.stageForm);
+					}
 #endif
+				}
+				else
+				{
+					g_pendingBo3NextGame = false;
+					g_bo3LastWinnerSlot = -1;
+					g_pendingClearHandoverOnReturn = true;
+#if defined(ENABLE_4GLORY_PLUGIN)
+					if (IsForGloryMode())
+					{
+						ForGloryOnline::Extensions::SetRankedSssEngaged(false);
+						ForGloryOnline::Extensions::ClearRankedSssSet();
+					}
+#endif
+				}
 			}
 		}
 		else if (ShouldStayPairedAfterMatch(g_activeSetup.rankedMode, g_inRoomSessionMode,
@@ -1769,13 +1868,11 @@ namespace Smash4Online
 
 	bool GetDeterministicCalendarTicks(uint64_t& ticksOut) noexcept
 	{
-		const State st = g_state.load(std::memory_order_acquire);
-		if (st != State::LaunchingMatch && st != State::InMatchRollback)
-			return false;
-		const uint64_t seed = g_activeMatchSeedAtomic.load(std::memory_order_acquire);
-		const uint64_t simSecs = Rollback::GetSimFrame() / 60ULL;
-		ticksOut = (834840000ULL + (seed % 86400ULL) + simSecs) * 62156250ULL;
-		return true;
+		return ComputeDeterministicCalendarTicks(
+			g_state.load(std::memory_order_acquire),
+			g_activeMatchSeedAtomic.load(std::memory_order_acquire),
+			Rollback::GetSimFrame(),
+			ticksOut);
 	}
 
 

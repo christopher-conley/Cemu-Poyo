@@ -1,6 +1,40 @@
 #include "input/api/DirectInput/DirectInputController.h"
 #include "WindowSystem.h"
 
+#include <chrono>
+#include <mutex>
+#include <unordered_map>
+
+namespace
+{
+	constexpr int64_t kDirectInputReconnectIntervalMs = 500;
+	std::mutex g_dinputReconnectMtx;
+	std::unordered_map<const DirectInputController*, int64_t> g_dinputLastReconnectMs;
+
+	int64_t DirectInputSteadyNowMs() noexcept
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	bool ShouldAttemptDirectInputReconnect(const DirectInputController* self) noexcept
+	{
+		const int64_t nowMs = DirectInputSteadyNowMs();
+		std::scoped_lock lk(g_dinputReconnectMtx);
+		auto& lastMs = g_dinputLastReconnectMs[self];
+		if (lastMs != 0 && (nowMs - lastMs) < kDirectInputReconnectIntervalMs)
+			return false;
+		lastMs = nowMs;
+		return true;
+	}
+
+	void ClearDirectInputReconnectRecord(const DirectInputController* self) noexcept
+	{
+		std::scoped_lock lk(g_dinputReconnectMtx);
+		g_dinputLastReconnectMs.erase(self);
+	}
+}
+
 DirectInputController::DirectInputController(const GUID& guid)
 	: base_type(StringFromGUID(guid), fmt::format("[{}]", StringFromGUID(guid))),
 	m_guid{ guid }
@@ -15,6 +49,7 @@ DirectInputController::DirectInputController(const GUID& guid, std::string_view 
 
 DirectInputController::~DirectInputController()
 {
+	ClearDirectInputReconnectRecord(this);
 	if (m_device)
 	{
 		m_device->Unacquire();
@@ -102,16 +137,26 @@ bool DirectInputController::connect()
 	// set data format
 	if (FAILED(m_device->SetDataFormat(m_provider->get_data_format())))
 	{
+		m_device.Reset();
 		return false;
 	}
 
 	HWND hwndMainWindow = static_cast<HWND>(WindowSystem::GetWindowInfo().window_main.surface);
+	if (!hwndMainWindow)
+	{
+		// InputManager::load() runs during CemuCommonInit() before MainWindow exists; release
+		// m_device so is_connected() stays false and raw_state()/on_device_changed() acquire
+		// once the main window HWND is valid.
+		m_device.Reset();
+		return false;
+	}
 
 	// set access
 	if (FAILED(m_device->SetCooperativeLevel(hwndMainWindow, DISCL_BACKGROUND | DISCL_EXCLUSIVE)))
 	{
 		if (FAILED(m_device->SetCooperativeLevel(hwndMainWindow, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE)))
 		{
+			m_device.Reset();
 			return false;
 		}
 		// rumble can only be used with exclusive access
@@ -240,7 +285,15 @@ ControllerState DirectInputController::raw_state()
 {
 	ControllerState result{};
 	if (!is_connected())
-		return result;
+	{
+		if (WindowSystem::GetWindowInfo().window_main.surface != nullptr &&
+		    ShouldAttemptDirectInputReconnect(this))
+		{
+			(void)connect();
+		}
+		if (!is_connected())
+			return result;
+	}
 	HRESULT hr = m_device->Poll();
 	if (FAILED(hr))
 	{

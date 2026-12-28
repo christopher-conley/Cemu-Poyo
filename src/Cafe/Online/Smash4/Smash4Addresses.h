@@ -207,6 +207,9 @@ namespace Smash4Online::Addresses
 		{ 0x02FB1304u, { 0x9421F510u, 0xBF010AD0u, 0x7C0802A6u, 0x90010AF4u }, "MeleeScene::State_Battle", false },
 		{ 0x0309BC84u, { 0x9421FFE8u, 0x7C0802A6u, 0xBF810008u, 0x7C7E1B78u }, "MenuCommonMgr::SwitchMode", false },
 		{ 0x0309BFACu, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }, "MenuCommonMgr::LoadSync", false },
+		// Deterministic stage-load Master PRNG synchronization (Town & City / Smashville + all stages)
+		{ 0x03164A38u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "StageManager::onLoadComplete", false },
+		{ 0x03165510u, { 0x7C0802A6u, 0x9421FFE0u, 0xDBE10010u, 0x13FFFCA0u }, "StageManager::initPostLoad", false },
 	};
 
 	// Verified USA v304 guest RAM addresses & function VAs
@@ -248,6 +251,8 @@ namespace Smash4Online::Addresses
 	constexpr uint32_t kVaMeleeSceneIntroWait = 0x02FB11F4u;
 	constexpr uint32_t kVaMeleeSceneStateBattle = 0x02FB1304u;
 	constexpr uint32_t kVaBattleCtrlMatchEndBanner = 0x02FD77ECu;
+	constexpr uint32_t kVaStageManagerOnLoadComplete = 0x03164A38u;
+	constexpr uint32_t kVaStageManagerInitPostLoad = 0x03165510u;
 	constexpr uint32_t kVaBattleCtrlMatchEndWait = 0x02FD7A34u;
 	constexpr uint32_t kVaDisplaySwapMgrPtr = 0x10423DCCu;
 	constexpr uint32_t kDisplaySwapDisableFlagOff = 0x2048u;

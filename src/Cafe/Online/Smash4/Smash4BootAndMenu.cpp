@@ -962,6 +962,7 @@ namespace Smash4Online::Detail
 				g_roomBarFocused = false;
 				g_roomLocalReady = false;
 				g_inRoomSessionMode = false;
+				g_returningFromRoomMatch = false;
 				g_activeSearchMode = BrawlOnlineCore::SearchMode::Unranked;
 				g_activeConnectCode.clear();
 				g_codePrompt = CodePromptKind::None;
@@ -969,6 +970,7 @@ namespace Smash4Online::Detail
 				g_cssBoundLumenTexts.clear();
 				g_cssReadyBannerShown = false;
 				g_cssLastSearchSecRendered = UINT32_MAX;
+				g_cssLastCharPickSecRendered = -1;
 			}
 			EnsureBrawlOnlineCoreInit();
 			UpdateOnlineCssMsbtOverrides();
@@ -994,6 +996,7 @@ namespace Smash4Online::Detail
 				g_roomBarFocused = false;
 				g_roomLocalReady = false;
 				g_inRoomSessionMode = false;
+				g_returningFromRoomMatch = false;
 				g_activeSearchMode = BrawlOnlineCore::SearchMode::Ranked;
 				g_activeConnectCode.clear();
 				g_codePrompt = CodePromptKind::None;
@@ -1001,6 +1004,7 @@ namespace Smash4Online::Detail
 				g_cssBoundLumenTexts.clear();
 				g_cssReadyBannerShown = false;
 				g_cssLastSearchSecRendered = UINT32_MAX;
+				g_cssLastCharPickSecRendered = -1;
 			}
 			EnsureBrawlOnlineCoreInit();
 			UpdateOnlineCssMsbtOverrides();

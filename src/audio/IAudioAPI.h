@@ -70,6 +70,7 @@ public:
 	virtual void NotifyDiscontinuity(uint32 rollbackFrames = 0u) {}
 	virtual void NotifyRollbackBurst(uint32 rollbackFrames) {}
 	virtual void NotifyTransitionFade() {}
+	virtual void SetSlowPaceRate(double /*rate*/) {}
 	virtual bool GetRingStats(AudioLatencyRing::Stats& outStats) const { return false; }
 	void SetAudioDelayOverride(uint32 delay);
 	uint32 GetAudioDelay() const;

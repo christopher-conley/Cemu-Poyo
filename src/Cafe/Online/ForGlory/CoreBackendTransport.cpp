@@ -2,9 +2,11 @@
 #include "Cafe/Online/ForGlory/CoreBackendNatTraversal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 namespace ForGloryOnline::CoreBackend
 {
@@ -52,6 +54,18 @@ namespace ForGloryOnline::CoreBackend
 				return addr.s_addr;
 			}
 
+			int ReadEnvLocalGcPortOverride() noexcept
+			{
+				const char* envGcPort = std::getenv("CEMU_NET_GC_PORT");
+				if (!envGcPort || !envGcPort[0])
+					return -1;
+				char* end = nullptr;
+				const long val = std::strtol(envGcPort, &end, 10);
+				if (end == envGcPort || val < 0)
+					return -1;
+				return static_cast<int>(std::clamp<long>(val, 0, static_cast<long>(kMaxLocalGcPortIndex)));
+			}
+
 			int PickPrimaryRemoteSlot(const Rollback::WiiuNetConfig& cfg) noexcept
 			{
 				const int numP = std::clamp(cfg.numPlayers, 2, wiiunet::kMaxPlayers);
@@ -61,6 +75,67 @@ namespace ForGloryOnline::CoreBackend
 						return s;
 				}
 				return (cfg.localSlot == 0) ? 1 : 0;
+			}
+
+			// Honest 3P/4P+ worst-peer route selector: any active relayed peer outranks direct
+			// peers (so a relayed leg is never hidden behind a direct leg), breaking ties by
+			// highest verified 2-leg peer RTT. Identical to PickPrimaryRemoteSlot in 2P.
+			int PickWorstRoutePeerSlot(const Rollback::WiiuNetAdapter& adapter,
+			                           const Rollback::WiiuNetConfig& cfg) noexcept
+			{
+				const int numP = std::clamp(cfg.numPlayers, 2, wiiunet::kMaxPlayers);
+				if (numP <= 2)
+					return PickPrimaryRemoteSlot(cfg);
+				const auto sess = adapter.SessionStats();
+				const bool relayActive = adapter.RelayActive();
+				int bestSlot = PickPrimaryRemoteSlot(cfg);
+				int bestRank = -1;
+				float bestRtt = -1.0f;
+				for (int s = 0; s < numP; ++s)
+				{
+					if (s == cfg.localSlot)
+						continue;
+					if (sess.peers[static_cast<size_t>(s)].disconnected)
+						continue;
+					int rank = 0;
+					if (relayActive)
+					{
+						const auto r = adapter.PeerRoute(s);
+						if (r == wiiunet::RelayRouteKind::kRegionalRelay)
+							rank = 3;
+						else if (r == wiiunet::RelayRouteKind::kDirectP2P || r == wiiunet::RelayRouteKind::kDirectIPv6)
+							rank = 2;
+						else if (sess.peers[static_cast<size_t>(s)].connected)
+							rank = 1;
+					}
+					else if (sess.peers[static_cast<size_t>(s)].connected)
+					{
+						rank = 2;
+					}
+					float rtt = 0.0f;
+					float jit = 0.0f;
+					(void)adapter.SampleVerifiedPeerRttAndJitterForSlot(s, rtt, jit);
+					if (rank > bestRank || (rank == bestRank && rtt > bestRtt))
+					{
+						bestRank = rank;
+						bestRtt = rtt;
+						bestSlot = s;
+					}
+				}
+				return bestSlot;
+			}
+
+			const char* ShortRouteKindName(bool relayActive, wiiunet::RelayRouteKind route) noexcept
+			{
+				if (!relayActive)
+					return "direct-udp";
+				switch (route)
+				{
+				case wiiunet::RelayRouteKind::kDirectP2P:     return "direct-v4";
+				case wiiunet::RelayRouteKind::kDirectIPv6:    return "direct-v6";
+				case wiiunet::RelayRouteKind::kRegionalRelay: return "relay";
+				default:                                      return "unconn";
+				}
 			}
 
 			int32_t ResolveRouteRttMs(const Rollback::WiiuNetAdapter& adapter,
@@ -88,7 +163,7 @@ namespace ForGloryOnline::CoreBackend
 			{
 				if (!adapter.IsHandshakeComplete())
 					return;
-				const int peerSlot = PickPrimaryRemoteSlot(cfg);
+				const int peerSlot = PickWorstRoutePeerSlot(adapter, cfg);
 				const wiiunet::RelayRouteKind route = adapter.PeerRoute(peerSlot);
 				bool switched = false;
 				if (!g_routeLogTracker.ShouldLogTransition(route, switched))
@@ -99,7 +174,12 @@ namespace ForGloryOnline::CoreBackend
 				const bool relayActive = adapter.RelayActive();
 				const wiiunet::NatMappingStatus relayNat =
 					relayActive ? adapter.RelayNatMappingStatus() : wiiunet::NatMappingStatus{};
-				const int32_t rttMs = ResolveRouteRttMs(adapter, peerSlot, route, liveRttMs);
+				float slotRtt = 0.0f;
+				float slotJit = 0.0f;
+				const float effFallbackRtt = adapter.SampleVerifiedPeerRttAndJitterForSlot(peerSlot, slotRtt, slotJit)
+					? slotRtt
+					: liveRttMs;
+				const int32_t rttMs = ResolveRouteRttMs(adapter, peerSlot, route, effFallbackRtt);
 				const int32_t relayLegRttMs = ResolveRouteRelayLegMs(adapter, route);
 				bool peerHasIpv6 = false;
 				bool peerHasIpv4Cand = false;
@@ -121,7 +201,33 @@ namespace ForGloryOnline::CoreBackend
 					peerHasIpv6,
 					peerHasIpv4Cand,
 					relayLegRttMs);
-				EmitLog(NatTraversal::FormatRouteDiagnosticLog(snap));
+				std::string line = NatTraversal::FormatRouteDiagnosticLog(snap);
+				if (cfg.numPlayers >= 3)
+				{
+					const int numP = std::clamp(cfg.numPlayers, 2, wiiunet::kMaxPlayers);
+					line += " peers=";
+					bool first = true;
+					for (int s = 0; s < numP; ++s)
+					{
+						if (s == cfg.localSlot)
+							continue;
+						if (!first)
+							line.push_back(',');
+						first = false;
+						const auto sr = adapter.PeerRoute(s);
+						float prtt = 0.0f;
+						float pjit = 0.0f;
+						(void)adapter.SampleVerifiedPeerRttAndJitterForSlot(s, prtt, pjit);
+						const int32_t prttMs = ResolveRouteRttMs(adapter, s, sr, prtt);
+						char pbuf[48]{};
+						if (prttMs >= 0)
+							std::snprintf(pbuf, sizeof(pbuf), "P%d:%s/%dms", s, ShortRouteKindName(relayActive, sr), prttMs);
+						else
+							std::snprintf(pbuf, sizeof(pbuf), "P%d:%s/na", s, ShortRouteKindName(relayActive, sr));
+						line += pbuf;
+					}
+				}
+				EmitLog(line);
 			}
 
 			wiiunet::RelayPeerTarget& FindOrAddTarget(std::vector<wiiunet::RelayPeerTarget>& targets, int slot)
@@ -276,6 +382,16 @@ namespace ForGloryOnline::CoreBackend
 			m_connectOutcomeRecorded = false;
 			m_activeSlotMask = static_cast<uint8_t>((1u << m_cfg.numPlayers) - 1u);
 			m_gcSlotMask = gcSlotMask;
+			const int envGcPort = ReadEnvLocalGcPortOverride();
+			m_envGcPortOverride.store(envGcPort, std::memory_order_release);
+			if (envGcPort >= 0)
+			{
+				m_gcLocalPort.store(static_cast<uint32_t>(envGcPort), std::memory_order_release);
+			}
+			else if (const LocalGcPortResolverFn fn = m_localGcPortResolver.load(std::memory_order_acquire))
+			{
+				m_gcLocalPort.store(fn() & kMaxLocalGcPortIndex, std::memory_order_release);
+			}
 			m_remoteName.clear();
 			m_remoteCode.clear();
 			m_everSwitchedToDirect.store(false, std::memory_order_release);
@@ -1068,7 +1184,7 @@ namespace ForGloryOnline::CoreBackend
 						}
 					}
 				}
-				const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+				const int peerSlot = PickWorstRoutePeerSlot(m_adapter, m_cfg);
 				const auto route = m_adapter.PeerRoute(peerSlot);
 				if (m_adapter.RelayActive())
 				{
@@ -1173,6 +1289,32 @@ namespace ForGloryOnline::CoreBackend
 		void WiiuNetCoreTransport::SetGuestMemReader(GuestMemReadFn reader) noexcept
 		{
 			m_guestMemReader.store(reader, std::memory_order_release);
+		}
+
+		void WiiuNetCoreTransport::SetLocalGcPortResolver(LocalGcPortResolverFn resolver) noexcept
+		{
+			m_localGcPortResolver.store(resolver, std::memory_order_release);
+			const int envGcPort = ReadEnvLocalGcPortOverride();
+			m_envGcPortOverride.store(envGcPort, std::memory_order_release);
+			if (envGcPort >= 0)
+				m_gcLocalPort.store(static_cast<uint32_t>(envGcPort), std::memory_order_release);
+			else if (resolver)
+				m_gcLocalPort.store(resolver() & kMaxLocalGcPortIndex, std::memory_order_release);
+		}
+
+		void WiiuNetCoreTransport::SetLocalGcPort(uint32_t port) noexcept
+		{
+			m_gcLocalPort.store(port & kMaxLocalGcPortIndex, std::memory_order_release);
+		}
+
+		void SetLocalGcPortResolver(LocalGcPortResolverFn resolver) noexcept
+		{
+			g_transport.SetLocalGcPortResolver(resolver);
+		}
+
+		void SetLocalGcPort(uint32_t port) noexcept
+		{
+			g_transport.SetLocalGcPort(port);
 		}
 
 		void WiiuNetCoreTransport::ResetChecksumRing() noexcept
@@ -1300,9 +1442,6 @@ namespace ForGloryOnline::CoreBackend
 			{
 				std::lock_guard lk(m_mtx);
 				RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
-				m_connectOutcomeRecorded = false;
-				m_connectAttemptStartMs = MonotonicNowMs();
-				m_directConnectSucceededMask = 0u;
 				const float liveRtt = SampleLivePeerRttMsLocked();
 				const float liveJitter = SampleLivePeerJitterMsLocked();
 				const float finalRtt = (liveRtt > 0.0f && std::isfinite(liveRtt)) ? liveRtt : m_lastMeasuredPeerRttMs;
@@ -1412,7 +1551,19 @@ namespace ForGloryOnline::CoreBackend
 		uint8_t WiiuNetCoreTransport::ActiveSlotMask() const { return m_activeSlotMask; }
 		bool WiiuNetCoreTransport::IsGCMode() const { return m_cfg.gcMode; }
 		uint8_t WiiuNetCoreTransport::GcSlotMask() const { return m_gcSlotMask; }
-		uint32_t WiiuNetCoreTransport::GcLocalPort() const { return m_gcLocalPort; }
+		uint32_t WiiuNetCoreTransport::GcLocalPort() const
+		{
+			const int envPort = m_envGcPortOverride.load(std::memory_order_acquire);
+			if (envPort >= 0)
+				return static_cast<uint32_t>(std::min<int>(envPort, static_cast<int>(kMaxLocalGcPortIndex)));
+			if (const LocalGcPortResolverFn fn = m_localGcPortResolver.load(std::memory_order_acquire))
+			{
+				const uint32_t resolved = fn() & kMaxLocalGcPortIndex;
+				m_gcLocalPort.store(resolved, std::memory_order_release);
+				return resolved;
+			}
+			return m_gcLocalPort.load(std::memory_order_acquire) & kMaxLocalGcPortIndex;
+		}
 
 		int WiiuNetCoreTransport::InputDelay() const
 		{
@@ -1445,6 +1596,14 @@ namespace ForGloryOnline::CoreBackend
 			// If an async pre-match connect is already in flight, wait for it to finish cleanly
 			// so we reuse the live connected adapter with zero double-bind.
 			JoinAsyncConnectThread();
+			{
+				const int envGcPort = ReadEnvLocalGcPortOverride();
+				m_envGcPortOverride.store(envGcPort, std::memory_order_release);
+				if (envGcPort >= 0)
+					m_gcLocalPort.store(static_cast<uint32_t>(envGcPort), std::memory_order_release);
+				else if (const LocalGcPortResolverFn fn = m_localGcPortResolver.load(std::memory_order_acquire))
+					m_gcLocalPort.store(fn() & kMaxLocalGcPortIndex, std::memory_order_release);
+			}
 			m_asyncConnectState.store(Rollback::PreMatchConnectState::Idle, std::memory_order_release);
 			m_savedFrame0 = false;
 			m_summaryLoggedForMatch.store(false, std::memory_order_release);
@@ -1528,9 +1687,6 @@ namespace ForGloryOnline::CoreBackend
 			{
 				std::lock_guard lk(m_mtx);
 				RecordDirectConnectOutcomesLocked(/*allowFailureOnElapsed=*/false);
-				m_connectOutcomeRecorded = false;
-				m_connectAttemptStartMs = MonotonicNowMs();
-				m_directConnectSucceededMask = 0u;
 				const float liveRtt = SampleLivePeerRttMsLocked();
 				const float liveJitter = SampleLivePeerJitterMsLocked();
 				const bool linkHealthyNow = !m_adapter.IsDisconnected() && !m_adapter.Desync().detected;
@@ -1563,7 +1719,7 @@ namespace ForGloryOnline::CoreBackend
 							m_cfg.localDelay = nextDelay;
 					}
 				}
-				const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+				const int peerSlot = PickWorstRoutePeerSlot(m_adapter, m_cfg);
 				const auto curRoute = m_adapter.PeerRoute(peerSlot);
 				if (m_adapter.RelayActive())
 				{
@@ -1634,7 +1790,7 @@ namespace ForGloryOnline::CoreBackend
 			// bypasses RollbackNet::PollNetwork().
 			if (m_adapter.IsConnected())
 			{
-				const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+				const int peerSlot = PickWorstRoutePeerSlot(m_adapter, m_cfg);
 				const auto curRoute = m_adapter.PeerRoute(peerSlot);
 				if (curRoute != wiiunet::RelayRouteKind::kUnconnected &&
 				    curRoute != g_routeLogTracker.LastLoggedRoute())
@@ -1779,7 +1935,7 @@ namespace ForGloryOnline::CoreBackend
 			m.avgPingMs = ResolveLiveDisplayPingMs(rtt, m.connected, hasRemoteTraffic);
 			const float jit = SampleLivePeerJitterMsLocked();
 			m.jitterMs = (jit > 0.0f && std::isfinite(jit)) ? jit : m_lastMeasuredPeerJitterMs;
-			const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+			const int peerSlot = PickWorstRoutePeerSlot(m_adapter, m_cfg);
 			const auto liveRouteKind = m_adapter.RelayActive()
 				? m_adapter.PeerRoute(peerSlot)
 				: wiiunet::RelayRouteKind::kUnconnected;
@@ -1842,7 +1998,7 @@ namespace ForGloryOnline::CoreBackend
 			if (m_summaryLoggedForMatch.exchange(true, std::memory_order_acq_rel))
 				return;
 			const auto sess = m_adapter.SessionStats();
-			const int peerSlot = PickPrimaryRemoteSlot(m_cfg);
+			const int peerSlot = PickWorstRoutePeerSlot(m_adapter, m_cfg);
 			const auto route = m_adapter.PeerRoute(peerSlot);
 			const char* routeName = m_lastLiveRouteForSummary.empty() ? "direct-udp" : m_lastLiveRouteForSummary.c_str();
 			if (m_adapter.RelayActive())
@@ -1919,6 +2075,13 @@ namespace ForGloryOnline::CoreBackend
 		size_t WiiuNetCoreTransport::FlushMatchEndInputTail(uint32_t tailFrames) noexcept
 		{
 			return m_adapter.FlushMatchEndInputTail(tailFrames);
+		}
+
+		bool WiiuNetCoreTransport::CaptureSlowPeerTelemetry(Rollback::WiiuNetSlowPeerTelemetry& out) const noexcept
+		{
+			std::lock_guard lk(m_mtx);
+			out = m_adapter.SlowPeerTelemetry();
+			return out.connected;
 		}
 
 		bool WiiuNetCoreTransport::CaptureDesyncSnapshot(int32_t targetFrame, TransportDesyncSnapshot& out) const noexcept
@@ -2073,7 +2236,9 @@ namespace ForGloryOnline::CoreBackend
 		PeerLinkQualityEstimate WiiuNetCoreTransport::ObservePeerProbeLocked(float probeRttMs, float probeJitterMs) noexcept
 		{
 			PeerLinkQualityEstimate worst{};
+			float worstScore = -1.0f;
 			bool matchedAny = false;
+			bool sampledAnyPerSlot = false;
 			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 			{
 				if (s == m_cfg.localSlot)
@@ -2081,18 +2246,55 @@ namespace ForGloryOnline::CoreBackend
 				const std::string& key = m_remotePeerKeys[static_cast<size_t>(s)];
 				if (key.empty())
 					continue;
-				if (m_peerQualityCacheByKey.size() >= 64u && m_peerQualityCacheByKey.find(key) == m_peerQualityCacheByKey.end())
-					m_peerQualityCacheByKey.erase(m_peerQualityCacheByKey.begin());
-				const auto est = m_peerQualityCacheByKey[key].ObserveProbe(probeRttMs, probeJitterMs);
-				worst.effectiveRttMs = std::max(worst.effectiveRttMs, est.effectiveRttMs);
-				worst.effectiveJitterMs = std::max(worst.effectiveJitterMs, est.effectiveJitterMs);
-				worst.retainedJitterMs = std::max(worst.retainedJitterMs, est.retainedJitterMs);
-				matchedAny = true;
+				// In 3P/4P+, update each remote peer's quality cache strictly with its own measured
+				// RTT/jitter; never write another peer's worse scalar into an unmeasured peer's cache.
+				PeerLinkQualityEstimate est{};
+				if (m_cfg.numPlayers >= 3)
+				{
+					float perRtt = 0.0f;
+					float perJit = 0.0f;
+					if (m_adapter.SampleVerifiedPeerRttAndJitterForSlot(s, perRtt, perJit))
+					{
+						if (m_peerQualityCacheByKey.size() >= 64u && m_peerQualityCacheByKey.find(key) == m_peerQualityCacheByKey.end())
+							m_peerQualityCacheByKey.erase(m_peerQualityCacheByKey.begin());
+						est = m_peerQualityCacheByKey[key].ObserveProbe(perRtt, perJit);
+						sampledAnyPerSlot = true;
+					}
+					else
+					{
+						const auto it = m_peerQualityCacheByKey.find(key);
+						if (it == m_peerQualityCacheByKey.end())
+							continue;
+						est = it->second.ResolveEffective(0.0f, 0.0f);
+					}
+				}
+				else
+				{
+					if (m_peerQualityCacheByKey.size() >= 64u && m_peerQualityCacheByKey.find(key) == m_peerQualityCacheByKey.end())
+						m_peerQualityCacheByKey.erase(m_peerQualityCacheByKey.begin());
+					est = m_peerQualityCacheByKey[key].ObserveProbe(probeRttMs, probeJitterMs);
+					sampledAnyPerSlot = true;
+				}
+				const float score = est.effectiveRttMs + 2.0f * est.effectiveJitterMs;
+				if (!matchedAny || score > worstScore)
+				{
+					worstScore = score;
+					worst = est;
+					matchedAny = true;
+				}
 			}
 			if (!matchedAny)
 			{
 				PeerLinkQualityState tmp{};
 				return tmp.ObserveProbe(probeRttMs, probeJitterMs);
+			}
+			if (m_cfg.numPlayers >= 3 && !sampledAnyPerSlot && probeRttMs > 0.0f && std::isfinite(probeRttMs))
+			{
+				PeerLinkQualityState tmp{};
+				const auto scalarEst = tmp.ObserveProbe(probeRttMs, probeJitterMs);
+				const float scalarScore = scalarEst.effectiveRttMs + 2.0f * scalarEst.effectiveJitterMs;
+				if (scalarScore > worstScore)
+					worst = scalarEst;
 			}
 			return worst;
 		}
@@ -2100,7 +2302,9 @@ namespace ForGloryOnline::CoreBackend
 		PeerLinkQualityEstimate WiiuNetCoreTransport::ResolvePeerQualityLocked(float liveRttMs, float liveJitterMs) const noexcept
 		{
 			PeerLinkQualityEstimate worst{};
+			float worstScore = -1.0f;
 			bool matchedAny = false;
+			bool sampledAnyPerSlot = false;
 			for (int s = 0; s < m_cfg.numPlayers && s < wiiunet::kMaxPlayers; ++s)
 			{
 				if (s == m_cfg.localSlot)
@@ -2108,17 +2312,45 @@ namespace ForGloryOnline::CoreBackend
 				const std::string& key = m_remotePeerKeys[static_cast<size_t>(s)];
 				if (key.empty())
 					continue;
+				float slotRtt = liveRttMs;
+				float slotJit = liveJitterMs;
+				if (m_cfg.numPlayers >= 3)
+				{
+					float perRtt = 0.0f;
+					float perJit = 0.0f;
+					if (m_adapter.SampleVerifiedPeerRttAndJitterForSlot(s, perRtt, perJit))
+					{
+						slotRtt = perRtt;
+						slotJit = perJit;
+						sampledAnyPerSlot = true;
+					}
+					else
+					{
+						slotRtt = 0.0f;
+						slotJit = 0.0f;
+					}
+				}
 				const auto it = m_peerQualityCacheByKey.find(key);
 				const PeerLinkQualityEstimate est = (it != m_peerQualityCacheByKey.end())
-					? it->second.ResolveEffective(liveRttMs, liveJitterMs)
-					: PeerLinkQualityState{}.ResolveEffective(liveRttMs, liveJitterMs);
-				worst.effectiveRttMs = std::max(worst.effectiveRttMs, est.effectiveRttMs);
-				worst.effectiveJitterMs = std::max(worst.effectiveJitterMs, est.effectiveJitterMs);
-				worst.retainedJitterMs = std::max(worst.retainedJitterMs, est.retainedJitterMs);
-				matchedAny = true;
+					? it->second.ResolveEffective(slotRtt, slotJit)
+					: PeerLinkQualityState{}.ResolveEffective(slotRtt, slotJit);
+				const float score = est.effectiveRttMs + 2.0f * est.effectiveJitterMs;
+				if (!matchedAny || score > worstScore)
+				{
+					worstScore = score;
+					worst = est;
+					matchedAny = true;
+				}
 			}
 			if (!matchedAny)
 				return PeerLinkQualityState{}.ResolveEffective(liveRttMs, liveJitterMs);
+			if (m_cfg.numPlayers >= 3 && !sampledAnyPerSlot && liveRttMs > 0.0f && std::isfinite(liveRttMs))
+			{
+				const auto scalarEst = PeerLinkQualityState{}.ResolveEffective(liveRttMs, liveJitterMs);
+				const float scalarScore = scalarEst.effectiveRttMs + 2.0f * scalarEst.effectiveJitterMs;
+				if (scalarScore > worstScore)
+					worst = scalarEst;
+			}
 			return worst;
 		}
 
@@ -2130,7 +2362,7 @@ namespace ForGloryOnline::CoreBackend
 			const float safeRtt = PeerLinkQualityState::SanitizeRtt(rttMs);
 			const float safeEndJit = PeerLinkQualityState::SanitizeJitter(endJitterMs);
 			const float safeSteadyJit = PeerLinkQualityState::SanitizeJitter(m_matchSteadyJitterMs);
-			if (!(safeRtt > 0.0f) && !(safeEndJit > 0.0f) && !(safeSteadyJit > 0.0f))
+			if (m_cfg.numPlayers <= 2 && !(safeRtt > 0.0f) && !(safeEndJit > 0.0f) && !(safeSteadyJit > 0.0f))
 				return;
 			const int32_t framesSimulated = std::max<int32_t>(
 				m_adapter.CurrentFrame(),
@@ -2144,10 +2376,25 @@ namespace ForGloryOnline::CoreBackend
 				const std::string& key = m_remotePeerKeys[static_cast<size_t>(s)];
 				if (key.empty())
 					continue;
+				float peerRtt = safeRtt;
+				float peerEndJit = safeEndJit;
+				float peerSteadyJit = safeSteadyJit;
+				if (m_cfg.numPlayers >= 3)
+				{
+					float perRtt = 0.0f;
+					float perJit = 0.0f;
+					if (!m_adapter.SampleVerifiedPeerRttAndJitterForSlot(s, perRtt, perJit))
+						continue; // Never write another peer's RTT/jitter into an unmeasured peer's cache.
+					peerRtt = PeerLinkQualityState::SanitizeRtt(perRtt);
+					peerEndJit = PeerLinkQualityState::SanitizeJitter(perJit);
+					peerSteadyJit = peerEndJit;
+					if (!(peerRtt > 0.0f) && !(peerEndJit > 0.0f))
+						continue;
+				}
 				if (m_peerQualityCacheByKey.size() >= 64u && m_peerQualityCacheByKey.find(key) == m_peerQualityCacheByKey.end())
 					m_peerQualityCacheByKey.erase(m_peerQualityCacheByKey.begin());
 				(void)m_peerQualityCacheByKey[key].ObserveCompletedMatch(
-					safeRtt, safeEndJit, safeSteadyJit, framesSimulated, peerDisconnected, desyncCount);
+					peerRtt, peerEndJit, peerSteadyJit, framesSimulated, peerDisconnected, desyncCount);
 			}
 		}
 
@@ -2354,5 +2601,10 @@ namespace ForGloryOnline::CoreBackend
 	bool CaptureTransportDesyncSnapshot(int32_t targetFrame, TransportDesyncSnapshot& out) noexcept
 	{
 		return Detail::g_transport.CaptureDesyncSnapshot(targetFrame, out);
+	}
+
+	bool CaptureSlowPeerTelemetry(Rollback::WiiuNetSlowPeerTelemetry& out) noexcept
+	{
+		return Detail::g_transport.CaptureSlowPeerTelemetry(out);
 	}
 } // namespace ForGloryOnline::CoreBackend

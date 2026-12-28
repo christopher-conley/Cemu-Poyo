@@ -517,6 +517,11 @@ namespace
 		// 1-leg RTT from each slot to the relay (so 2-leg relayed RTT = legRttMs[0] + legRttMs[1],
 		// and each one-way hop takes legRttMs[slot] / 2).
 		std::array<uint32_t, 2> legRttMs{ 178u, 178u };
+		// Optional 4-slot 1-leg RTT overrides (when non-zero, used for slots 0..3 in 3P/4P tests).
+		std::array<uint32_t, 4> slotLegRttMs{ 0u, 0u, 0u, 0u };
+		// Optional deterministic alternating extra delay (ms) added to every other S4NT kPong
+		// relayed packet so pre-Frame-0 jitter tests are 100% deterministic.
+		uint32_t alternatingPongExtraMs = 0u;
 		uint32_t jitterMs = 0u;
 		uint32_t lossPct = 0u;
 		uint64_t rngSeed = 0xC0FFEE1234567890ull;
@@ -579,11 +584,18 @@ namespace
 		void Run()
 		{
 			std::priority_queue<QueuedDatagram, std::vector<QueuedDatagram>, std::greater<QueuedDatagram>> pq;
-			std::array<sockaddr_in, 2> slotAddrs{};
-			std::array<bool, 2> slotKnown{ false, false };
+			std::array<sockaddr_in, 4> slotAddrs{};
+			std::array<bool, 4> slotKnown{ false, false, false, false };
 			uint64_t rng = rngSeed;
 			uint64_t seq = 0u;
+			std::array<uint64_t, 4> pongParityByDst{};
 			uint8_t rx[1500]{};
+
+			auto legForSlot = [&](uint8_t s) -> uint32_t {
+				if (s < 4u && slotLegRttMs[s] > 0u)
+					return slotLegRttMs[s];
+				return (s < 2u) ? legRttMs[s] : legRttMs[1];
+			};
 
 			auto enqueue = [&](const sockaddr_in& to, const uint8_t* bytes, size_t len, uint32_t delayMs) {
 				if (lossPct > 0u && (SplitMix64(rng) % 100u) < lossPct)
@@ -623,7 +635,7 @@ namespace
 					if (!wiiunet::decode_relay_packet(rx, static_cast<size_t>(n), pkt))
 						continue;
 
-					if (pkt.type == wiiunet::RelayMsgType::kRelayRegister && pkt.slot < 2u)
+					if (pkt.type == wiiunet::RelayMsgType::kRelayRegister && pkt.slot < 4u)
 					{
 						slotAddrs[pkt.slot] = from;
 						slotKnown[pkt.slot] = true;
@@ -640,7 +652,7 @@ namespace
 						{
 							// Register ACK travels 1-leg RTT (never dropped so test setup is deterministic).
 							QueuedDatagram qd{};
-							qd.deliverAtUs = NowUs() + static_cast<uint64_t>(legRttMs[pkt.slot]) * 1000ull;
+							qd.deliverAtUs = NowUs() + static_cast<uint64_t>(legForSlot(pkt.slot)) * 1000ull;
 							qd.seq = ++seq;
 							qd.to = from;
 							qd.data = std::move(out);
@@ -650,12 +662,12 @@ namespace
 					else if (pkt.type == wiiunet::RelayMsgType::kProbePing && answerProbePing)
 					{
 						// Determine which slot sent this probe to apply exact 1-leg RTT.
-						uint32_t legMs = legRttMs[0];
-						for (int s = 0; s < 2; ++s)
+						uint32_t legMs = legForSlot(0u);
+						for (uint8_t s = 0u; s < 4u; ++s)
 						{
 							if (slotKnown[s] && slotAddrs[s].sin_port == from.sin_port)
 							{
-								legMs = legRttMs[s];
+								legMs = legForSlot(s);
 								break;
 							}
 						}
@@ -675,18 +687,38 @@ namespace
 							++probePongsSent;
 						}
 					}
-					else if (pkt.type == wiiunet::RelayMsgType::kRelayData && pkt.slot < 2u)
+					else if (pkt.type == wiiunet::RelayMsgType::kRelayData && pkt.slot < 4u)
 					{
 						slotAddrs[pkt.slot] = from;
 						slotKnown[pkt.slot] = true;
-						const uint8_t dst = (pkt.dst_slot < 2u) ? pkt.dst_slot : static_cast<uint8_t>(1u - pkt.slot);
-						if (slotKnown[dst])
-						{
-							// One-way relay transit = half of src 1-leg RTT + half of dst 1-leg RTT.
-							// Full A -> Relay -> B -> Relay -> A RTT = legRttMs[0] + legRttMs[1].
-							const uint32_t oneWayMs = (legRttMs[pkt.slot] + legRttMs[dst]) / 2u;
-							enqueue(slotAddrs[dst], rx, static_cast<size_t>(n), oneWayMs);
+						const bool isS4ntPong =
+							(pkt.payload.size() >= 16u &&
+							 pkt.payload[0] == 'S' && pkt.payload[1] == '4' &&
+							 pkt.payload[2] == 'N' && pkt.payload[3] == 'T' &&
+							 pkt.payload[5] == static_cast<uint8_t>(wiiunet::PacketType::kPong));
+						auto forwardTo = [&](uint8_t dst) {
+							if (dst >= 4u || dst == pkt.slot || !slotKnown[dst])
+								return;
+							const uint32_t extraPongMs =
+								(alternatingPongExtraMs > 0u && isS4ntPong && ((pongParityByDst[dst]++ & 1u) != 0u))
+									? alternatingPongExtraMs
+									: 0u;
+							const uint32_t oneWayMs = (legForSlot(pkt.slot) + legForSlot(dst)) / 2u;
+							enqueue(slotAddrs[dst], rx, static_cast<size_t>(n), oneWayMs + extraPongMs);
 							++relayedPackets;
+						};
+						if (pkt.dst_slot == wiiunet::kRelayBroadcastSlot)
+						{
+							for (uint8_t dst = 0u; dst < 4u; ++dst)
+								forwardTo(dst);
+						}
+						else if (pkt.dst_slot < 4u)
+						{
+							forwardTo(pkt.dst_slot);
+						}
+						else
+						{
+							forwardTo(static_cast<uint8_t>(1u - (pkt.slot & 1u)));
 						}
 					}
 				}
@@ -2448,6 +2480,532 @@ namespace
 
 		std::printf("[%s] %s\n", scope.Passed() ? "PASS" : "FAIL", scope.name);
 	}
+
+	// =========================================================================
+	// INDIVIDUAL TEST 7: #231/#232 Pre-Frame-0 Jitter (no jitter=0.0ms), Own-Late
+	// Schedule Math, and 3P Mixed-Route (direct-v4 + relay) Worst-Peer Delay & Telemetry
+	// =========================================================================
+	void TestFix7_PreMatchJitterAnd3PWorstPeerRouteAndOwnLate()
+	{
+		TestScope scope("Fix 7: #231/#232 pre-Frame-0 jitter (75ms/16ms->3f) + 3P worst-peer route/delay + own-late math");
+
+		// 7a. Pure IsLocalFrameOwnLateUs schedule checks (LATE_MS = 2.0ms, excluding rollbacks/stalls/catchup).
+		{
+			constexpr uint64_t kBase = 16683ull;
+			constexpr uint64_t kT0 = 1'000'000ull;
+			// Slow 49 FPS (20.4ms frame) -> late = true!
+			SIM_CHECK(Rollback::IsLocalFrameOwnLateUs(kT0 + 20'408ull, kT0, kBase, kBase, false));
+			// Healthy 60 FPS (4ms and 16ms work) -> late = false!
+			SIM_CHECK(!Rollback::IsLocalFrameOwnLateUs(kT0 + 4'000ull, kT0, kBase, kBase, false));
+			SIM_CHECK(!Rollback::IsLocalFrameOwnLateUs(kT0 + 16'000ull, kT0, kBase, kBase, false));
+			// Healthy 60 FPS during catchup speedup (prevPeriod=15.18ms < baseUs) with 16ms frame -> late = false!
+			SIM_CHECK(!Rollback::IsLocalFrameOwnLateUs(kT0 + 16'000ull, kT0, 15'183ull, kBase, false));
+			// Preceded by rollback or network stall -> NEVER blames local PC!
+			SIM_CHECK(!Rollback::IsLocalFrameOwnLateUs(kT0 + 25'000ull, kT0, kBase, kBase, true));
+			// Following a 49 FPS slow peer (prevPeriod=20.4ms) on healthy PC (4ms render) -> late = false!
+			SIM_CHECK(!Rollback::IsLocalFrameOwnLateUs(kT0 + 4'000ull, kT0, 20'408ull, kBase, false));
+			// Hostile zero inputs -> safe false.
+			SIM_CHECK(!Rollback::IsLocalFrameOwnLateUs(kT0 + 25'000ull, 0ull, kBase, kBase, false));
+			// ActiveSlowPaceRate defaults cleanly to 1.0 when idle.
+			SIM_CHECK(Rollback::WiiuNetAdapter::ActiveSlowPaceRate() == 1.0);
+			REACHED("fix7_own_late_schedule_math");
+		}
+
+		// 7b. Live 2P socket pre-Frame-0 jitter test: 76ms base RTT + 16ms alternating jitter
+		//     MUST measure real non-zero jitter (>= 8ms) pre-Frame-0 and resolve delay=3f (NOT 2f / jitter=0.0ms!).
+		{
+			SimulatedWanRelay relay;
+			relay.legRttMs = { 38u, 38u }; // 76ms base 2-leg RTT
+			relay.alternatingPongExtraMs = 16u; // alternates 76ms / 92ms -> real jitter ~16ms, eff > 100ms -> 3f!
+			relay.answerProbePing = true;
+			SIM_CHECK(relay.Start());
+
+			std::mutex logMtx;
+			std::vector<std::string> logs;
+			BrawlOnlineCore::HostCallbacks cb{};
+			cb.onScreenMessage = [&](const std::string& text, uint32_t, uint32_t) {
+				std::lock_guard lk(logMtx);
+				logs.push_back(text);
+			};
+
+			const auto tmpDir = std::filesystem::temp_directory_path() / "cemu_nat_punch_sim_fix7b";
+			std::error_code ec;
+			std::filesystem::remove_all(tmpDir, ec);
+			std::filesystem::create_directories(tmpDir, ec);
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, "https://4glory.gg", cb);
+			ForGloryOnline::DelayPolicyConfig dp{};
+			dp.mode = ForGloryOnline::DelayMode::Auto;
+			dp.profile = ForGloryOnline::AutoDelayProfile::Normal;
+			ForGloryOnline::CoreBackend::ConfigureDelayPolicy(dp);
+
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "231002";
+			ho.localSlot = 0;
+			ho.isHost = true;
+			ho.relayHost = "127.0.0.1";
+			ho.relayPort = relay.port;
+			ho.relayToken = 0x1111222233334444ull;
+			ho.connectToken = 0x5555666677778888ull;
+			ho.relayOnly = true;
+			BrawlOnlineCore::MatchedPlayer p0{};
+			p0.slot = 0; p0.isLocal = true; p0.displayName = "skier"; p0.connectCode = "SKI#944";
+			BrawlOnlineCore::MatchedPlayer p1{};
+			p1.slot = 1; p1.isLocal = false; p1.displayName = "Vellvet"; p1.connectCode = "VELL#313";
+			ho.players = { p0, p1 };
+
+			std::string cfgErr;
+			SIM_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, 0x03u, &cfgErr));
+
+			Rollback::WiiuNetConfig rcfg{};
+			rcfg.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+			rcfg.sessionId = 231002u;
+			rcfg.contentManifestHash = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+			rcfg.localSlot = 1;
+			rcfg.numPlayers = 2;
+			rcfg.bindHost = "127.0.0.1";
+			rcfg.relayHost = "127.0.0.1";
+			rcfg.relayPort = relay.port;
+			rcfg.relayToken = ho.relayToken;
+			rcfg.connectToken = ho.connectToken;
+			rcfg.relayOnly = true;
+			rcfg.handshakeTimeoutMs = 8000u;
+
+			Rollback::WiiuNetAdapter peer1;
+			std::string err1;
+			std::atomic<bool> ok1{ false };
+			std::atomic<bool> stopPump{ false };
+			std::thread t1([&] {
+				const bool started = peer1.Start(rcfg, err1);
+				ok1.store(started, std::memory_order_release);
+				while (started && !stopPump.load(std::memory_order_acquire))
+				{
+					peer1.PollNetwork(NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+			});
+
+			const bool ok0 = ForGloryOnline::CoreBackend::ConnectHandoverPreMatch(8000u);
+			const int resolvedDelay = ForGloryOnline::CoreBackend::Detail::g_transport.InputDelay();
+			const float liveJit = ForGloryOnline::CoreBackend::Detail::g_transport.BuildNetHudMetrics().jitterMs;
+
+			stopPump.store(true, std::memory_order_release);
+			t1.join();
+
+			SIM_CHECK(ok0);
+			SIM_CHECK(ok1.load());
+			// 76ms base + 16ms jitter -> eff > 100ms MUST resolve delay=3f pre-Frame-0 (NEVER jitter=0.0ms -> 2f!).
+			SIM_CHECK(liveJit >= 8.0f);
+			SIM_CHECK(resolvedDelay == 3);
+
+			bool sawNonZeroJitterLog = false;
+			{
+				std::lock_guard lk(logMtx);
+				for (const auto& l : logs)
+				{
+					if (l.find("Auto input delay resolved pre-Frame-0: delay=3f") != std::string::npos &&
+					    l.find("jitter=0.0ms") == std::string::npos)
+					{
+						sawNonZeroJitterLog = true;
+					}
+				}
+			}
+			SIM_CHECK(sawNonZeroJitterLog);
+
+			peer1.Shutdown();
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+			ForGloryOnline::CoreBackend::Shutdown();
+			relay.Stop();
+			std::filesystem::remove_all(tmpDir, ec);
+			REACHED("fix7_prematch_nonzero_jitter_delay3");
+		}
+
+		// 7c. Live 3P mixed-route (P1 direct-v4 ~2ms, P2 relay ~130ms):
+		//     MUST measure ALL peers, lock Auto Delay from worst peer (P2 -> 3f), and report
+		//     route=relay + peers=P1:direct-v4/...,P2:relay/... with ZERO raw IP leakage!
+		{
+			SimulatedWanRelay relay;
+			relay.slotLegRttMs = { 65u, 65u, 65u, 65u }; // 2-leg relay RTT = 130ms (> 100ms -> 3f!)
+			relay.answerProbePing = true;
+			SIM_CHECK(relay.Start());
+
+			std::mutex logMtx;
+			std::vector<std::string> logs;
+			BrawlOnlineCore::HostCallbacks cb{};
+			cb.onScreenMessage = [&](const std::string& text, uint32_t, uint32_t) {
+				std::lock_guard lk(logMtx);
+				logs.push_back(text);
+			};
+
+			const auto tmpDir = std::filesystem::temp_directory_path() / "cemu_nat_punch_sim_fix7c";
+			std::error_code ec;
+			std::filesystem::remove_all(tmpDir, ec);
+			std::filesystem::create_directories(tmpDir, ec);
+
+			ForGloryOnline::CoreBackend::SetActive(true);
+			ForGloryOnline::CoreBackend::Init(tmpDir.string(), "127.0.0.1", 43113u, "https://4glory.gg", cb);
+			ForGloryOnline::DelayPolicyConfig dp{};
+			dp.mode = ForGloryOnline::DelayMode::Auto;
+			dp.profile = ForGloryOnline::AutoDelayProfile::Normal;
+			ForGloryOnline::CoreBackend::ConfigureDelayPolicy(dp);
+
+			// Reserve a loopback port for P0 and P1 so P0<->P1 punches direct-v4 while P2 stays on relay.
+			auto pickFreePort = []() -> uint16_t {
+				wiiunet::udp::ensure_wsa();
+				wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				if (s == wiiunet::udp::kBadSock) return 0u;
+				sockaddr_in a{};
+				a.sin_family = AF_INET;
+				a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				a.sin_port = 0;
+				uint16_t p = 0u;
+				if (::bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
+				{
+					wiiunet::udp::SockLen al = sizeof(a);
+					if (::getsockname(s, reinterpret_cast<sockaddr*>(&a), &al) == 0)
+						p = ntohs(a.sin_port);
+				}
+				wiiunet::udp::close_sock(s);
+				return p;
+			};
+			const uint16_t p0Port = pickFreePort();
+			const uint16_t p1Port = pickFreePort();
+			SIM_CHECK(p0Port != 0u && p1Port != 0u);
+
+			BrawlOnlineCore::MatchHandover ho{};
+			ho.matchId = "231003";
+			ho.localSlot = 0;
+			ho.localPort = p0Port;
+			ho.isHost = true;
+			ho.relayHost = "127.0.0.1";
+			ho.relayPort = relay.port;
+			ho.relayToken = 0xAAAA555511112222ull;
+			ho.connectToken = 0xBBBB666633334444ull;
+			ho.relayOnly = false;
+			BrawlOnlineCore::MatchedPlayer mp0{};
+			mp0.slot = 0; mp0.isLocal = true; mp0.displayName = "P0"; mp0.connectCode = "P0#001";
+			mp0.endpointIp = "127.0.0.1"; mp0.endpointPort = p0Port;
+			BrawlOnlineCore::MatchedPlayer mp1{};
+			mp1.slot = 1; mp1.isLocal = false; mp1.displayName = "P1"; mp1.connectCode = "P1#002";
+			mp1.endpointIp = "127.0.0.1"; mp1.endpointPort = p1Port; // Direct-v4 fast peer (~1-5ms)!
+			BrawlOnlineCore::MatchedPlayer mp2{};
+			mp2.slot = 2; mp2.isLocal = false; mp2.displayName = "P2"; mp2.connectCode = "P2#003";
+			// No direct endpoint for P2 -> immediate regional relay (~130ms)!
+			ho.players = { mp0, mp1, mp2 };
+
+			std::string cfgErr;
+			SIM_CHECK(ForGloryOnline::CoreBackend::ConfigureWiiuNetHandover(ho, 0x07u, &cfgErr));
+
+			auto makePeerCfg = [&](int slot, uint16_t listenPort, bool relayOnly) {
+				Rollback::WiiuNetConfig c{};
+				c.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				c.sessionId = 231003u;
+				c.contentManifestHash = smash4_online::kCanonicalVanillaUsaV304DlcManifestSha256;
+				c.localSlot = slot;
+				c.numPlayers = 3;
+				c.listenPort = listenPort;
+				c.bindHost = "127.0.0.1";
+				c.relayHost = "127.0.0.1";
+				c.relayPort = relay.port;
+				c.relayToken = ho.relayToken;
+				c.connectToken = ho.connectToken;
+				c.relayOnly = relayOnly;
+				c.handshakeTimeoutMs = 8000u;
+				if (!relayOnly && slot == 1)
+				{
+					c.mmObservedIpv4Be = htonl(INADDR_LOOPBACK);
+					c.mmObservedPort = p1Port;
+					c.peerConnectTokens[0] = wiiunet::derive_peer_connect_token(
+						c.sessionId, c.connectToken,
+						1u, htonl(INADDR_LOOPBACK), p1Port,
+						0u, htonl(INADDR_LOOPBACK), p0Port);
+					wiiunet::RelayPeerTarget t0{};
+					t0.slot = 0;
+					t0.external_host = "127.0.0.1";
+					t0.external_port = p0Port;
+					c.relayPeerTargets.push_back(t0);
+				}
+				return c;
+			};
+
+			Rollback::WiiuNetAdapter peer1;
+			Rollback::WiiuNetAdapter peer2;
+			std::string err1, err2;
+			std::atomic<bool> ok1{ false }, ok2{ false };
+			std::atomic<bool> stopPump{ false };
+			std::thread t1([&] {
+				const bool started = peer1.Start(makePeerCfg(1, p1Port, false), err1);
+				ok1.store(started, std::memory_order_release);
+				while (started && !stopPump.load(std::memory_order_acquire))
+				{
+					peer1.PollNetwork(NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+			});
+			std::thread t2([&] {
+				const bool started = peer2.Start(makePeerCfg(2, 0u, true), err2);
+				ok2.store(started, std::memory_order_release);
+				while (started && !stopPump.load(std::memory_order_acquire))
+				{
+					peer2.PollNetwork(NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+			});
+
+			const bool ok0 = ForGloryOnline::CoreBackend::ConnectHandoverPreMatch(8000u);
+			const int resolvedDelay = ForGloryOnline::CoreBackend::Detail::g_transport.InputDelay();
+			const auto hud = ForGloryOnline::CoreBackend::Detail::g_transport.BuildNetHudMetrics();
+
+			stopPump.store(true, std::memory_order_release);
+			t1.join();
+			t2.join();
+
+			SIM_CHECK(ok0);
+			SIM_CHECK(ok1.load());
+			SIM_CHECK(ok2.load());
+			// Worst peer is P2 (~130ms relayed) -> Auto Delay MUST be >= 3f (never fooled by P1's ~2ms direct leg!).
+			SIM_CHECK(resolvedDelay >= 3);
+			// HUD MUST honestly report worst route = "relay" when any active peer is relayed!
+			SIM_CHECK(hud.route == "relay");
+
+			bool saw3PRouteLog = false;
+			bool leakedIp = false;
+			{
+				std::lock_guard lk(logMtx);
+				for (const auto& l : logs)
+				{
+					if (l.find("[4GloryNet] route=relay") != std::string::npos &&
+					    l.find("peers=P1:direct-v4/") != std::string::npos &&
+					    l.find("P2:relay/") != std::string::npos)
+					{
+						saw3PRouteLog = true;
+						if (LineContainsRawIp(l))
+							leakedIp = true;
+					}
+				}
+			}
+			SIM_CHECK(saw3PRouteLog);
+			SIM_CHECK(!leakedIp);
+
+			peer1.Shutdown();
+			peer2.Shutdown();
+			ForGloryOnline::CoreBackend::DisconnectWiiuNetHandover();
+			ForGloryOnline::CoreBackend::Shutdown();
+			relay.Stop();
+			std::filesystem::remove_all(tmpDir, ec);
+			REACHED("fix7_3p_mixed_route_worst_peer_delay");
+		}
+
+		std::printf("[%s] %s\n", scope.Passed() ? "PASS" : "FAIL", scope.name);
+	}
+
+	// =========================================================================
+	// FIX 8: WiiuNetAdapter InputSuggest targetFrame (+ local_delay),
+	//        isFollowUp flag hygiene, and GenericEarlySendDamper wiring
+	// =========================================================================
+	void TestFix8_EarlyInputTargetFrameDelayAndDamper()
+	{
+		TestScope scope("Fix 8: WiiuNetAdapter early-input targetFrame (+ local_delay), flags & damper");
+
+		// 8a. Pure target-frame and flags helpers (delay = 0, 1, 2, 3 + hostile bounds).
+		{
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(0, 0) == 0);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(0, 1) == 1);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(0, 2) == 2);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(0, 3) == 3);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(42, 0) == 42);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(42, 1) == 43);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(42, 2) == 44);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(42, 3) == 45);
+			// Hostile negative / out-of-range / overflow inputs stay bounded and deterministic.
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(-10, 2) == 2);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(10, -5) == 10);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(10, 999) == 10 + wiiunet::kMaxLocalDelay);
+			SIM_CHECK(Rollback::ComputeEarlyInputTargetFrame(std::numeric_limits<int32_t>::max(), 3) ==
+			          std::numeric_limits<int32_t>::max());
+
+			// First edge MUST carry 0 (never kInputFlagConnected); follow-up carries kEarlyFlagFollowUp.
+			SIM_CHECK(Rollback::ComputeEarlyInputFlags(false) == 0u);
+			SIM_CHECK(Rollback::ComputeEarlyInputFlags(true) == wiiunet::kEarlyFlagFollowUp);
+			REACHED("fix8_early_input_helpers");
+		}
+
+		// 8b. Live 2P loopback WiiuNetAdapter match at localDelay = 2 (Smash4CrossplayHpad, 80ms RTT):
+		//     PaceAndSampleSubframe MUST target `current_frame + local_delay` even when caller passes
+		//     raw `nextInputFrame == current_frame` (matching Rollback.cpp:2559), wire isFollowUp cleanly,
+		//     confirm via GenericEarlySendDamper, and keep peer.early_judge 100% trusted with 0 worse_count.
+		{
+			auto pickFreePort = []() -> uint16_t {
+				wiiunet::udp::ensure_wsa();
+				wiiunet::udp::UdpSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				if (s == wiiunet::udp::kBadSock)
+					return 0u;
+				sockaddr_in a{};
+				a.sin_family = AF_INET;
+				a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				a.sin_port = 0;
+				uint16_t p = 0u;
+				if (::bind(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
+				{
+					wiiunet::udp::SockLen al = sizeof(a);
+					if (::getsockname(s, reinterpret_cast<sockaddr*>(&a), &al) == 0)
+						p = ntohs(a.sin_port);
+				}
+				wiiunet::udp::close_sock(s);
+				return p;
+			};
+			const uint16_t p0Port = pickFreePort();
+			const uint16_t p1Port = pickFreePort();
+			SIM_CHECK(p0Port != 0u && p1Port != 0u);
+
+			auto makeCfg = [&](int slot, uint16_t localPort, uint16_t remotePort) {
+				Rollback::WiiuNetConfig c{};
+				c.mode = Rollback::WiiuNetWireMode::Smash4CrossplayHpad;
+				c.sessionId = 0x45415238u;
+				c.localSlot = slot;
+				c.numPlayers = 2;
+				c.localDelay = 2;
+				c.maxRollback = 8;
+				c.enableEarlyInputs = true;
+				c.enableEarlyPiggyback = true;
+				c.enableCompression = true;
+				c.enableBundling = false;
+				c.gcMode = true;
+				c.bindHost = "127.0.0.1";
+				c.listenPort = localPort;
+				c.enableUpnpNatpmp = false;
+				c.enableLowTtlOpener = false;
+				c.enableLowPortPunch = false;
+				c.handshakeTimeoutMs = 5000u;
+				c.disconnectTimeoutUs = 5'000'000ull;
+				wiiunet::PeerEndpoint ep{};
+				ep.slot = 1 - slot;
+				ep.host = "127.0.0.1";
+				ep.port = remotePort;
+				c.peers.push_back(ep);
+				c.impairment.enabled = true;
+				c.impairment.rtt_ms = 80.0f; // 40ms one-way (~2.4 frames at 60 Hz)
+				c.impairment.jitter_ms = 0.0f;
+				c.impairment.loss_pct = 0.0f;
+				return c;
+			};
+
+			Rollback::WiiuNetAdapter peer0;
+			Rollback::WiiuNetAdapter peer1;
+			std::string err0, err1;
+			std::atomic<bool> ok0{ false }, ok1{ false };
+			std::thread h0([&] { ok0.store(peer0.Start(makeCfg(0, p0Port, p1Port), err0), std::memory_order_release); });
+			std::thread h1([&] { ok1.store(peer1.Start(makeCfg(1, p1Port, p0Port), err1), std::memory_order_release); });
+			h0.join();
+			h1.join();
+			SIM_CHECK(ok0.load() && ok1.load());
+
+			if (ok0.load() && ok1.load())
+			{
+				auto makeGcPad = [](uint16_t buttons, int8_t sx, int8_t sy, int8_t cx) noexcept {
+					Rollback::PadInput in{};
+					in.hasRawGC = true;
+					in.rawGC = GameCube::PadStatus::Neutral();
+					in.rawGC.type = GameCube::ControllerType::Wired;
+					in.rawGC.buttons = buttons;
+					in.rawGC.stickX = wiiunet::smash4::unclamp_retail_stick_axis(sx, wiiunet::smash4::kStickDeadzone);
+					in.rawGC.stickY = wiiunet::smash4::unclamp_retail_stick_axis(sy, wiiunet::smash4::kStickDeadzone);
+					in.rawGC.cStickX = wiiunet::smash4::unclamp_retail_stick_axis(cx, wiiunet::smash4::kSubstickDeadzone);
+					in.rawGC.cStickY = 128u;
+					return in;
+				};
+				auto actionForTarget = [&](int32_t targetFrame) noexcept -> Rollback::PadInput {
+					const int32_t m = targetFrame % 10;
+					if (m == 2) return makeGcPad(wiiunet::smash4::kBtnA, 0, 0, 0);
+					if (m == 4) return makeGcPad(0u, 11, 0, 0);   // Smash 4 walk line
+					if (m == 6) return makeGcPad(0u, 42, 0, 0);   // Smash 4 dash line
+					if (m == 8) return makeGcPad(0u, 0, -34, 0);  // Smash 4 crouch line
+					if (m == 9) return makeGcPad(0u, 0, 0, 21);   // Smash 4 C-stick line
+					return makeGcPad(0u, 0, 0, 0);
+				};
+
+				constexpr int kFrames = 24;
+				int sawCorrectTarget = 0;
+				int sawBuggyRawTarget = 0;
+				std::atomic<bool> stopP1{ false };
+
+				std::thread run1([&] {
+					std::vector<Rollback::WiiuNetAdvanceOp> ops1;
+					const Rollback::PadInput neutral = makeGcPad(0u, 0, 0, 0);
+					for (int iter = 0; iter < kFrames * 3 && peer1.CurrentFrame() < kFrames && !stopP1.load(std::memory_order_acquire); ++iter)
+					{
+						if (peer1.CurrentFrame() > 0)
+							peer1.PaceAndSampleSubframe(peer1.CurrentFrame(), [&](double) { return neutral; });
+						ops1.clear();
+						if (!peer1.StepSession(neutral, NowUs(), [](int32_t) { return true; }, ops1, true))
+							break;
+					}
+					const uint64_t drainEnd = NowUs() + 200'000ull;
+					while (!stopP1.load(std::memory_order_acquire) && NowUs() < drainEnd)
+					{
+						peer1.PollNetwork(NowUs());
+						std::this_thread::sleep_for(std::chrono::milliseconds(2));
+					}
+				});
+
+				std::vector<Rollback::WiiuNetAdvanceOp> ops0;
+				Rollback::PadInput prevPad = makeGcPad(0u, 0, 0, 0);
+				for (int iter = 0; iter < kFrames * 3 && peer0.CurrentFrame() < kFrames; ++iter)
+				{
+					const int32_t curF = peer0.CurrentFrame();
+					const int32_t expectedTarget = curF + 2;
+					const Rollback::PadInput framePad = actionForTarget(expectedTarget);
+					if (curF > 0)
+					{
+						// Intentionally pass raw `curF` (matching Rollback.cpp:2559); PaceAndSampleSubframe
+						// must add `m_session.config().local_delay` internally.
+						peer0.PaceAndSampleSubframe(curF, [&](double phase) {
+							return (phase >= 0.25) ? framePad : prevPad;
+						});
+						const int32_t sentTarget = peer0.LastEarlyTargetFrame();
+						if (sentTarget >= 0)
+						{
+							if (sentTarget == expectedTarget)
+								++sawCorrectTarget;
+							else if (sentTarget == curF)
+								++sawBuggyRawTarget;
+						}
+					}
+					ops0.clear();
+					SIM_CHECK(peer0.StepSession(framePad, NowUs(), [](int32_t) { return true; }, ops0, true));
+					if (peer0.CurrentFrame() > curF)
+						prevPad = framePad;
+				}
+
+				const uint64_t settleEnd = NowUs() + 150'000ull;
+				while (NowUs() < settleEnd)
+				{
+					peer0.PollNetwork(NowUs());
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
+				stopP1.store(true, std::memory_order_release);
+				run1.join();
+
+				const wiiunet::SessionStats s1 = peer1.SessionStats();
+				SIM_CHECK(sawCorrectTarget >= 5);
+				SIM_CHECK(sawBuggyRawTarget == 0);
+				SIM_CHECK(peer0.EarlySendDamper().clean_predictions() >= 5u);
+				SIM_CHECK(peer0.EarlySendDamper().penalized_predictions() == 0u);
+				SIM_CHECK(!peer0.EarlySendDamper().paused());
+				SIM_CHECK(s1.early_piggyback_packets_rx > 0u);
+				SIM_CHECK(s1.peers[0].early_trusted);
+				SIM_CHECK(s1.peers[0].early_worse_count == 0u);
+				SIM_CHECK(!peer0.IsDisconnected() && !peer1.IsDisconnected());
+				REACHED("fix8_live_adapter_early_input_delay_and_damper");
+			}
+
+			peer0.Shutdown(false);
+			peer1.Shutdown(false);
+		}
+
+		std::printf("[%s] %s\n", scope.Passed() ? "PASS" : "FAIL", scope.name);
+	}
 } // namespace
 
 int main(int argc, char** argv)
@@ -2469,6 +3027,8 @@ int main(int argc, char** argv)
 	TestFix4_PreMatchAutoDelayAndHonestRtt();
 	TestFix5_RemoteSymmetricPortStrideIsolation();
 	TestFix6_BrawlOnline4PPerPeerHoldAndPersistentRelay();
+	TestFix7_PreMatchJitterAnd3PWorstPeerRouteAndOwnLate();
+	TestFix8_EarlyInputTargetFrameDelayAndDamper();
 
 	if (!onlyIndividual)
 	{

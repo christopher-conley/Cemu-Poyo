@@ -712,17 +712,16 @@ namespace
 			VC_CHECK(!inelig.stripZr && !inelig.fireDisconnect && !inelig.injectPressZr);
 		}
 
-		// 5. Vanilla vs 4xM PortColors short-Z button resolution:
-		//    - Vanilla (no PortColors patch): short Z/ZR tap injects canonical X (0x2000),
-		//      matching retail CssCursor::getCostumeChangeDirection (0x0289E320, mask 0x2080 = R|X)
-		//      across VPAD, Pro/Classic, and GameCube, while stripping raw ZR (0x0040).
-		//    - 4xM (PortColors patch active): short Z/ZR tap injects canonical ZR/Z (0x0040)
-		//      to cycle port color natively without disturbing fighter costume.
+		// 5. Vanilla / 4xM 1.8.2 vs 4xM Dev PortColors short-Z button resolution:
+		//    - Vanilla & 4xM 1.8.2 (no PortColors patch): short Z/ZR tap returns 0u and strips
+		//      raw ZR (0x0040) without cycling costumes or port colors.
+		//    - 4xM Dev (PortColors patch active): short Z/ZR tap injects canonical ZR/Z (0x0040)
+		//      strictly on release to cycle port color natively without disturbing fighter costume.
 		{
-			VC_CHECK(ResolveUnlockedCssShortZInjectButton(/*hasPortColorPatch=*/false) == kCssShortZCanonicalBtnX);
+			VC_CHECK(ResolveUnlockedCssShortZInjectButton(/*hasPortColorPatch=*/false) == 0u);
 			VC_CHECK(ResolveUnlockedCssShortZInjectButton(/*hasPortColorPatch=*/true) == kCssShortZCanonicalBtnZr);
 
-			// Simulate Vanilla Direct CSS short ZR tap (8f hold + release) through the input router logic.
+			// Simulate Vanilla / 4xM 1.8.2 Direct CSS short ZR tap (8f hold + release) -> stripped cleanly (0u).
 			CssHoldZTracker holdZ{};
 			CssUnlockedZFilterState zState{};
 			const uint32_t vanillaBtn = ResolveUnlockedCssShortZInjectButton(false);
@@ -734,28 +733,41 @@ namespace
 			const auto press = StepUnlockedCssHoldZ(holdZ, zState, true, true, false, false, true);
 			VC_CHECK(press.injectPressZr && press.injectTrigZr && !press.fireDisconnect);
 			uint32_t hold = 0u, trig = 0u, release = kCssShortZCanonicalBtnZr;
-			hold |= vanillaBtn;
-			if (press.injectTrigZr)
-				trig |= vanillaBtn;
-			release &= ~vanillaBtn;
-			if (vanillaBtn != kCssShortZCanonicalBtnZr)
+			if (vanillaBtn == 0u)
 			{
 				hold &= ~kCssShortZCanonicalBtnZr;
 				trig &= ~kCssShortZCanonicalBtnZr;
 				release &= ~kCssShortZCanonicalBtnZr;
 			}
-			VC_CHECK(hold == kCssShortZCanonicalBtnX && trig == kCssShortZCanonicalBtnX && release == 0u);
-			Reached("u2:vanilla_short_z_cycles_x_and_4xm_cycles_zr");
+			else
+			{
+				hold |= vanillaBtn;
+				if (press.injectTrigZr)
+					trig |= vanillaBtn;
+				release &= ~vanillaBtn;
+			}
+			VC_CHECK(hold == 0u && trig == 0u && release == 0u);
+
+			// Simulate 4xM Dev (PortColors patch active) short ZR tap -> injects canonical ZR (0x0040) on release.
+			const uint32_t devBtn = ResolveUnlockedCssShortZInjectButton(true);
+			uint32_t devHold = 0u, devTrig = 0u, devRelease = kCssShortZCanonicalBtnZr;
+			devHold |= devBtn;
+			if (press.injectTrigZr)
+				devTrig |= devBtn;
+			devRelease &= ~devBtn;
+			VC_CHECK(devHold == kCssShortZCanonicalBtnZr && devTrig == kCssShortZCanonicalBtnZr && devRelease == 0u);
+			Reached("u2:vanilla_short_z_noop_and_4xm_dev_cycles_zr");
 		}
 
 		// 6. Unthrottled VSync=0 menu framerates (60Hz, 120Hz, 144Hz, 180Hz):
 		//    A 100ms short Z/ZR tap (real_input_nav.py hold_sec=0.10) would exceed 12 raw swap
 		//    frames at 140-180 FPS without CssHoldZClock; with CssHoldZClock paced at 60Hz,
 		//    every framerate keeps 100ms under kCssShortZTapMaxFrames (6 ticks < 12), holds the
-		//    injected X (Vanilla) / ZR (4xM) pulse solidly across 2 full 60Hz ticks (~33.3ms,
+		//    injected ZR (4xM Dev) pulse solidly across 2 full 60Hz ticks (~33.3ms,
 		//    spanning ~6 swap frames at 180Hz) + clean release, maps cleanly to VPAD/Pro/GC bits,
-		//    ignores VPAD stick-emulation high bits (0x40000000), swallows 350ms aborted holds,
-		//    and fires Hold-Z disconnect at real ~800ms (never prematurely at 266ms).
+		//    strips Z/ZR cleanly on Vanilla/4xM 1.8.2 (0u), ignores VPAD stick-emulation high bits
+		//    (0x40000000), swallows 350ms aborted holds, and fires Hold-Z disconnect at real ~800ms
+		//    (never prematurely at 266ms).
 		{
 			// Demonstrate pre-fix failure mode without CssHoldZClock at 180Hz (100ms = 18 swap frames >= 12).
 			{
@@ -770,7 +782,7 @@ namespace
 			for (const int fps : { 60, 120, 144, 180 })
 			{
 				const int64_t dtUs = 1000000 / fps;
-				// 6a) 100ms short ZR tap with VPAD left-stick emulation bit set -> injects kBtnX cleanly!
+				// 6a) 100ms short ZR tap with VPAD left-stick emulation bit set -> injects ZR on 4xM Dev, 0u on Vanilla/4xM 1.8.2!
 				{
 					CssHoldZTracker holdZ{};
 					CssUnlockedZFilterState zState{};
@@ -796,6 +808,8 @@ namespace
 					int64_t pressStartUs = -1;
 					int64_t pressEndUs = -1;
 					const uint32_t vanillaBtn = ResolveUnlockedCssShortZInjectButton(/*hasPortColorPatch=*/false);
+					const uint32_t devBtn = ResolveUnlockedCssShortZInjectButton(/*hasPortColorPatch=*/true);
+					VC_CHECK(vanillaBtn == 0u);
 					for (int f = 0; f < fps / 5; ++f, nowUs += dtUs)
 					{
 						const bool pulseAct = (zState.shortTapPulseFrames > 0) || zState.releasePulsePending;
@@ -810,11 +824,11 @@ namespace
 							++pressFrames;
 							if (r.injectTrigZr)
 								++trigFrames;
-							// Verify exact VPAD (0x2000), Pro (0x0008), and GC (BTN_X = 0x0400) button bits.
-							VC_CHECK(vanillaBtn == 0x2000u);
-							const uint16_t gcBit = (vanillaBtn == 0x2000u) ? GameCube::BTN_X : GameCube::BTN_Z;
-							const uint32_t proBit = (vanillaBtn == 0x2000u) ? 0x0008u : 0x0004u;
-							VC_CHECK(gcBit == GameCube::BTN_X && proBit == 0x0008u);
+							// Verify exact VPAD (0x0040), Pro (0x0004), and GC (BTN_Z = 0x0010) bits for 4xM Dev.
+							VC_CHECK(devBtn == 0x0040u);
+							const uint16_t gcBit = (devBtn == 0x2000u) ? GameCube::BTN_X : GameCube::BTN_Z;
+							const uint32_t proBit = (devBtn == 0x2000u) ? 0x0008u : 0x0004u;
+							VC_CHECK(gcBit == GameCube::BTN_Z && proBit == 0x0004u);
 						}
 						else if (r.injectReleaseZr)
 						{
@@ -1283,7 +1297,7 @@ int main()
 		"bug142:exhaustive_505_shoulder_configs",
 		"bug147:springless_promoted",
 		"u2:short_z_tap_passes_through",
-		"u2:vanilla_short_z_cycles_x_and_4xm_cycles_zr",
+		"u2:vanilla_short_z_noop_and_4xm_dev_cycles_zr",
 		"u2:high_fps_60hz_paced_short_z_and_hold_z",
 		"flow2:edge_reset_no_fake_start_or_b_release",
 		"flow2:search_start_cancel_debounce",

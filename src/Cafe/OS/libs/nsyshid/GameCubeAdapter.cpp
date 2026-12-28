@@ -12,6 +12,7 @@
 #endif
 #include "config/CemuConfig.h"
 #include "input/InputManager.h"
+#include "input/api/Controller.h"
 #include "input/api/GameCube/GameCubeControllerProvider.h"
 #include "input/emulated/ClassicController.h"
 #include "input/emulated/ProController.h"
@@ -29,6 +30,11 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+
+namespace Rollback
+{
+	uint32_t GetActiveLocalKpadChannel() noexcept;
+}
 
 namespace nsyshid
 {
@@ -289,6 +295,51 @@ namespace nsyshid
 			FinalizeMappedGcPadForLocalHost(outPad, btns, in.lx, in.ly, in.rx, in.ry);
 		}
 
+		std::atomic<int64_t> g_lastMappedReconnectAttemptMs{ 0 };
+
+		bool HasConnectedHostDevice(EmulatedController& ctrl, bool allowThrottledReconnect)
+		{
+			bool anyDisconnectedReconnectable = false;
+			for (const auto& dev : ctrl.get_controllers())
+			{
+				if (!dev)
+					continue;
+				if (dev->is_connected())
+					return true;
+				const InputAPI::Type api = dev->api();
+				if (api == InputAPI::SDLController ||
+				    api == InputAPI::XInput ||
+				    api == InputAPI::DirectInput)
+				{
+					anyDisconnectedReconnectable = true;
+				}
+			}
+			if (allowThrottledReconnect && anyDisconnectedReconnectable)
+			{
+				const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count();
+				int64_t prevMs = g_lastMappedReconnectAttemptMs.load(std::memory_order_relaxed);
+				if ((nowMs - prevMs) >= 500 &&
+				    g_lastMappedReconnectAttemptMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel))
+				{
+					for (const auto& dev : ctrl.get_controllers())
+					{
+						if (!dev || dev->is_connected())
+							continue;
+						const InputAPI::Type api = dev->api();
+						if (api == InputAPI::SDLController ||
+						    api == InputAPI::XInput ||
+						    api == InputAPI::DirectInput)
+						{
+							if (dev->connect() && dev->is_connected())
+								return true;
+						}
+					}
+				}
+			}
+			return false;
+		}
+
 		// Map a Cemu EmulatedController (VPAD, Pro, Classic, or Wiimote/Nunchuk) into a native
 		// 8-bit GameCube::PadStatus. Resolves across InputManager slots 0..7 for online/local host
 		// so controllers configured in controller1.xml..controller7.xml work seamlessly online.
@@ -298,32 +349,58 @@ namespace nsyshid
 			const bool preferGlobal = (port == 0u) ||
 			                          Rollback::IsNetConnected() ||
 			                          OnlinePlugin::IsGameplayRollbackEnabled();
-			std::array<bool, 8> slotPresent{};
-			std::array<bool, 8> slotHasDevice{};
-			std::array<uint8_t, 8> slotKind{};
-			std::array<EmulatedControllerPtr, 8> ctrls{};
-			for (size_t i = 0u; i < 8u; ++i)
+			const uint8_t activeSrc = static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource());
+			EmulatedControllerPtr ctrl;
+
+			// When actively playing on a KPAD channel (padSlot 2..8 -> KPAD ch 0..6),
+			// prefer that exact live connected WPAD controller so a disconnected placeholder
+			// in controller1.xml can never shadow an active Pro/Delfinovin/Wiimote on ch 1..6.
+			if (preferGlobal && activeSrc == Rollback::kLocalPadSourceKpad)
 			{
-				ctrls[i] = im.get_controller(i);
-				if (!ctrls[i])
-					continue;
-				slotPresent[i] = true;
-				slotHasDevice[i] = !ctrls[i]->get_controllers().empty();
-				switch (ctrls[i]->type())
+				const uint32_t activeCh = Rollback::GetActiveLocalKpadChannel();
+				if (activeCh < InputManager::kMaxWPADControllers)
 				{
-				case EmulatedController::Type::VPAD:    slotKind[i] = Rollback::kMappedCtrlKindVpad; break;
-				case EmulatedController::Type::Pro:     slotKind[i] = Rollback::kMappedCtrlKindPro; break;
-				case EmulatedController::Type::Classic: slotKind[i] = Rollback::kMappedCtrlKindClassic; break;
-				case EmulatedController::Type::Wiimote: slotKind[i] = Rollback::kMappedCtrlKindWiimote; break;
-				default:                                slotKind[i] = Rollback::kMappedCtrlKindNone; break;
+					if (auto activeWpad = im.get_wpad_controller(activeCh))
+					{
+						if (HasConnectedHostDevice(*activeWpad, /*allowThrottledReconnect=*/true))
+							ctrl = std::move(activeWpad);
+					}
 				}
 			}
-			const int resolvedIdx = Rollback::ResolveMappedHostControllerSlot(
-				slotPresent, slotHasDevice, slotKind, port, preferGlobal,
-				static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource()));
-			if (resolvedIdx < 0 || resolvedIdx >= 8 || !ctrls[static_cast<size_t>(resolvedIdx)])
-				return false;
-			auto ctrl = ctrls[static_cast<size_t>(resolvedIdx)];
+
+			if (!ctrl)
+			{
+				std::array<bool, 8> slotPresent{};
+				std::array<bool, 8> slotHasConnected{};
+				std::array<bool, 8> slotHasAnyDevice{};
+				std::array<uint8_t, 8> slotKind{};
+				std::array<EmulatedControllerPtr, 8> ctrls{};
+				bool anySlotConnected = false;
+				for (size_t i = 0u; i < 8u; ++i)
+				{
+					ctrls[i] = im.get_controller(i);
+					if (!ctrls[i])
+						continue;
+					slotPresent[i] = true;
+					slotHasAnyDevice[i] = !ctrls[i]->get_controllers().empty();
+					slotHasConnected[i] = slotHasAnyDevice[i] && HasConnectedHostDevice(*ctrls[i], preferGlobal);
+					anySlotConnected |= slotHasConnected[i];
+					switch (ctrls[i]->type())
+					{
+					case EmulatedController::Type::VPAD:    slotKind[i] = Rollback::kMappedCtrlKindVpad; break;
+					case EmulatedController::Type::Pro:     slotKind[i] = Rollback::kMappedCtrlKindPro; break;
+					case EmulatedController::Type::Classic: slotKind[i] = Rollback::kMappedCtrlKindClassic; break;
+					case EmulatedController::Type::Wiimote: slotKind[i] = Rollback::kMappedCtrlKindWiimote; break;
+					default:                                slotKind[i] = Rollback::kMappedCtrlKindNone; break;
+					}
+				}
+				const int resolvedIdx = Rollback::ResolveMappedHostControllerSlot(
+					slotPresent, anySlotConnected ? slotHasConnected : slotHasAnyDevice,
+					slotKind, port, preferGlobal, activeSrc);
+				if (resolvedIdx < 0 || resolvedIdx >= 8 || !ctrls[static_cast<size_t>(resolvedIdx)])
+					return false;
+				ctrl = ctrls[static_cast<size_t>(resolvedIdx)];
+			}
 #if defined(ENABLE_4GLORY_PLUGIN)
 			const bool trigFix = Rollback::IsLocalGcTriggerFixEffective();
 			const uint8_t trigThresh = Rollback::GetLocalGcTriggerFixThreshold();
@@ -463,13 +540,15 @@ namespace nsyshid
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
 				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				if (prov->is_connected(0))
+				for (uint32 a = 0u; a < kMaxSupportedAdapters; ++a)
 				{
-					for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+					if (!prov->is_connected(a))
+						continue;
+					for (uint32 p = 0u; p < GameCube::kNumPorts; ++p)
 					{
-						if (prov->device_connected(0, p))
+						if (prov->device_connected(a, p))
 						{
-							outPort = p;
+							outPort = a * static_cast<uint32>(GameCube::kNumPorts) + p;
 							return true;
 						}
 					}
@@ -672,8 +751,7 @@ namespace nsyshid
 		if (validPort)
 		{
 			const bool needNetPort = (netHook != nullptr) &&
-				(adapter_index == 0u) &&
-				(!Rollback::IsNetConnected() || port == Rollback::GetLocalGCPhysicalPort());
+				(!Rollback::IsNetConnected() || chan == Rollback::GetLocalGCPhysicalPort());
 			if (!pushRing && !needNetPort)
 				return;
 
@@ -754,10 +832,11 @@ namespace nsyshid
 		// When an online/gameplay-rollback player is actively using VPAD or KPAD (Pro/Classic/
 		// Wiimote/Keyboard), sample their mapped controller BEFORE checking physical WUP-028 so an
 		// idle GameCube controller plugged into port 0 can never hijack them online.
-		const bool preferMappedFirst = (adapterIndex == 0u) && Rollback::ShouldPreferMappedOverPhysicalGc(
-			allowMappedFallback,
-			Rollback::IsNetConnected() || OnlinePlugin::IsGameplayRollbackEligible(),
-			static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource()));
+		const bool preferMappedFirst = (adapterIndex == 0u || Rollback::IsNetConnected()) &&
+			Rollback::ShouldPreferMappedOverPhysicalGc(
+				allowMappedFallback,
+				Rollback::IsNetConnected() || OnlinePlugin::IsGameplayRollbackEligible(),
+				static_cast<uint8_t>(OnlinePlugin::GetActiveLocalPadSource()));
 		if (preferMappedFirst && SampleFromMappedController(chan, outPad))
 			return true;
 
@@ -801,7 +880,11 @@ namespace nsyshid
 
 	bool GameCubeAdapterDevice::SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
 	{
-		return SampleLocalHostPadForAdapter(0u, port, outPad, allowMappedFallback);
+		if (port >= kTotalGcPorts)
+			return false;
+		const uint32 adapterIdx = port / static_cast<uint32>(GameCube::kNumPorts);
+		const uint32 subPort = port % static_cast<uint32>(GameCube::kNumPorts);
+		return SampleLocalHostPadForAdapter(adapterIdx, subPort, outPad, allowMappedFallback);
 	}
 
 	GameCubeAdapterDevice::GameCubeAdapterDevice()
@@ -965,14 +1048,13 @@ namespace nsyshid
 			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
 			if (Rollback::IsNetConnected())
 			{
-				if (prov->is_connected(0))
+				const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
+				const uint32 hostAdapter = hostPort / static_cast<uint32>(GameCube::kNumPorts);
+				const uint32 hostSubPort = hostPort % static_cast<uint32>(GameCube::kNumPorts);
+				if (hostAdapter < kMaxSupportedAdapters && prov->is_connected(hostAdapter))
 				{
-					const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
-					if (hostPort < GameCube::kNumPorts)
-					{
-						const bool portEnabled = GetConfig().emulated_usb_devices.gamecube_adapter_rumble[hostPort];
-						prov->set_rumble_state(0, hostPort, portEnabled && rumble);
-					}
+					const bool portEnabled = GetConfig().emulated_usb_devices.gamecube_adapter_rumble[hostSubPort];
+					prov->set_rumble_state(hostAdapter, hostSubPort, portEnabled && rumble);
 				}
 			}
 			else
@@ -1005,25 +1087,29 @@ namespace nsyshid
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{
 			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-			if (prov->is_connected(0))
+			const auto& cfg = GetConfig().emulated_usb_devices;
+			if (Rollback::IsNetConnected())
 			{
-				const auto& cfg = GetConfig().emulated_usb_devices;
-				if (Rollback::IsNetConnected())
+				const int localSlot = Rollback::GetLocalPlayerSlot();
+				const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
+				const uint32 hostAdapter = hostPort / static_cast<uint32>(GameCube::kNumPorts);
+				const uint32 hostSubPort = hostPort % static_cast<uint32>(GameCube::kNumPorts);
+				const bool want = (localSlot >= 0 && localSlot < static_cast<int>(GameCube::kNumPorts)) && (st[localSlot] == 1);
+				for (uint32 a = 0u; a < kMaxSupportedAdapters; ++a)
 				{
-					const int localSlot = Rollback::GetLocalPlayerSlot();
-					const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
-					const bool want = (localSlot >= 0 && localSlot < static_cast<int>(GameCube::kNumPorts)) && (st[localSlot] == 1);
-					for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
+					if (!prov->is_connected(a))
+						continue;
+					for (uint32 i = 0u; i < GameCube::kNumPorts; ++i)
 					{
-						const bool on = (i == hostPort) && cfg.gamecube_adapter_rumble[i] && want;
-						prov->set_rumble_state(0, i, on);
+						const bool on = (a == hostAdapter) && (i == hostSubPort) && cfg.gamecube_adapter_rumble[i] && want;
+						prov->set_rumble_state(a, i, on);
 					}
 				}
-				else
-				{
-					for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
-						prov->set_rumble_state(0, i, cfg.gamecube_adapter_rumble[i] && (st[i] == 1));
-				}
+			}
+			else if (prov->is_connected(0))
+			{
+				for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
+					prov->set_rumble_state(0, i, cfg.gamecube_adapter_rumble[i] && (st[i] == 1));
 			}
 		}
 #endif
@@ -1090,27 +1176,31 @@ namespace nsyshid
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
 				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
-				if (prov->is_connected(0))
+				const auto& cfg = GetConfig().emulated_usb_devices;
+				if (Rollback::IsNetConnected())
 				{
-					const auto& cfg = GetConfig().emulated_usb_devices;
-					if (Rollback::IsNetConnected())
+					const int localSlot = Rollback::GetLocalPlayerSlot();
+					const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
+					const uint32 hostAdapter = hostPort / static_cast<uint32>(GameCube::kNumPorts);
+					const uint32 hostSubPort = hostPort % static_cast<uint32>(GameCube::kNumPorts);
+					const bool want = (localSlot >= 0 && localSlot < static_cast<int>(GameCube::kNumPorts)) && (data[1 + localSlot] == 1);
+					for (uint32 a = 0u; a < kMaxSupportedAdapters; ++a)
 					{
-						const int localSlot = Rollback::GetLocalPlayerSlot();
-						const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
-						const bool want = (localSlot >= 0 && localSlot < static_cast<int>(GameCube::kNumPorts)) && (data[1 + localSlot] == 1);
-						for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
+						if (!prov->is_connected(a))
+							continue;
+						for (uint32 i = 0u; i < GameCube::kNumPorts; ++i)
 						{
-							const bool on = (i == hostPort) && cfg.gamecube_adapter_rumble[i] && want;
-							prov->set_rumble_state(0, i, on);
+							const bool on = (a == hostAdapter) && (i == hostSubPort) && cfg.gamecube_adapter_rumble[i] && want;
+							prov->set_rumble_state(a, i, on);
 						}
 					}
-					else
+				}
+				else if (prov->is_connected(0))
+				{
+					for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
 					{
-						for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
-						{
-							const bool portEnabled = cfg.gamecube_adapter_rumble[i];
-							prov->set_rumble_state(0, i, portEnabled && (data[1 + i] == 1));
-						}
+						const bool portEnabled = cfg.gamecube_adapter_rumble[i];
+						prov->set_rumble_state(0, i, portEnabled && (data[1 + i] == 1));
 					}
 				}
 			}

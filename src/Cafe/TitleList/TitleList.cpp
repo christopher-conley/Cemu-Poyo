@@ -262,51 +262,67 @@ bool CafeTitleList::RefreshWorkerThread()
 	while (sTLRefreshRequests.load())
 	{
 		sTLRefreshRequests.store(0);
-		// create copies of all the paths
-		sTLMutex.lock();
-		fs::path mlcPath = sTLMLCPath;
-		std::vector<fs::path> gamePaths = sTLScanPaths;
-		// remember the current list of known titles
-		// during the scanning process we will erase matches from the pending list
-		// at the end of scanning, we can then use this list to identify and remove any titles that are no longer discoverable
-		sTLListPending = sTLList;
-		sTLMutex.unlock();
-		// scan game paths
-		for (auto& it : gamePaths)
-			ScanGamePath(it);
-		// scan MLC
-		if (!mlcPath.empty())
+		try
 		{
-			std::error_code ec;
-			for (auto& it : fs::directory_iterator(mlcPath / "usr/title", ec))
+			// create copies of all the paths
+			sTLMutex.lock();
+			fs::path mlcPath = sTLMLCPath;
+			std::vector<fs::path> gamePaths = sTLScanPaths;
+			// remember the current list of known titles
+			// during the scanning process we will erase matches from the pending list
+			// at the end of scanning, we can then use this list to identify and remove any titles that are no longer discoverable
+			sTLListPending = sTLList;
+			sTLMutex.unlock();
+			// scan game paths
+			for (auto& it : gamePaths)
+				ScanGamePath(it);
+			// scan MLC
+			if (!mlcPath.empty())
 			{
-				if (!it.is_directory(ec))
-					continue;
-				ScanMLCPath(it.path());
+				std::error_code ec;
+				for (auto& it : fs::directory_iterator(mlcPath / "usr/title", ec))
+				{
+					if (!it.is_directory(ec) || ec)
+					{
+						ec.clear();
+						continue;
+					}
+					ScanMLCPath(it.path());
+				}
+				ScanMLCPath(mlcPath / "sys/title/00050010");
+				ScanMLCPath(mlcPath / "sys/title/00050030");
 			}
-			ScanMLCPath(mlcPath / "sys/title/00050010");
-			ScanMLCPath(mlcPath / "sys/title/00050030");
-		}
 
-		// remove any titles that are still pending
-		for (auto& itPending : sTLListPending)
-		{
-			_RemoveTitleFromMultimap(itPending);
-			std::erase(sTLList, itPending);
+			// remove any titles that are still pending
+			for (auto& itPending : sTLListPending)
+			{
+				_RemoveTitleFromMultimap(itPending);
+				std::erase(sTLList, itPending);
+			}
+			// send notifications for removed titles, but only if there exists no other title with the same titleId and version
+			if (!sTLListPending.empty())
+				sTLCacheDirty = true;
+			for (auto& itPending : sTLListPending)
+			{
+				CafeTitleListCallbackEvent evt;
+				evt.eventType = CafeTitleListCallbackEvent::TYPE::TITLE_REMOVED;
+				evt.titleInfo = itPending;
+				for (auto& it : sTLCallbackList)
+					it.cb(&evt, it.ctx);
+				delete itPending;
+			}
+			sTLListPending.clear();
 		}
-		// send notifications for removed titles, but only if there exists no other title with the same titleId and version
-		if (!sTLListPending.empty())
-			sTLCacheDirty = true;
-		for (auto& itPending : sTLListPending)
+		catch (const std::exception& ex)
 		{
-			CafeTitleListCallbackEvent evt;
-			evt.eventType = CafeTitleListCallbackEvent::TYPE::TITLE_REMOVED;
-			evt.titleInfo = itPending;
-			for (auto& it : sTLCallbackList)
-				it.cb(&evt, it.ctx);
-			delete itPending;
+			cemuLog_log(LogType::Force, "TitleList worker error: {}", ex.what());
+			sTLListPending.clear();
 		}
-		sTLListPending.clear();
+		catch (...)
+		{
+			cemuLog_log(LogType::Force, "TitleList worker unknown error");
+			sTLListPending.clear();
+		}
 	}
 	sTLMutex.lock();
 	sTLRefreshWorkerActive = false;
@@ -417,8 +433,11 @@ void CafeTitleList::ScanMLCPath(const fs::path& path)
 	std::error_code ec;
 	for (auto& it : fs::directory_iterator(path, ec))
 	{
-		if (!it.is_directory())
+		if (!it.is_directory(ec) || ec)
+		{
+			ec.clear();
 			continue;
+		}
 		// only scan directories which match the title id naming scheme
 		std::string dirName = _pathToUtf8(it.path().filename());
 		if(dirName.size() != 8)

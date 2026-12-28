@@ -17,6 +17,9 @@
 #include "Cafe/TitleList/TitleList.h"
 #include "Cafe/TitleList/SaveList.h"
 #include "Cafe/TitleList/WuaCliConverter.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
+#endif
 
 #include "Common/ExceptionHandler/ExceptionHandler.h"
 #include "Common/cpu_features.h"
@@ -145,12 +148,16 @@ void CemuCommonInit()
 	// parallelize expensive init code
 	std::future<int> futureInitAudioAPI = std::async(std::launch::async, []{ IAudioAPI::InitializeStatic(); IAudioInputAPI::InitializeStatic(); return 0; });
 	std::future<int> futureInitGraphicPacks = std::async(std::launch::async, []{ GraphicPack2::LoadAll(); return 0; });
+	cemuLog_log(LogType::Force, "[Startup] InputManager");
 	InputManager::instance().load();
 	futureInitAudioAPI.wait();
+	cemuLog_log(LogType::Force, "[Startup] AudioAPI");
 	futureInitGraphicPacks.wait();
+	cemuLog_log(LogType::Force, "[Startup] GraphicPacks");
 	// init Cafe system
 	CafeSystem::Initialize();
 	// init title list
+	cemuLog_log(LogType::Force, "[Startup] TitleList");
 	CafeTitleList::Initialize(ActiveSettings::GetUserDataPath("title_list_cache.xml"));
 	for (auto& it : GetConfig().game_paths)
 		CafeTitleList::AddScanPath(_utf8ToPath(it));
@@ -234,6 +241,9 @@ void ToolShaderCacheMerger();
 // entrypoint for release builds
 int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nShowCmd)
 {
+#if defined(ENABLE_4GLORY_PLUGIN)
+	ForGloryOnline::TerminateDiagnostics::InstallHandlers();
+#endif
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE)))
 		cemuLog_log(LogType::Force, "CoInitializeEx() failed");
 #ifdef HAS_SDL
@@ -254,6 +264,9 @@ int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int
 // entrypoint for debug builds with console
 int main(int argc, char* argv[])
 {
+#if defined(ENABLE_4GLORY_PLUGIN)
+	ForGloryOnline::TerminateDiagnostics::InstallHandlers();
+#endif
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE)))
 		cemuLog_log(LogType::Force, "CoInitializeEx() failed");
 #ifdef HAS_SDL
@@ -276,6 +289,9 @@ int main(int argc, char* argv[])
 int BreathOfTheWildChildProcessMain();
 int main(int argc, char *argv[])
 {
+#if defined(ENABLE_4GLORY_PLUGIN)
+	ForGloryOnline::TerminateDiagnostics::InstallHandlers();
+#endif
 #if BOOST_OS_LINUX && defined(ENABLE_VULKAN)
 	if (getenv("CEMU_DETECT_RADV") != nullptr)
 		return BreathOfTheWildChildProcessMain();

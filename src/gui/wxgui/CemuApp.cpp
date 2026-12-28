@@ -37,6 +37,9 @@
 #include "Cafe/TitleList/SaveList.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#if defined(ENABLE_4GLORY_PLUGIN)
+#include "Cafe/Online/ForGlory/TerminateDiagnostics.h"
+#endif
 
 wxIMPLEMENT_APP_NO_MAIN(CemuApp);
 
@@ -319,6 +322,11 @@ bool CemuApp::OnInit()
 	DeterminePaths(failedWriteAccess);
 	// make sure default cemu directories exist
 	CreateDefaultCemuFiles();
+#if defined(ENABLE_4GLORY_PLUGIN)
+	ForGloryOnline::TerminateDiagnostics::SetCrashdumpDir(ActiveSettings::GetUserDataPath("crashdump"));
+#endif
+	if (LaunchSettings::IsForGloryEnabled())
+		cemuLog_createLogFile(false);
 
 	GetConfigHandle().SetFilename(ActiveSettings::GetConfigPath("settings.xml").generic_wstring());
 
@@ -327,6 +335,7 @@ bool CemuApp::OnInit()
 	std::error_code ec;
 	bool isFirstStart = !fs::exists(ActiveSettings::GetConfigPath("settings.xml"), ec);
 
+	cemuLog_log(LogType::Force, "[Startup] ConfigLoad");
 	NetworkConfig::LoadOnce();
 	if (!isFirstStart)
 	{
@@ -362,6 +371,7 @@ bool CemuApp::OnInit()
 					 _("Warning"), wxOK | wxCENTRE | wxICON_EXCLAMATION, nullptr);
 	}
 
+	cemuLog_log(LogType::Force, "[Startup] MLC");
 	if (isFirstStart)
 	{
 		// Skip the interactive first-run wizard in 4Glory or harness-driven launches
@@ -394,6 +404,7 @@ bool CemuApp::OnInit()
 #if BOOST_OS_MACOS
 	SDLControllerProvider::InitSDL();
 #endif
+	cemuLog_log(LogType::Force, "[Startup] CemuCommonInit");
 	CemuCommonInit();
 
 #if BOOST_OS_MACOS
@@ -416,11 +427,13 @@ bool CemuApp::OnInit()
 	}
 #endif
 	#ifdef ENABLE_VULKAN
+	cemuLog_log(LogType::Force, "[Startup] VulkanGlobal");
 	InitializeGlobalVulkan();
 	#endif
 
 	Bind(wxEVT_ACTIVATE_APP, &CemuApp::ActivateApp, this);
 
+	cemuLog_log(LogType::Force, "[Startup] MainWindow");
 	m_mainFrame = new MainWindow();
 
 	std::unique_lock lock(g_mutex);
